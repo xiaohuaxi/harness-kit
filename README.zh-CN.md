@@ -19,6 +19,7 @@
 | **Tools** | `claude-statusline` | Claude Code 的柔和 256 色 7 段 `statusLine` 状态栏脚本，兼容订阅配额与 API Key / 第三方后端优雅降级，并支持可选配额变更日志。 | [`tools/claude-statusline/README.zh-CN.md`](tools/claude-statusline/README.zh-CN.md) |
 | **Tools** | `codex-quota-wakeup` | Codex CLI（ChatGPT 订阅）周额度零消耗定时探测与隔离只读最小唤醒守护工具（支持 macOS `launchd` 与 Linux/WSL2 `systemd --user`）。 | [`tools/codex-quota-wakeup/README.zh-CN.md`](tools/codex-quota-wakeup/README.zh-CN.md) |
 | **Hooks** | `agy-agent-depth-guard` | Antigravity CLI（`agy`）子代理委派的严格 fail-closed `PreToolUse` 深度守卫钩子，基于父链溯源拦截超限 `invoke_subagent` 递归委派。 | [`hooks/agy-agent-depth-guard/README.zh-CN.md`](hooks/agy-agent-depth-guard/README.zh-CN.md) |
+| **Hooks** | `agy-skill-recovery` | Antigravity CLI（`agy`）的 fail-open `PreInvocation` + `PreToolUse` 压缩后 Skill 恢复钩子，向模型呈报候选清单与上下文占用，由模型自主决定保留重载或卸载。 | [`hooks/agy-skill-recovery/README.zh-CN.md`](hooks/agy-skill-recovery/README.zh-CN.md) |
 | **Hooks** | `codex-agent-depth-guard` | Codex CLI 多智能体（`multi_agent_v2`）的严格 fail-closed `PreToolUse` 深度守卫钩子，基于 transcript 权威深度拦截超限 `spawn_agent` 递归委派。 | [`hooks/codex-agent-depth-guard/README.zh-CN.md`](hooks/codex-agent-depth-guard/README.zh-CN.md) |
 | **Skills** | `agy-run` | 通过 `agy acp` 执行有界 Antigravity（Gemini）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、三档沙箱核验与 `--list-models`。 | [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md) |
 | **Skills** | `claude-repo-memory-setup` | 零第三方依赖的跨端 Skill 与 Bash 工具，将 Claude Code 默认项目记忆安全迁入 `<repo>/.agents/memory/` 并原位建链回指，附严格 fail-closed Git/SVN 边界防护。 | [`skills/claude-repo-memory-setup/README.zh-CN.md`](skills/claude-repo-memory-setup/README.zh-CN.md) |
@@ -134,7 +135,43 @@ chmod +x ~/.gemini/config/hooks/agy-agent-depth-guard.py
 
 深度层级规则（`AGY_MAX_AGENT_DEPTH` 默认 `2`，即 3 层封顶）与 fail-closed 拦截边界见 [`hooks/agy-agent-depth-guard/README.zh-CN.md`](hooks/agy-agent-depth-guard/README.zh-CN.md)。
 
-### 5. 安装 Codex 多智能体深度守卫钩子（`hooks/codex-agent-depth-guard`）
+### 5. 安装 Antigravity 压缩后 Skill 恢复钩子（`hooks/agy-skill-recovery`）
+
+复制钩子脚本（要求 Python 3.8+ 与支持 `PreInvocation`、`PreToolUse` hooks 的 Antigravity CLI `agy`），并在 `~/.gemini/config/hooks.json` 中同时注册两个钩子：
+
+```bash
+mkdir -p ~/.gemini/config/hooks
+cp hooks/agy-skill-recovery/agy-skill-recovery.py ~/.gemini/config/hooks/agy-skill-recovery.py
+chmod +x ~/.gemini/config/hooks/agy-skill-recovery.py
+```
+
+```json
+{
+  "agy-skill-recovery": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/agy-skill-recovery.py"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/agy-skill-recovery.py"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+可选自动压缩阈值显示（`AGY_CLI_AUTO_COMPACT_OVERRIDE`）、双钩子协作流程与已知边界见 [`hooks/agy-skill-recovery/README.zh-CN.md`](hooks/agy-skill-recovery/README.zh-CN.md)。
+
+### 6. 安装 Codex 多智能体深度守卫钩子（`hooks/codex-agent-depth-guard`）
 
 复制钩子脚本（要求 Python 3.8+ 与支持 `PreToolUse` hooks 的 Codex CLI），并在 `${CODEX_HOME:-$HOME/.codex}/config.toml`（默认 `~/.codex/config.toml`）中挂载：
 
@@ -161,7 +198,7 @@ timeout = 10
 
 深度层级规则（`CODEX_MAX_AGENT_DEPTH` 默认 `2`，即 3 层封顶）与 fail-closed 拦截边界见 [`hooks/codex-agent-depth-guard/README.zh-CN.md`](hooks/codex-agent-depth-guard/README.zh-CN.md)。
 
-### 6. 安装跨端执行 Skill（`skills/agy-run`、`skills/codex-run`）
+### 7. 安装跨端执行 Skill（`skills/agy-run`、`skills/codex-run`）
 
 两个 Skill 均要求 POSIX 平台（macOS、Linux 或 WSL2）、Python 3.8+ 及对应的本地 CLI（`agy` / `codex`）。将各自目录复制或软链到目标宿主的 skill 目录：
 
@@ -189,7 +226,7 @@ python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
 - [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md)
 - [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md)
 
-### 7. 安装 Claude Code 仓库记忆迁移工具（`skills/claude-repo-memory-setup`）
+### 8. 安装 Claude Code 仓库记忆迁移工具（`skills/claude-repo-memory-setup`）
 
 要求 POSIX 平台（macOS、Linux 或 WSL2）与 Bash 3.2+（`git`/`svn` 按需使用）。将目录复制或软链到目标宿主的 skill 目录（路径同上），并按需把脚本软链进 `PATH`：
 
@@ -205,7 +242,7 @@ claude-repo-memory-setup /path/to/repo
 
 与原生 `autoMemoryDirectory` 的对比、fail-closed Git/SVN 边界防护、Skill 显式调用（`/claude-repo-memory-setup` / `$claude-repo-memory-setup`）以及给 Codex / `agy` 的按需查阅片段见 [`skills/claude-repo-memory-setup/README.zh-CN.md`](skills/claude-repo-memory-setup/README.zh-CN.md)。
 
-### 8. 使用 Agent 操作指南（`guides/google-ai-perks`）
+### 9. 使用 Agent 操作指南（`guides/google-ai-perks`）
 
 直接把 [`guides/google-ai-perks/google-ai-perks-agent-guide.zh-CN.md`](guides/google-ai-perks/google-ai-perks-agent-guide.zh-CN.md) 交给你的 AI Agent（Antigravity / Claude Code / Codex），让它按指南帮你自动核查、领取并验收 Google AI 订阅福利。详情见 [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md)。
 
@@ -221,6 +258,7 @@ python3 tools/agy-statusline/test_agy_statusline.py -v
 python3 tools/claude-statusline/test_claude_statusline.py -v
 python3 tools/codex-quota-wakeup/test_codex_quota_wakeup.py -v
 python3 hooks/agy-agent-depth-guard/test_agy_agent_depth_guard.py -v
+python3 hooks/agy-skill-recovery/test_agy_skill_recovery.py -v
 python3 hooks/codex-agent-depth-guard/test_codex_agent_depth_guard.py -v
 python3 skills/agy-run/tests/test_agy_run.py -v
 python3 skills/claude-repo-memory-setup/tests/test_claude_repo_memory_setup.py -v

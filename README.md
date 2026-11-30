@@ -19,6 +19,7 @@ Standalone CLI tools, skills, hooks, agent-executable guides, and reusable build
 | **Tools** | `claude-statusline` | Soft 256-color, 7-segment `statusLine` command for Claude Code with graceful API-key / third-party fallback and opt-in quota history logging. | [`tools/claude-statusline/README.md`](tools/claude-statusline/README.md) |
 | **Tools** | `codex-quota-wakeup` | Zero-token polling & isolated minimal read-only weekly quota wakeup daemon (`launchd` / `systemd --user`) for Codex CLI ChatGPT subscriptions. | [`tools/codex-quota-wakeup/README.md`](tools/codex-quota-wakeup/README.md) |
 | **Hooks** | `agy-agent-depth-guard` | Fail-closed `PreToolUse` recursion depth guard hook for Antigravity CLI (`agy`) subagent delegation, capping `invoke_subagent` nesting depth via ancestry tracing. | [`hooks/agy-agent-depth-guard/README.md`](hooks/agy-agent-depth-guard/README.md) |
+| **Hooks** | `agy-skill-recovery` | Fail-open `PreInvocation` + `PreToolUse` post-compaction skill recovery hook for Antigravity CLI (`agy`), presenting candidate skills and context usage so the model decides what to reload or drop. | [`hooks/agy-skill-recovery/README.md`](hooks/agy-skill-recovery/README.md) |
 | **Hooks** | `codex-agent-depth-guard` | Fail-closed `PreToolUse` recursion depth guard hook for Codex CLI multi-agent (`multi_agent_v2`), capping `spawn_agent` nesting depth with authoritative transcript checks. | [`hooks/codex-agent-depth-guard/README.md`](hooks/codex-agent-depth-guard/README.md) |
 | **Skills** | `agy-run` | Cross-agent skill and pure-stdlib Python runner for bounded Antigravity (`agy acp`) tasks with `--resume`, live `--steer`, three-tier sandbox checks, and `--list-models`. | [`skills/agy-run/README.md`](skills/agy-run/README.md) |
 | **Skills** | `claude-repo-memory-setup` | Zero-dependency skill and Bash utility to safely move Claude Code's project auto-memory into `<repo>/.agents/memory/` and symlink it back with fail-closed Git/SVN boundary guards. | [`skills/claude-repo-memory-setup/README.md`](skills/claude-repo-memory-setup/README.md) |
@@ -134,7 +135,43 @@ chmod +x ~/.gemini/config/hooks/agy-agent-depth-guard.py
 
 Depth hierarchy (`AGY_MAX_AGENT_DEPTH`, default `2` for 3 levels total) and fail-closed boundary details are documented in [`hooks/agy-agent-depth-guard/README.md`](hooks/agy-agent-depth-guard/README.md).
 
-### 5. Codex Multi-Agent Depth Guard Hook (`hooks/codex-agent-depth-guard`)
+### 5. Antigravity Post-Compaction Skill Recovery Hook (`hooks/agy-skill-recovery`)
+
+Copy the hook script (requires Python 3.8+ and Antigravity CLI `agy` with `PreInvocation` and `PreToolUse` hook support) and register both hooks in `~/.gemini/config/hooks.json`:
+
+```bash
+mkdir -p ~/.gemini/config/hooks
+cp hooks/agy-skill-recovery/agy-skill-recovery.py ~/.gemini/config/hooks/agy-skill-recovery.py
+chmod +x ~/.gemini/config/hooks/agy-skill-recovery.py
+```
+
+```json
+{
+  "agy-skill-recovery": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/agy-skill-recovery.py"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.gemini/config/hooks/agy-skill-recovery.py"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Optional auto-compact threshold display (`AGY_CLI_AUTO_COMPACT_OVERRIDE`), two-hook flow, and known boundaries are documented in [`hooks/agy-skill-recovery/README.md`](hooks/agy-skill-recovery/README.md).
+
+### 6. Codex Multi-Agent Depth Guard Hook (`hooks/codex-agent-depth-guard`)
 
 Copy the hook script (requires Python 3.8+ and a Codex CLI release supporting `PreToolUse` hooks) and wire it into `${CODEX_HOME:-$HOME/.codex}/config.toml` (default: `~/.codex/config.toml`):
 
@@ -161,7 +198,7 @@ timeout = 10
 
 Depth hierarchy (`CODEX_MAX_AGENT_DEPTH`, default `2` for 3 levels total) and fail-closed boundary details are documented in [`hooks/codex-agent-depth-guard/README.md`](hooks/codex-agent-depth-guard/README.md).
 
-### 6. Cross-Agent Runner Skills (`skills/agy-run`, `skills/codex-run`)
+### 7. Cross-Agent Runner Skills (`skills/agy-run`, `skills/codex-run`)
 
 Both skills require a POSIX host (macOS, Linux, or WSL2), Python 3.8+, and the corresponding local CLI (`agy` / `codex`). Copy or symlink each skill directory into your host agent's skill directory:
 
@@ -189,7 +226,7 @@ Full flags (`--write`, `--yolo`, `--resume`, `--steer`, `--profile`), sandbox sc
 - [`skills/agy-run/README.md`](skills/agy-run/README.md)
 - [`skills/codex-run/README.md`](skills/codex-run/README.md)
 
-### 7. Claude Code Repository Memory Setup (`skills/claude-repo-memory-setup`)
+### 8. Claude Code Repository Memory Setup (`skills/claude-repo-memory-setup`)
 
 Requires a POSIX host (macOS, Linux, or WSL2) and Bash 3.2+ (`git`/`svn` optional). Copy or symlink the skill into your host agent's skill directory (same paths as above) and optionally link the script onto `PATH`:
 
@@ -205,7 +242,7 @@ claude-repo-memory-setup /path/to/repo
 
 Comparison with native `autoMemoryDirectory`, fail-closed Git/SVN guardrails, explicit skill invocation (`/claude-repo-memory-setup` / `$claude-repo-memory-setup`), and optional `AGENTS.md` snippet for Codex / `agy` are in [`skills/claude-repo-memory-setup/README.md`](skills/claude-repo-memory-setup/README.md).
 
-### 8. Agent Guides (`guides/google-ai-perks`)
+### 9. Agent Guides (`guides/google-ai-perks`)
 
 Point your AI agent (Antigravity / Claude Code / Codex) to [`guides/google-ai-perks/google-ai-perks-agent-guide.md`](guides/google-ai-perks/google-ai-perks-agent-guide.md) and ask it to inspect, claim, configure, and verify your Google AI subscription perks. See [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) for details.
 
@@ -221,6 +258,7 @@ python3 tools/agy-statusline/test_agy_statusline.py -v
 python3 tools/claude-statusline/test_claude_statusline.py -v
 python3 tools/codex-quota-wakeup/test_codex_quota_wakeup.py -v
 python3 hooks/agy-agent-depth-guard/test_agy_agent_depth_guard.py -v
+python3 hooks/agy-skill-recovery/test_agy_skill_recovery.py -v
 python3 hooks/codex-agent-depth-guard/test_codex_agent_depth_guard.py -v
 python3 skills/agy-run/tests/test_agy_run.py -v
 python3 skills/claude-repo-memory-setup/tests/test_claude_repo_memory_setup.py -v
