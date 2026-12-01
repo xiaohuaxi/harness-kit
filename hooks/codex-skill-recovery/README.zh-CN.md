@@ -52,7 +52,7 @@ matcher = "compact|resume"
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
-statusMessage = "codex-skill-recovery: recover skills after compaction"
+statusMessage = "codex-skill-recovery: let model recover skills after compaction"
 ```
 
 #### 方式 B：`~/.codex/hooks.json`
@@ -69,7 +69,7 @@ statusMessage = "codex-skill-recovery: recover skills after compaction"
           {
             "type": "command",
             "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py\"",
-            "statusMessage": "codex-skill-recovery: recover skills after compaction"
+            "statusMessage": "codex-skill-recovery: let model recover skills after compaction"
           }
         ]
       }

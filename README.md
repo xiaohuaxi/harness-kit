@@ -218,7 +218,7 @@ matcher = "compact|resume"
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
-statusMessage = "codex-skill-recovery: recover skills after compaction"
+statusMessage = "codex-skill-recovery: let model recover skills after compaction"
 ```
 
 Approve Hook Trust in Codex TUI (`0.172.0+`, or pass `--dangerously-bypass-hook-trust` in non-interactive runs). Alternative `hooks.json` syntax, optional `additionalContextLimit`, and known boundaries are documented in [`hooks/codex-skill-recovery/README.md`](hooks/codex-skill-recovery/README.md).
