@@ -62,10 +62,12 @@ matcher = "spawn_agent$"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = '"${CODEX_HOME:-$HOME/.codex}/hooks/codex-agent-depth-guard.py"'
+statusMessage = "codex-agent-depth-guard: enforce subagent depth limit"
 timeout = 10
 ```
 
 > - 建议同时设置 `enable_fanout = false`，避免 CSV 扇出绕开单 agent 的 `spawn_agent` 钩子检查。
+> - `statusMessage` 为可选字段，会同时作为 Codex `/hooks` 面板中的显示名称。
 > - 如需在配置里单独调整最大深度（无需设置全局 shell 环境变量），可在 `command` 前缀传入：
 >   `command = 'CODEX_MAX_AGENT_DEPTH=3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-agent-depth-guard.py"'`
 

@@ -52,6 +52,7 @@ matcher = "compact|resume"
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
+statusMessage = "codex-skill-recovery: recover skills after compaction"
 ```
 
 #### Option B: `~/.codex/hooks.json`
@@ -67,7 +68,8 @@ If `~/.codex/hooks.json` already exists, merge the `SessionStart` entry into `"h
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py\""
+            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py\"",
+            "statusMessage": "codex-skill-recovery: recover skills after compaction"
           }
         ]
       }
@@ -81,6 +83,7 @@ If `~/.codex/hooks.json` already exists, merge the `SessionStart` entry into `"h
 1. **Choose ONLY ONE representation per config layer (`config.toml` OR `hooks.json`)**: If the same layer (such as `~/.codex/`) defines non-empty hooks in both `config.toml` and `hooks.json`, Codex emits an error-level warning on every startup (`loading hooks from both ... prefer a single representation for this layer`).
 2. **Approve Hook Trust before first use**: Starting in **Codex `0.172.0+`**, unmanaged user-level and project-level hooks default to `Untrusted` and will not run until approved. After adding or editing the hook configuration, start an interactive Codex TUI session and trust the hook from the startup review prompt or the `/hooks` panel (Codex persists the trust record automatically under `[hooks.state]` in `~/.codex/config.toml`). For non-interactive automation or CI runs, pass `--dangerously-bypass-hook-trust`.
 3. **Optional `additionalContextLimit`**: Codex defaults to spilling `additionalContext` above `2,500` tokens. Because `codex-skill-recovery.py` enforces its own built-in `2,200`-token hard budget out of the box, no extra setting is needed. If you want to raise or disable Codex's spill ceiling on this handler (for instance in environments combining multiple hooks or custom budgets), you can optionally add `additionalContextLimit = 4096` (or `0` to disable spilling) to the command hook entry.
+4. **Optional `statusMessage`**: `statusMessage` sets the hook's status prompt while running and also serves as its display name in Codex's `/hooks` panel.
 
 ## How It Works
 

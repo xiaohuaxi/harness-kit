@@ -62,10 +62,12 @@ matcher = "spawn_agent$"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = '"${CODEX_HOME:-$HOME/.codex}/hooks/codex-agent-depth-guard.py"'
+statusMessage = "codex-agent-depth-guard: enforce subagent depth limit"
 timeout = 10
 ```
 
 > - Keep `enable_fanout = false` under `[features]` so CSV fanout cannot bypass the `spawn_agent` hook path.
+> - `statusMessage` is optional and also serves as the hook's display name in Codex's `/hooks` panel.
 > - To customize the limit per config without exporting a global shell variable, prefix the command:
 >   `command = 'CODEX_MAX_AGENT_DEPTH=3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-agent-depth-guard.py"'`
 

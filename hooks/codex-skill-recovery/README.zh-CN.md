@@ -52,6 +52,7 @@ matcher = "compact|resume"
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
+statusMessage = "codex-skill-recovery: recover skills after compaction"
 ```
 
 #### 方式 B：`~/.codex/hooks.json`
@@ -67,7 +68,8 @@ command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py\""
+            "command": "python3 \"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py\"",
+            "statusMessage": "codex-skill-recovery: recover skills after compaction"
           }
         ]
       }
@@ -81,6 +83,7 @@ command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
 1. **同一配置层二选一（`config.toml` 与 `hooks.json` 不可混用）**：如果同一配置层（例如用户级 `~/.codex/`）同时在 `config.toml` 和 `hooks.json` 中定义了非空 hooks，Codex 每次启动都会输出 `error` 级告警（`loading hooks from both ... prefer a single representation for this layer`）。请统一只保留一种配置载体。
 2. **首次启用须确认 Hook Trust**：从 **Codex `0.172.0+`** 起，所有非托管的用户级/项目级 hook 默认为 `Untrusted`，未确认信任前不会执行。完成配置（或修改 hook 配置）后，请打开交互式 Codex TUI，在启动审阅提示或 `/hooks` 面板中点选信任（信任记录会自动写入 `~/.codex/config.toml` 的 `[hooks.state]`）；非交互自动化或 CI 场景可传入 `--dangerously-bypass-hook-trust`。
 3. **关于 `additionalContextLimit`（可选）**：Codex 对单条 `additionalContext` 默认在超过 `2,500` tokens 时触发溢出截断。本脚本默认已内置 `2,200` tokens 硬预算与分级降级，开箱即用无需额外配置；如在超多并发 skill 或组合钩子场景下希望放宽/关闭 Codex 侧溢出阈值，可在该命令 hook 条目中按需设置 `additionalContextLimit = 4096`（设为 `0` 表示对该 hook 禁用溢出）。
+4. **关于 `statusMessage`（可选）**：`statusMessage` 既是钩子运行时的状态提示，也会同时作为 Codex `/hooks` 面板中的显示名称。
 
 ## 工作原理简述
 

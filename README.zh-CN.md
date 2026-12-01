@@ -194,6 +194,7 @@ matcher = "spawn_agent$"
 [[hooks.PreToolUse.hooks]]
 type = "command"
 command = '"${CODEX_HOME:-$HOME/.codex}/hooks/codex-agent-depth-guard.py"'
+statusMessage = "codex-agent-depth-guard: enforce subagent depth limit"
 timeout = 10
 ```
 
@@ -217,6 +218,7 @@ matcher = "compact|resume"
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"'
+statusMessage = "codex-skill-recovery: recover skills after compaction"
 ```
 
 首次启用需在 Codex TUI 中确认 Hook Trust（`0.172.0+`，非交互场景传 `--dangerously-bypass-hook-trust`）。`hooks.json` 备选写法、可选 `additionalContextLimit` 与已知边界见 [`hooks/codex-skill-recovery/README.zh-CN.md`](hooks/codex-skill-recovery/README.zh-CN.md)。
