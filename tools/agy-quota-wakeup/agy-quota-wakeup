@@ -128,6 +128,7 @@ EFFORT_RANK = {
     "xhigh": 4,
     "max": 5,
 }
+GEMINI_FAMILY_PRIORITY = ("hydrogen", "neon", "carbon")
 ISO_RFC3339_RE = re.compile(
     r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9])"
     r"(?:\.([0-9]+))?(?:([Zz])|([+-])([01][0-9]|2[0-3]):?([0-5][0-9]))?"
@@ -556,6 +557,16 @@ def _model_sort_parts(model_id: str) -> Tuple[int, Tuple[int, ...]]:
     return effort_rank, nums
 
 
+def _gemini_family_tier(model_id_lower: str) -> int:
+    m = EFFORT_SUFFIX_RE.search(model_id_lower)
+    base = model_id_lower[: m.start()] if m else model_id_lower
+    tokens = set(base.split("-"))
+    for tier, family in enumerate(GEMINI_FAMILY_PRIORITY):
+        if family in tokens:
+            return tier
+    return len(GEMINI_FAMILY_PRIORITY)
+
+
 def pick_wakeup_model(pool: str, models: Sequence[Tuple[str, str]]) -> str:
     """Pick the most cost-effective current model ID for `pool` (`gemini` or `3p`)."""
     candidates: List[Tuple[int, int, Tuple[int, ...], str]] = []
@@ -565,7 +576,7 @@ def pick_wakeup_model(pool: str, models: Sequence[Tuple[str, str]]) -> str:
             low = mid.lower()
             if not low.startswith("gemini-") or "orchestrator" in low:
                 continue
-            tier = 0 if "flash" in low else 1
+            tier = _gemini_family_tier(low)
             effort_rank, neg_nums = _model_sort_parts(low)
             candidates.append((tier, effort_rank, neg_nums, mid))
     elif pool == "3p":
@@ -607,7 +618,10 @@ def build_wakeup_command(agy_bin: str, model_id: str) -> List[str]:
     cmd = [agy_bin, "--agent", CHAT_ONLY_AGENT_NAME, "--model", model_id]
     m = EFFORT_SUFFIX_RE.search(model_id)
     suffix = m.group(1).lower() if m else ""
-    if suffix in ("", "low"):
+    # Only pass `--effort low` when the selected model ID explicitly carries `-low`:
+    # non-low suffixes conflict with `--effort=low`, and suffixless models that do not
+    # support reasoning effort reject `--effort` outright with `invalid model selection`.
+    if suffix == "low":
         cmd += ["--effort", "low"]
     cmd += [
         "--disable-slash-commands",

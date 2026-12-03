@@ -120,34 +120,97 @@ class ModelAndEffortResolutionTests(unittest.TestCase):
     def test_short_aliases_and_full_slugs(self):
         opts = fa.DEFAULT_CONFIG_OPTIONS
         self.assertEqual(("gemini-4-carbon", None), core.match_acp_model(None, opts))
+        self.assertEqual(("gemini-4-neon", None), core.match_acp_model("neon", opts))
         self.assertEqual(("gemini-4-carbon", None), core.match_acp_model("carbon", opts))
-        self.assertEqual(("gemini-3.8-flash", None), core.match_acp_model("flash", opts))
         self.assertEqual(("gemini-4-hydrogen", None), core.match_acp_model("hydrogen", opts))
-        self.assertEqual(("gemini-4-argon", None), core.match_acp_model("argon", opts))
         self.assertEqual(("gemini-pro-orchestrator", None), core.match_acp_model("orchestrator", opts))
-        self.assertEqual(("gpt-oss-120b-medium", None), core.match_acp_model("gpt-oss-120b-medium", opts))
+        self.assertEqual(
+            ("gemini-pro-orchestrator-neon", None),
+            core.match_acp_model("orchestrator-neon", opts),
+        )
+        self.assertEqual(
+            ("gemini-pro-orchestrator-argon", None),
+            core.match_acp_model("orchestrator-argon", opts),
+        )
+        self.assertEqual(
+            ("gemini-pro-orchestrator-argon", None),
+            core.match_acp_model("gemini-pro-orchestrator-argon", opts),
+        )
+        self.assertEqual(("claude-opus-5-5", None), core.match_acp_model("claude-opus-5-5", opts))
+        self.assertEqual(("claude-sonnet-5-5", None), core.match_acp_model("claude-sonnet-5-5", opts))
         self.assertEqual(
             ("gemini-4-hydrogen", "xhigh"),
             core.match_acp_model("gemini-4-hydrogen-xhigh", opts),
         )
         self.assertEqual(("gemini-4-carbon", "high"), core.match_acp_model("carbon-high", opts))
+        self.assertEqual(("gemini-4-neon", "high"), core.match_acp_model("neon-high", opts))
 
         with self.assertRaises(core.AgyError):
             core.match_acp_model("nonexistent-model", opts)
+
+    def test_short_alias_does_not_fallback_to_orchestrator_variant(self):
+        opts = fa.DEFAULT_CONFIG_OPTIONS
+        for bad in ("argon", "argon-high"):
+            with self.subTest(requested=bad):
+                with self.assertRaisesRegex(core.AgyError, r"unknown model"):
+                    core.match_acp_model(bad, opts)
+
+        # Explicit orchestrator requests and base aliases continue to resolve cleanly.
+        self.assertEqual(
+            ("gemini-pro-orchestrator-argon", None),
+            core.match_acp_model("orchestrator-argon", opts),
+        )
+        self.assertEqual(
+            ("gemini-pro-orchestrator-argon", "high"),
+            core.match_acp_model("orchestrator-argon-high", opts),
+        )
+        self.assertEqual(
+            ("gemini-pro-orchestrator-argon", None),
+            core.match_acp_model("gemini-pro-orchestrator-argon", opts),
+        )
+        self.assertEqual(
+            ("gemini-pro-orchestrator", None),
+            core.match_acp_model("orchestrator", opts),
+        )
+        self.assertEqual(("gemini-4-neon", None), core.match_acp_model("neon", opts))
+        self.assertEqual(("gemini-4-carbon", None), core.match_acp_model("carbon", opts))
+        self.assertEqual(("gemini-4-hydrogen", None), core.match_acp_model("hydrogen", opts))
+
+        # Non-standalone token containing "orchestrator" must not unlock orchestrator candidates,
+        # and retiring another base family also must not fall back to its orchestrator variant.
+        retired_neon_opts = [
+            {
+                "id": "model",
+                "currentValue": "gemini-4-carbon",
+                "options": [
+                    {"value": "gemini-4-carbon"},
+                    {"value": "gemini-pro-orchestrator-neon"},
+                    {"value": "gemini-pro-orchestrator-argon"},
+                ],
+            }
+        ]
+        for bad in ("neon", "neon-high", "myorchestrator-argon"):
+            with self.subTest(requested=bad):
+                with self.assertRaisesRegex(core.AgyError, r"unknown model"):
+                    core.match_acp_model(bad, retired_neon_opts)
+        self.assertEqual(
+            ("gemini-pro-orchestrator-neon", None),
+            core.match_acp_model("orchestrator-neon", retired_neon_opts),
+        )
 
     def test_version_tuple_prefers_highest_semver(self):
         opts = [
             {
                 "id": "model",
-                "currentValue": "gemini-3.8-flash",
+                "currentValue": "gemini-3.8-hydrogen",
                 "options": [
-                    {"value": "gemini-3.8-flash"},
-                    {"value": "gemini-4.10-flash"},
-                    {"value": "gemini-4.2-flash"},
+                    {"value": "gemini-3.8-hydrogen"},
+                    {"value": "gemini-4.10-hydrogen"},
+                    {"value": "gemini-4.2-hydrogen"},
                 ],
             }
         ]
-        self.assertEqual(("gemini-4.10-flash", None), core.match_acp_model("flash", opts))
+        self.assertEqual(("gemini-4.10-hydrogen", None), core.match_acp_model("hydrogen", opts))
 
     def test_effort_validation_and_orchestrator_omission(self):
         opts = fa.DEFAULT_CONFIG_OPTIONS
@@ -257,7 +320,7 @@ class CliAndTurnExecutionTests(BaseTestCase):
 
         # Exercise hidden --thread-id-file alias as well
         code, out, err = self.invoke([
-            "-m", "flash",
+            "-m", "hydrogen",
             "-e", "low",
             "-C", self.work,
             "--thread-id-file", str(sid_file),
@@ -272,7 +335,7 @@ class CliAndTurnExecutionTests(BaseTestCase):
 
         meta = self.parse_meta(err)
         self.assertEqual(sid, meta["session_id"])
-        self.assertEqual("gemini-3.8-flash", meta["model"])
+        self.assertEqual("gemini-4-hydrogen", meta["model"])
         self.assertEqual("low", meta["effort"])
         self.assertEqual("read-only", meta["sandbox"])
         self.assertTrue(meta["rules"])
@@ -290,7 +353,7 @@ class CliAndTurnExecutionTests(BaseTestCase):
         self.assertEqual(0, code2, err2)
         self.assertEqual("Turn 2 conclusion\n", out2)
         meta2 = self.parse_meta(err2)
-        self.assertEqual("gemini-3.8-flash", meta2["model"])
+        self.assertEqual("gemini-4-hydrogen", meta2["model"])
         self.assertEqual("low", meta2["effort"])
         rpcs2 = self.fake.calls()[1]["rpcs"]
         self.assertTrue(any(r.get("method") == "session/resume" and r["params"]["sessionId"] == sid for r in rpcs2))
@@ -894,7 +957,7 @@ class ListModelsInstallAgentsAndPreflightTests(BaseTestCase):
     def test_list_models_filters_stderr_skips_preflight_and_leaves_acp_queue_intact(self):
         # Remove agents dir to prove --list-models does not trigger pre-flight check
         shutil.rmtree(self.agents_dir)
-        expected_out = "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\ngemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
+        expected_out = "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
         self.fake.set_models_response(
             stdout=expected_out,
             stderr="Fetching available models...\nI0000 glog noise\n",

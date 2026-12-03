@@ -77,18 +77,26 @@ SAMPLE_USAGE = {
 }
 
 SAMPLE_MODELS_STDOUT = """\
+gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
 gemini-4-carbon-medium\tGemini 4 Carbon (Medium)
 gemini-4-carbon-high\tGemini 4 Carbon (High)
 gemini-4-carbon-low\tGemini 4 Carbon (Low)
+gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)
+gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
 gemini-pro-orchestrator\tOrchestrator (Carbon)
-gemini-3.8-flash-high\tGemini 3.8 Flash (High)
-gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)
-gemini-3.8-flash-low\tGemini 3.8 Flash (Low)
+gemini-pro-orchestrator-argon\tOrchestrator (Argon)
 claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-5-high\tClaude Opus 5.5 (High)
 claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
 claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
 claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
-gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
 """
 
 
@@ -179,17 +187,17 @@ class AgyQuotaWakeupTests(unittest.TestCase):
 
     def test_chat_only_wakeup_agent_and_flags(self) -> None:
         models = mod.parse_models_output(SAMPLE_MODELS_STDOUT)
-        self.assertEqual(mod.pick_wakeup_model("gemini", models), "gemini-3.8-flash-low")
+        self.assertEqual(mod.pick_wakeup_model("gemini", models), "gemini-4-hydrogen-low")
         self.assertEqual(mod.pick_wakeup_model("3p", models), "claude-sonnet-5-5-low")
 
         future_models = mod.parse_models_output(
             SAMPLE_MODELS_STDOUT
-            + "gemini-4-flash-low\tGemini 4 Flash (Low)\n"
-            + "gemini-4.2-flash-low\tGemini 4.2 Flash (Low)\n"
+            + "gemini-4.1-hydrogen-low\tGemini 4.1 Hydrogen (Low)\n"
+            + "gemini-4.2-hydrogen-low\tGemini 4.2 Hydrogen (Low)\n"
             + "claude-sonnet-6-low\tClaude Sonnet 6 (Low)\n"
             + "claude-sonnet-6-1-low\tClaude Sonnet 6.1 (Low)\n"
         )
-        self.assertEqual(mod.pick_wakeup_model("gemini", future_models), "gemini-4.2-flash-low")
+        self.assertEqual(mod.pick_wakeup_model("gemini", future_models), "gemini-4.2-hydrogen-low")
         self.assertEqual(mod.pick_wakeup_model("3p", future_models), "claude-sonnet-6-1-low")
 
         cmd = mod.build_wakeup_command("/usr/local/bin/agy", "claude-sonnet-5-5-low")
@@ -199,8 +207,14 @@ class AgyQuotaWakeupTests(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", cmd)
         self.assertNotIn("--sandbox", cmd)
 
-        cmd_gpt = mod.build_wakeup_command("/usr/local/bin/agy", "gpt-oss-120b-medium")
-        self.assertNotIn("--effort", cmd_gpt)
+        cmd_med = mod.build_wakeup_command("/usr/local/bin/agy", "claude-sonnet-5-5-medium")
+        self.assertNotIn("--effort", cmd_med)
+        cmd_high = mod.build_wakeup_command("/usr/local/bin/agy", "gemini-4-neon-high")
+        self.assertNotIn("--effort", cmd_high)
+        cmd_no_suffix = mod.build_wakeup_command("/usr/local/bin/agy", "gemini-5-nova")
+        self.assertNotIn("--effort", cmd_no_suffix)
+        cmd_3p_no_suffix = mod.build_wakeup_command("/usr/local/bin/agy", "deepseek-r2")
+        self.assertNotIn("--effort", cmd_3p_no_suffix)
 
         with tempfile.TemporaryDirectory() as td:
             agent_file = mod.write_chat_only_agent(Path(td))
@@ -214,6 +228,197 @@ class AgyQuotaWakeupTests(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", fb_cmd)
         self.assertNotIn("--sandbox", fb_cmd)
 
+    def test_pick_wakeup_model_gemini_priority_fallback_and_override(self) -> None:
+        # 1) Explicit fallback order when hydrogen is absent: neon > carbon > unknown (even if unknown sorts alphabetically earlier)
+        no_hydrogen = [
+            ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+            ("gemini-4-neon-low", "Gemini 4 Neon (Low)"),
+            ("gemini-pro-orchestrator-hydrogen", "Orchestrator (Hydrogen)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", no_hydrogen), "gemini-4-neon-low")
+
+        # 1b) Only neon left (including without -low suffix)
+        only_neon_no_low = [
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+            ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+            ("gemini-pro-orchestrator-hydrogen", "Orchestrator (Hydrogen)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", only_neon_no_low), "gemini-4-neon-medium")
+
+        # 2) When hydrogen and neon are absent: carbon > unknown
+        no_hydrogen_no_neon = [
+            ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
+            ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", no_hydrogen_no_neon), "gemini-4-carbon-low")
+
+        # 2b) Only carbon left without -low suffix
+        only_carbon_high = [
+            ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+            ("gemini-4-carbon-xhigh", "Gemini 4 Carbon (XHigh)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", only_carbon_high), "gemini-4-carbon-high")
+
+        # 3) Unknown Gemini families fallback: lowest effort, then newest version (works with or without -low / effort suffix)
+        unknown_only = [
+            ("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
+            ("gemini-5-argon-medium", "Gemini 5 Argon (Medium)"),
+            ("gemini-5-argon-low", "Gemini 5 Argon (Low)"),
+            ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", unknown_only), "gemini-5-argon-low")
+
+        unknown_no_low = [
+            ("gemini-5-nova-high", "Gemini 5 Nova (High)"),
+            ("gemini-5-nova-medium", "Gemini 5 Nova (Medium)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", unknown_no_low), "gemini-5-nova-medium")
+
+        unknown_suffixless = [
+            ("gemini-5-nova", "Gemini 5 Nova"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", unknown_suffixless), "gemini-5-nova")
+        self.assertEqual(
+            mod.pick_wakeup_model(
+                "gemini",
+                [
+                    ("gemini-5-nova-medium", "Gemini 5 Nova (Medium)"),
+                    ("gemini-5-nova", "Gemini 5 Nova"),
+                ],
+            ),
+            "gemini-5-nova",
+        )
+
+        # 4) Token-boundary matching avoids substring false positives
+        substring_trap = [
+            ("gemini-4-dehydrogen-low", "Gemini 4 Dehydrogen (Low)"),
+            ("gemini-4-hydrogenx-low", "Gemini 4 HydrogenX (Low)"),
+            ("gemini-4-neonx-low", "Gemini 4 NeonX (Low)"),
+            ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", substring_trap), "gemini-4-carbon-low")
+
+        # 5) Orchestrator models are always excluded even if they carry a preferred family token
+        orchestrator_trap = [
+            ("gemini-pro-orchestrator-hydrogen", "Orchestrator (Hydrogen)"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ]
+        self.assertEqual(mod.pick_wakeup_model("gemini", orchestrator_trap), "gemini-4-neon-high")
+        with self.assertRaises(RuntimeError):
+            mod.pick_wakeup_model("gemini", [("gemini-pro-orchestrator-hydrogen", "Orchestrator (Hydrogen)")])
+
+        # 6) 3p pool fallback order (sonnet > haiku > gpt > opus > other non-gemini), resilient to missing -low / effort suffix
+        self.assertEqual(
+            mod.pick_wakeup_model(
+                "3p",
+                [
+                    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+                    ("claude-haiku-5-low", "Claude Haiku 5 (Low)"),
+                ],
+            ),
+            "claude-haiku-5-low",
+        )
+        self.assertEqual(
+            mod.pick_wakeup_model(
+                "3p",
+                [
+                    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+                    ("gpt-5-mini-low", "GPT 5 Mini (Low)"),
+                ],
+            ),
+            "gpt-5-mini-low",
+        )
+        # Only opus left (and no -low variant)
+        self.assertEqual(
+            mod.pick_wakeup_model(
+                "3p",
+                [
+                    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+                    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+                    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+                ],
+            ),
+            "claude-opus-5-5-medium",
+        )
+        # All known 3p families absent -> falls back to arbitrary unknown 3p model (with or without effort suffix)
+        self.assertEqual(
+            mod.pick_wakeup_model(
+                "3p",
+                [
+                    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+                    ("deepseek-r2-high", "DeepSeek R2 (High)"),
+                ],
+            ),
+            "deepseek-r2-high",
+        )
+        self.assertEqual(
+            mod.pick_wakeup_model(
+                "3p",
+                [
+                    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+                    ("kimi-k3", "Kimi K3"),
+                ],
+            ),
+            "kimi-k3",
+        )
+
+        # 7) --gemini-model manual override bypasses automatic model selection
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            st_dir = d / "state"
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.22'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+            active_usage = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.9,
+                                        "reset_time": "2026-12-01T00:00:00Z",
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            out_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_dir)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(active_usage, 1)):
+                    with mock.patch.object(mod, "fetch_available_models") as mock_models:
+                        with redirect_stdout(out_buf):
+                            rc = mod.main(
+                                [
+                                    "run",
+                                    "--dry-run",
+                                    "--force",
+                                    "--pools",
+                                    "gemini",
+                                    "--gemini-model",
+                                    "gemini-4-neon-low",
+                                    "--agy-bin",
+                                    str(fake_agy),
+                                ]
+                            )
+            self.assertEqual(rc, 0)
+            mock_models.assert_not_called()
+            rec = json.loads(out_buf.getvalue().strip())
+            self.assertEqual(rec["pools"]["gemini"]["action"], "dry_run_would_wake")
+            self.assertEqual(rec["pools"]["gemini"]["selected_model"], "gemini-4-neon-low")
+
     def test_send_wakeup_request_primary_and_fallback(self) -> None:
         calls = []
 
@@ -221,7 +426,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             calls.append((list(cmd), with_chat_only_agent))
             return {"status": "SUCCESS", "response": "OK"}
 
-        res, mode, perr = mod.send_wakeup_request("agy", "gemini-3.8-flash-low", {}, runner=fake_runner_ok)
+        res, mode, perr = mod.send_wakeup_request("agy", "gemini-4-hydrogen-low", {}, runner=fake_runner_ok)
         self.assertEqual(mode, "chat_only")
         self.assertIsNone(perr)
         self.assertEqual(len(calls), 1)
@@ -235,7 +440,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                 raise RuntimeError("unknown frontmatter key excludeDefaultComponents")
             return {"status": "SUCCESS", "response": "OK"}
 
-        res2, mode2, perr2 = mod.send_wakeup_request("agy", "gemini-3.8-flash-low", {}, runner=fake_runner_fallback)
+        res2, mode2, perr2 = mod.send_wakeup_request("agy", "gemini-4-hydrogen-low", {}, runner=fake_runner_fallback)
         self.assertEqual(mode2, "standard_fallback")
         self.assertIn("excludeDefaultComponents", perr2 or "")
         self.assertEqual(len(calls), 2)
@@ -251,7 +456,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                 raise RuntimeError('agy exited with 1: unknown agent "quota-wakeup" in /tmp/agy-quota-wakeup-x')
             return {"status": "SUCCESS", "response": "OK"}
 
-        res3, mode3, _ = mod.send_wakeup_request("agy", "gemini-3.8-flash-low", {}, runner=fake_runner_agent_missing)
+        res3, mode3, _ = mod.send_wakeup_request("agy", "gemini-4-hydrogen-low", {}, runner=fake_runner_agent_missing)
         self.assertEqual(mode3, "standard_fallback")
         self.assertEqual(len(calls), 2)
 
@@ -267,7 +472,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                 raise RuntimeError(f"agy exited with 2: {compact}")
             return {"status": "SUCCESS", "response": "OK"}
 
-        _, mode4, _ = mod.send_wakeup_request("agy", "gemini-3.8-flash-low", {}, runner=fake_runner_unknown_flag_plural)
+        _, mode4, _ = mod.send_wakeup_request("agy", "gemini-4-hydrogen-low", {}, runner=fake_runner_unknown_flag_plural)
         self.assertEqual(mode4, "standard_fallback")
         self.assertEqual(len(calls), 2)
 
@@ -286,7 +491,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                 raise _exc
 
             with self.assertRaises(type(bad_err)):
-                mod.send_wakeup_request("agy", "gemini-3.8-flash-low", {}, runner=fake_runner_bad)
+                mod.send_wakeup_request("agy", "gemini-4-hydrogen-low", {}, runner=fake_runner_bad)
             self.assertEqual(len(calls), 1)
 
     def test_clean_env_and_systemd_unit_escaping(self) -> None:
@@ -582,7 +787,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                         side_effect=[(unactivated_t1, 1), (unactivated_t2, 1), RuntimeError("recheck network blip")],
                     ):
                         with mock.patch.object(
-                            mod, "fetch_available_models", return_value=[("gemini-3.8-flash-low", "Flash Low")]
+                            mod, "fetch_available_models", return_value=[("gemini-4-hydrogen-low", "Hydrogen Low")]
                         ):
                             with mock.patch.object(
                                 mod,
@@ -1779,7 +1984,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                             mod,
                             "fetch_available_models",
                             return_value=[
-                                ("gemini-3.8-flash-low", "Flash Low"),
+                                ("gemini-4-hydrogen-low", "Hydrogen Low"),
                                 ("claude-sonnet-5-5-low", "Sonnet Low"),
                             ],
                         ):

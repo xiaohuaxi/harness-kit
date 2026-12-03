@@ -55,6 +55,7 @@ ACTION_TOOLS = {
 }
 
 EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh|max)\Z")
+ORCHESTRATOR_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])orchestrator(?![A-Za-z0-9])", re.IGNORECASE)
 AGY_FALLBACK_DIRS = (Path("/usr/local/bin"), Path("/opt/homebrew/bin"))
 
 
@@ -502,7 +503,7 @@ def steer_active_session(state_dir, session_id, message, timeout=10.0):
 # ---------------------------------------------------------------- model & effort resolution
 
 def _parse_family_version(slug, short_name):
-    """Extract numeric version tuple from ``gemini-<ver>-<short>`` (e.g. (3, 8) or (4,))."""
+    """Extract numeric version tuple from ``gemini-<ver>-<short>`` (e.g. (4,) or (4, 10))."""
     suffix = "-" + short_name
     if not slug.endswith(suffix):
         return None
@@ -514,14 +515,15 @@ def _parse_family_version(slug, short_name):
 
 
 def match_acp_model(requested_model, config_options):
-    """Resolve ``requested_model`` against ACP's ``model`` configOption.
+    """Resolve ``requested_model`` against ACP's current ``model`` configOption values.
 
     Returns ``(target_model_id, implied_effort_or_None)``.
     Supports:
       - ``None``: keep current ACP model
-      - Exact ACP model option value (e.g. ``gemini-4-carbon``, ``gemini-3.8-flash``)
+      - Exact ACP model option value (e.g. ``gemini-4-carbon``, ``gemini-pro-orchestrator-argon``)
       - Full ``agy models`` slug with effort suffix (e.g. ``gemini-4-hydrogen-xhigh``)
-      - Short tier/family alias (e.g. ``carbon``, ``hydrogen``, ``argon``, ``flash``, ``orchestrator``)
+      - Short tier/family alias matched against active ACP options
+        (e.g. ``neon``, ``carbon``, ``hydrogen``, ``orchestrator``, ``orchestrator-argon``)
     """
     model_opt = next((c for c in (config_options or []) if c.get("id") == "model"), None)
     current = (model_opt or {}).get("currentValue")
@@ -551,10 +553,18 @@ def match_acp_model(requested_model, config_options):
     if requested_model == "orchestrator" and "gemini-pro-orchestrator" in values:
         return "gemini-pro-orchestrator", None
 
-    # Short name (e.g. carbon, flash, hydrogen, argon): prefer versioned slugs
-    # like gemini-4-carbon / gemini-3.8-flash over composite names like
-    # gemini-pro-orchestrator-argon, selecting the highest version tuple.
-    tail_hits = [v for v in values if v.endswith("-" + requested_model)]
+    # Short-name suffix match against ACP's actual options:
+    # exclude orchestrator variants unless the request itself contains a standalone
+    # "orchestrator" token, so retiring a base model (e.g. gemini-4-argon) does not
+    # silently fall back to gemini-pro-orchestrator-argon. When multiple versioned
+    # slugs match, pick the highest numeric version tuple.
+    allow_orchestrator = bool(ORCHESTRATOR_TOKEN_RE.search(requested_model))
+    tail_hits = [
+        v
+        for v in values
+        if v.endswith("-" + requested_model)
+        and (allow_orchestrator or not ORCHESTRATOR_TOKEN_RE.search(v))
+    ]
     versioned = [(ver, v) for v in tail_hits if (ver := _parse_family_version(v, requested_model)) is not None]
     if versioned:
         versioned.sort(key=lambda item: item[0] + (0,) * (6 - len(item[0])), reverse=True)

@@ -20,13 +20,14 @@ DEFAULT_CONFIG_OPTIONS = [
         "type": "select",
         "currentValue": "gemini-4-carbon",
         "options": [
+            {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
             {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
-            {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
             {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
             {"value": "gemini-pro-orchestrator", "name": "Gemini Pro Orchestrator"},
+            {"value": "gemini-pro-orchestrator-neon", "name": "Gemini Pro Orchestrator (Neon)"},
             {"value": "gemini-pro-orchestrator-argon", "name": "Gemini Pro Orchestrator (Argon)"},
-            {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
-            {"value": "gpt-oss-120b-medium", "name": "GPT OSS 120B"},
+            {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+            {"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
         ],
     },
     {
@@ -84,7 +85,7 @@ if sys.argv[1:2] == ["models"]:
     else:
         sys.stdout.write(
             "gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)\\n"
-            "gemini-3.8-flash-low\\tGemini 3.8 Flash (Low)\\n"
+            "gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)\\n"
         )
         sys.stdout.flush()
     sys.exit(mspec.get("code", 0))

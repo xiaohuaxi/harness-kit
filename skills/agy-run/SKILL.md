@@ -1,6 +1,6 @@
 ---
 name: agy-run
-description: Run, resume, or live-steer a bounded Gemini agent task through local agy (Antigravity CLI). Load when calling Gemini (including audio/video/PDF or image generation) from another agent family such as Codex or Claude Code; inside agy, load only when native invoke_subagent (which only inherits the current session model or runs flash, with inherited effort and sandbox) cannot satisfy the target model, reasoning effort, or sandbox mode—otherwise use invoke_subagent and do not load.
+description: Run, resume, or live-steer a bounded Gemini agent task through local agy (Antigravity CLI). Load when calling Gemini (including audio/video/PDF or image generation) from another agent family such as Codex or Claude Code; inside agy, load only when native invoke_subagent cannot satisfy the target model, reasoning effort, or sandbox mode—otherwise use invoke_subagent and do not load.
 ---
 
 # agy-run

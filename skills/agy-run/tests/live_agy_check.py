@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live integration checks against real ``agy acp`` (skipped unless ``AGY_LIVE=1``).
 
-Uses ``--no-rules`` and ``-m flash -e low`` by default to keep token consumption minimal.
+Uses ``--no-rules`` and ``-m hydrogen -e low`` by default to keep token consumption minimal.
 Requires managed ``agy-*.md`` definitions installed in ``~/.gemini/config/agents``
 (via ``agy_run.py --install-agents``) and a logged-in ``agy``.
 
@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 
 AGY_RUN = Path(__file__).resolve().parents[1] / "scripts" / "agy_run.py"
-MODEL = os.environ.get("AGY_LIVE_MODEL", "flash")
+MODEL = os.environ.get("AGY_LIVE_MODEL", "hydrogen")
 META_RE = re.compile(r"^AGY_RUN_META=(\{.*\})$", re.M)
 
 

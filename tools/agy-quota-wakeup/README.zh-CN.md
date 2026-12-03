@@ -15,7 +15,7 @@ AGY 的周额度窗口（`gemini-weekly` 与 `3p-weekly` 两套独立池）在�
    - **未激活**：`remaining_fraction == 1` 且 `reset_time` 为零值哨兵（`<= 1970-01-02 UTC`，如 `1970-01-01T00:00:00Z` / `0001-01-01T00:00:00Z`），或仍按旧版模式随当前时刻在 `now + 7天` 窗口内持续向前漂移；发送前会隔约 2.2 秒再做一次零消耗 `/usage` 同模式一致性复检。
 2. **最小 Chat-only 唤醒（带标准非 yolo 回退）**：仅当某池未激活时，优先在空临时目录内动态写入自包含的零工具配置（`.agents/agents/quota-wakeup.md`：`tools: []`、`inheritCustomizations: false`、`excludeDefaultComponents: true`），向目标池低思考深度模型发送一条单字 `OK` 请求（Gemini 池约 370 tokens，第三方池约 820 tokens、仅占周池约 `0.004%`）；若未来某版 `agy` 在发送前拒绝自定义配置或可选参数，自动回退到最精简的标准非 yolo 命令（`agy --model <id> --output-format json -p=...`，日志记录 `mode: "standard_fallback"`），随后复查 `/usage` 确认 7 天倒计时已锁定。
 3. **跨代与跨平台免维护**：
-   - 模型 ID 从 `agy models` 动态挑选最新一代 `Flash Low` / `Claude Sonnet Low`，后续模型换代无需改版本号；
+   - 模型 ID 从 `agy models` 动态挑选（Gemini 池按 `Hydrogen` → `Neon` → `Carbon` → 其他非 orchestrator Gemini 模型的显式家族优先级挑选，同优先级内优先低思考深度与新版本，当前即最新 `Hydrogen Low`；第三方池优先选择最新一代 `Claude Sonnet Low`），后续模型换代无需改版本号；
    - macOS 使用用户级 `~/Library/LaunchAgents`（`launchd` `StartCalendarInterval`、`RunAtLoad=false`），Linux 使用用户级 `~/.config/systemd/user/`（`systemd --user` timer `OnCalendar`，不设 `OnStartupSec` / `Persistent=true`），不触碰系统级目录或 root 权限。`install` 完成后会立即后台执行一次首跑；系统重启后不抢跑，顺延到下一个正常刻度，并配合默认 `--min-uptime 300` 兜底等待网络与本地服务就绪。
 
 ## 安全与防刷护栏
