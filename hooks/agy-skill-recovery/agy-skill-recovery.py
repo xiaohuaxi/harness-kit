@@ -33,8 +33,11 @@ PRETOOL_DENY_REASON = (
 )
 
 MAX_DESCRIPTION_CHARS = 120
+MAX_MESSAGE_UTF16_UNITS = 8_500
 CUSTOMIZATION_DIRS = (".agents", ".agent", "_agents", "_agent")
 TARGET_FM_KEYS = frozenset(("name", "description", "disable-model-invocation"))
+CONTROL_AND_LINE_SEP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+EXTRA_JSON_ESCAPE_RE = re.compile(r"[\x7f-\x9f\u2028\u2029]")
 
 USER_META_BOUNDARY_RE = re.compile(r"\r?\n</USER_REQUEST>\r?\n<ADDITIONAL_METADATA>(?:\r?\n|$)")
 SLASH_SKILL_RE = re.compile(
@@ -80,6 +83,15 @@ RECOVERY_RULES = (
     "only if the reply must follow a strict machine-readable format (e.g., raw JSON).\n\n"
     "Candidate skills active before compaction:"
 )
+RECOVERY_RULES_COMPACT = (
+    "Context compaction removed loaded skill bodies. Decide autonomously which candidates to keep or drop "
+    "against the ongoing task and context budget: evaluate `manual-only: yes` carefully (absent from `<skills>`), "
+    "check `origin: auto` critically (may only be inspected/edited), and do NOT `read_file` just to peek. "
+    "If keeping any, your FIRST tool call batch MUST ONLY `read_file` the chosen `SKILL.md` path(s) "
+    "(use shown `path` or `<skills>`); otherwise proceed directly. Report kept/dropped skills in one concise "
+    "line in the conversation's language (skip only for strict machine-readable output).\n\n"
+    "Candidate skills active before compaction:"
+)
 
 BufferLike = Union[bytes, mmap.mmap]
 StackEntry = Tuple[Optional[int], str, Any, int]
@@ -99,7 +111,7 @@ def _nonneg_int(val: Any) -> int:
 def estimate_tokens(text: Any) -> int:
     if not isinstance(text, str) or not text:
         return 0
-    return max(1, round(len(text.encode("utf-8")) / 3))
+    return max(1, round(len(text.encode("utf-8", errors="replace")) / 3))
 
 
 def format_token_count(tokens: int) -> str:
@@ -163,7 +175,7 @@ def parse_recovery_marker(obj: Any) -> Optional[Dict[str, Any]]:
         origin = item.get("origin")
         if not isinstance(name, str) or not name.strip():
             return None
-        if not isinstance(path, str) or not path.strip() or not os.path.isabs(path):
+        if not isinstance(path, str) or not path.strip() or "\x00" in path or not os.path.isabs(path):
             return None
         if origin not in ("manual", "auto"):
             return None
@@ -224,11 +236,26 @@ def extract_slash_skills(obj: Any) -> List[Tuple[str, str]]:
     ]
 
 
-def normalize_realpath(path_str: str, base_cwd: Optional[str] = None) -> str:
-    expanded = os.path.expanduser(path_str)
-    if base_cwd and not os.path.isabs(expanded):
-        expanded = os.path.join(base_cwd, expanded)
-    return os.path.realpath(expanded)
+def normalize_realpath(path_str: str, base_cwd: Optional[str] = None) -> Optional[str]:
+    if not isinstance(path_str, str) or not path_str or "\x00" in path_str:
+        return None
+    try:
+        expanded = os.path.expanduser(path_str)
+        if "\x00" in expanded:
+            return None
+        if not os.path.isabs(expanded) and base_cwd is not None:
+            if not isinstance(base_cwd, str) or "\x00" in base_cwd:
+                return None
+            if base_cwd:
+                expanded = os.path.join(base_cwd, expanded)
+        if "\x00" in expanded:
+            return None
+        rp = os.path.realpath(expanded)
+        if "\x00" in rp:
+            return None
+        return rp
+    except (OSError, UnicodeError, ValueError):
+        return None
 
 
 def _extract_single_read_file_path(tc: Any, base_cwd: Optional[str] = None) -> Optional[str]:
@@ -274,15 +301,25 @@ def extract_planner_info(obj: Dict[str, Any], base_cwd: Optional[str] = None) ->
 
 def resolve_transcript_file(payload: Dict[str, Any]) -> Optional[Path]:
     raw = payload.get("transcriptPath")
-    if not isinstance(raw, str) or not raw.strip():
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         return None
-    path = Path(os.path.expanduser(raw.strip()))
-    candidates = [path.with_name("transcript_full.jsonl"), path] if path.name == "transcript.jsonl" else [path]
+    try:
+        expanded = os.path.expanduser(raw.strip())
+        if "\x00" in expanded:
+            return None
+        path = Path(expanded)
+        candidates = (
+            [path.with_name("transcript_full.jsonl"), path]
+            if path.name == "transcript.jsonl"
+            else [path]
+        )
+    except (OSError, UnicodeError, ValueError):
+        return None
     for cand in candidates:
         try:
             if cand.is_file() and cand.stat().st_size > 0:
                 return cand
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             continue
     return None
 
@@ -663,18 +700,24 @@ def parse_skill_markdown(text: str) -> Tuple[Dict[str, str], str]:
 
 def _scan_skills_dir(skills_dir: Path) -> List[Path]:
     results: List[Path] = []
+    if "\x00" in str(skills_dir):
+        return results
     try:
         with os.scandir(skills_dir) as it:
             entries = sorted(it, key=lambda e: e.name)
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return results
     for entry in entries:
         try:
-            if entry.is_dir(follow_symlinks=True):
-                skill_file = Path(entry.path) / "SKILL.md"
-                if skill_file.is_file():
-                    results.append(skill_file)
-        except OSError:
+            if not entry.is_dir(follow_symlinks=True):
+                continue
+            with os.scandir(entry.path) as sub_it:
+                for sub_entry in sub_it:
+                    if sub_entry.name == "SKILL.md":
+                        if sub_entry.is_file(follow_symlinks=True):
+                            results.append(Path(entry.path) / "SKILL.md")
+                        break
+        except (OSError, UnicodeError, ValueError):
             continue
     return results
 
@@ -707,7 +750,7 @@ def _scan_skills_json(json_path: Path, base_dir: Path, repo_root: Optional[Path]
         if not isinstance(item, dict):
             continue
         raw_path = item.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
+        if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
             continue
         raw_include = item.get("include_only")
         raw_exclude = item.get("exclude")
@@ -715,13 +758,19 @@ def _scan_skills_json(json_path: Path, base_dir: Path, repo_root: Optional[Path]
         exclude = raw_exclude if isinstance(raw_exclude, list) else None
         if include_only is not None and not include_only:
             continue
-        p = Path(os.path.expanduser(raw_path.strip()))
-        if not p.is_absolute():
-            candidate = base_dir / p
-            if candidate.exists() or repo_root is None or not (repo_root / p).exists():
-                p = candidate
-            else:
-                p = repo_root / p
+        try:
+            expanded = os.path.expanduser(raw_path.strip())
+            if "\x00" in expanded:
+                continue
+            p = Path(expanded)
+            if not p.is_absolute():
+                candidate = base_dir / p
+                if candidate.exists() or repo_root is None or not (repo_root / p).exists():
+                    p = candidate
+                else:
+                    p = repo_root / p
+        except (OSError, UnicodeError, ValueError):
+            continue
         for skill_file in _scan_skills_dir(p):
             dir_name = skill_file.parent.name
             if include_only is not None and not _matches_any_pattern(dir_name, include_only):
@@ -756,16 +805,18 @@ def _scan_plugins_dir(
     plugin_overrides: Optional[Dict[str, bool]] = None,
 ) -> List[Path]:
     found: List[Path] = []
+    if "\x00" in str(plugins_dir):
+        return found
     try:
         with os.scandir(plugins_dir) as it:
             entries = sorted(it, key=lambda e: e.name)
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return found
     for entry in entries:
         try:
             if not entry.is_dir(follow_symlinks=True):
                 continue
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             continue
         dir_name = entry.name
         plugin_dir = Path(entry.path)
@@ -774,7 +825,11 @@ def _scan_plugins_dir(
                 continue
         else:
             plugin_json = plugin_dir / "plugin.json"
-            if plugin_json.is_file():
+            try:
+                has_plugin_json = plugin_json.is_file()
+            except (OSError, UnicodeError, ValueError):
+                has_plugin_json = False
+            if has_plugin_json:
                 try:
                     with open(plugin_json, "r", encoding="utf-8") as fh:
                         meta = json.load(fh)
@@ -782,20 +837,33 @@ def _scan_plugins_dir(
                         continue
                 except Exception:
                     pass
-        if (plugin_dir / "skills").is_dir():
+        try:
+            has_skills = (plugin_dir / "skills").is_dir()
+        except (OSError, UnicodeError, ValueError):
+            has_skills = False
+        if has_skills:
             found.extend(_scan_skills_dir(plugin_dir / "skills"))
     return found
 
 
 def _workspace_ancestor_chain(start_dir: Path) -> List[Path]:
-    current = Path(os.path.abspath(str(start_dir)))
-    if not current.is_dir():
+    raw_str = str(start_dir)
+    if "\x00" in raw_str:
+        return []
+    try:
+        current = Path(os.path.abspath(raw_str))
+        if not current.is_dir():
+            return []
+    except (OSError, UnicodeError, ValueError):
         return []
     chain: List[Path] = []
     while True:
         chain.append(current)
-        if (current / ".git").exists():
-            return chain
+        try:
+            if (current / ".git").exists():
+                return chain
+        except (OSError, UnicodeError, ValueError):
+            pass
         if current.parent == current:
             return [chain[0]]
         current = current.parent
@@ -809,9 +877,8 @@ def discover_skill_files(payload: Dict[str, Any]) -> List[Tuple[Path, bool]]:
 
     def add_paths(paths: Sequence[Path], *, is_builtin: bool = False) -> None:
         for p in paths:
-            try:
-                rp = os.path.realpath(str(p))
-            except OSError:
+            rp = normalize_realpath(str(p))
+            if rp is None:
                 continue
             if rp not in seen_real:
                 seen_real.add(rp)
@@ -823,13 +890,20 @@ def discover_skill_files(payload: Dict[str, Any]) -> List[Tuple[Path, bool]]:
         raw_starts.extend(payload["workspacePaths"])
     seen_starts: Set[str] = set()
     for raw in raw_starts:
-        if not isinstance(raw, str) or not raw.strip():
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
             continue
-        p = Path(os.path.expanduser(raw.strip()))
-        key = os.path.realpath(str(p))
-        if key in seen_starts:
+        stripped = raw.strip()
+        key = normalize_realpath(stripped)
+        if key is None or key in seen_starts:
             continue
         seen_starts.add(key)
+        try:
+            expanded = os.path.expanduser(stripped)
+            if "\x00" in expanded:
+                continue
+            p = Path(expanded)
+        except (OSError, UnicodeError, ValueError):
+            continue
         chain = _workspace_ancestor_chain(p)
         if not chain:
             continue
@@ -837,17 +911,25 @@ def discover_skill_files(payload: Dict[str, Any]) -> List[Tuple[Path, bool]]:
         for ancestor in chain:
             for dot_name in CUSTOMIZATION_DIRS:
                 dot_dir = ancestor / dot_name
-                if not dot_dir.is_dir():
+                try:
+                    if not dot_dir.is_dir():
+                        continue
+                    has_skills_json = (dot_dir / "skills.json").is_file()
+                except (OSError, UnicodeError, ValueError):
                     continue
                 add_paths(_scan_skills_dir(dot_dir / "skills"))
-                if (dot_dir / "skills.json").is_file():
+                if has_skills_json:
                     add_paths(_scan_skills_json(dot_dir / "skills.json", ancestor, repo_root))
                 add_paths(_scan_plugins_dir(dot_dir / "plugins", plugin_overrides))
 
     # 2. User global locations
     global_config = home / ".gemini" / "config"
     add_paths(_scan_skills_dir(global_config / "skills"))
-    if (global_config / "skills.json").is_file():
+    try:
+        has_global_skills_json = (global_config / "skills.json").is_file()
+    except (OSError, UnicodeError, ValueError):
+        has_global_skills_json = False
+    if has_global_skills_json:
         add_paths(_scan_skills_json(global_config / "skills.json", global_config, home))
     add_paths(_scan_plugins_dir(global_config / "plugins", plugin_overrides))
     add_paths(_scan_skills_dir(home / ".gemini" / "antigravity-cli" / "skills"))
@@ -871,10 +953,12 @@ def load_skill_index(
     by_realpath: Dict[str, Dict[str, Any]] = {}
     by_name: Dict[str, List[Dict[str, Any]]] = {}
     for path, is_builtin in skill_files:
+        rp = normalize_realpath(str(path))
+        if rp is None:
+            continue
         try:
             raw_bytes = path.read_bytes()
-            rp = os.path.realpath(str(path))
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             continue
         fields, body = parse_skill_markdown(raw_bytes.decode("utf-8", errors="replace"))
         name = fields.get("name", "").strip() or path.parent.name
@@ -909,15 +993,25 @@ def resolve_manual_skill(
     return next((m for m in matches if m["body_norm"] == target_norm), matches[0])
 
 
+def _update_activity(entry: Dict[str, Any], event_seq: int, item_idx: int) -> None:
+    prev_seq = entry.get("last_active_seq", 0)
+    if event_seq > prev_seq:
+        entry["last_active_seq"] = event_seq
+        entry["last_item_idx"] = item_idx
+    elif event_seq == prev_seq:
+        entry["last_item_idx"] = min(entry.get("last_item_idx", item_idx), item_idx)
+
+
 def _apply_normal_event(
     kind: str,
     data: Any,
     active: Dict[str, Dict[str, Any]],
     by_realpath: Dict[str, Dict[str, Any]],
     by_name: Dict[str, List[Dict[str, Any]]],
+    event_seq: int,
 ) -> None:
     if kind == "user":
-        for name, body in data:
+        for item_idx, (name, body) in enumerate(data):
             info = resolve_manual_skill(name, body, by_name)
             if info is not None:
                 rp = info["realpath"]
@@ -926,24 +1020,35 @@ def _apply_normal_event(
                     k for k, v in active.items() if k != rp and v["name"] in evict_names
                 ]:
                     del active[old_rp]
-                active[rp] = {
+                prev_entry = active.get(rp)
+                new_entry: Dict[str, Any] = {
                     "realpath": rp,
                     "name": info["name"],
                     "path": info["path"],
                     "origin": "manual",
                     "status": "active",
+                    "last_active_seq": prev_entry["last_active_seq"] if prev_entry is not None else 0,
+                    "last_item_idx": prev_entry.get("last_item_idx", 0) if prev_entry is not None else 0,
                 }
+                _update_activity(new_entry, event_seq, item_idx)
+                active[rp] = new_entry
     elif kind == "planner":
-        for rp in data["completed_reads"]:
+        for item_idx, rp in enumerate(data["completed_reads"]):
             info = by_realpath.get(rp)
-            if info is not None and rp not in active:
+            if info is None:
+                continue
+            if rp not in active:
                 active[rp] = {
                     "realpath": rp,
                     "name": info["name"],
                     "path": info["path"],
                     "origin": "auto",
                     "status": "active",
+                    "last_active_seq": event_seq,
+                    "last_item_idx": item_idx,
                 }
+            else:
+                _update_activity(active[rp], event_seq, item_idx)
 
 
 def replay_active_skills(
@@ -954,11 +1059,13 @@ def replay_active_skills(
     base_cwd: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     active: Dict[str, Dict[str, Any]] = {}
+    seq = 0
 
     for epoch_idx, events in enumerate(epochs):
         if epoch_idx == 0:
             for kind, data, _ in events:
-                _apply_normal_event(kind, data, active, by_realpath, by_name)
+                seq += 1
+                _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
             continue
 
         last_marker_pos = -1
@@ -969,12 +1076,16 @@ def replay_active_skills(
 
         if last_marker_pos < 0 or last_marker_offered is None:
             for kind, data, _ in events:
-                _apply_normal_event(kind, data, active, by_realpath, by_name)
+                seq += 1
+                _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
             continue
 
         # 1. Events before the recovery marker M
         for kind, data, _ in events[:last_marker_pos]:
-            _apply_normal_event(kind, data, active, by_realpath, by_name)
+            seq += 1
+            _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
+
+        seq += 1  # marker M
 
         # 2. Unified interrupt-resilient decision window:
         #    from M until the first USER_INPUT that occurs AFTER at least one PLANNER_RESPONSE.
@@ -991,53 +1102,72 @@ def replay_active_skills(
         if not seen_planner:
             # No PLANNER_RESPONSE after M -> passthrough existing active skills unchanged
             for kind, data, _ in tail:
+                seq += 1
                 if kind == "user":
-                    _apply_normal_event(kind, data, active, by_realpath, by_name)
+                    _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
             continue
 
-        window_events = tail[:window_end]
-        window_read_paths: Set[str] = set()
-        for kind, data, _ in window_events:
+        window_events_with_seq: List[Tuple[int, str, Any]] = []
+        for kind, data, _ in tail[:window_end]:
+            seq += 1
+            window_events_with_seq.append((seq, kind, data))
+
+        window_read_last_pos: Dict[str, Tuple[int, int]] = {}
+        for ev_seq, kind, data in window_events_with_seq:
             if kind == "planner":
-                window_read_paths.update(data["completed_reads"])
+                for item_idx, rp in enumerate(data["completed_reads"]):
+                    prev_pos = window_read_last_pos.get(rp)
+                    if prev_pos is None or ev_seq > prev_pos[0]:
+                        window_read_last_pos[rp] = (ev_seq, item_idx)
 
         offered_rps: Set[str] = set()
         for item in last_marker_offered:
             rp = normalize_realpath(item["path"], base_cwd=base_cwd)
+            if rp is None:
+                continue
             offered_rps.add(rp)
             if rp not in active:
                 continue
-            if rp in window_read_paths:
+            if rp in window_read_last_pos:
                 active[rp]["status"] = "retained"
+                read_seq, read_idx = window_read_last_pos[rp]
+                _update_activity(active[rp], read_seq, read_idx)
                 if item["origin"] == "manual":
                     active[rp]["origin"] = "manual"
             else:
                 active.pop(rp, None)
 
         # Apply any manual /skill invocations inside the decision window (e.g., user interrupt re-invoke)
-        for kind, data, _ in window_events:
+        for ev_seq, kind, data in window_events_with_seq:
             if kind == "user":
-                _apply_normal_event(kind, data, active, by_realpath, by_name)
+                _apply_normal_event(kind, data, active, by_realpath, by_name, ev_seq)
 
         # Add any other installed SKILL.md successfully read inside the window
-        for kind, data, _ in window_events:
+        for ev_seq, kind, data in window_events_with_seq:
             if kind == "planner":
-                for rp in data["completed_reads"]:
+                for item_idx, rp in enumerate(data["completed_reads"]):
                     if rp in offered_rps:
                         continue
                     info = by_realpath.get(rp)
-                    if info is not None and rp not in active:
+                    if info is None:
+                        continue
+                    if rp not in active:
                         active[rp] = {
                             "realpath": rp,
                             "name": info["name"],
                             "path": info["path"],
                             "origin": "auto",
                             "status": "active",
+                            "last_active_seq": ev_seq,
+                            "last_item_idx": item_idx,
                         }
+                    else:
+                        _update_activity(active[rp], ev_seq, item_idx)
 
         # 3. Events after the decision window closes
         for kind, data, _ in tail[window_end:]:
-            _apply_normal_event(kind, data, active, by_realpath, by_name)
+            seq += 1
+            _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
 
     # Post-checkpoint deduplication:
     # - Manual /name re-invocation evicts by realpath OR matching name
@@ -1074,13 +1204,67 @@ def replay_active_skills(
                 "description": info["description"],
                 "is_builtin": info["is_builtin"],
                 "is_ambiguous": len(by_name.get(info["name"], [])) > 1,
+                "last_active_seq": entry["last_active_seq"],
+                "last_item_idx": entry.get("last_item_idx", 0),
             }
         )
     return resolved
 
 
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le", errors="replace")) // 2
+
+
+def _escape_json_single_line(json_text: str) -> str:
+    return EXTRA_JSON_ESCAPE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", json_text)
+
+
+def _sanitize_single_line(text: str) -> str:
+    cleaned = CONTROL_AND_LINE_SEP_RE.sub(" ", text)
+    return " ".join(cleaned.split())
+
+
+def _format_display_path(path_str: str) -> str:
+    if CONTROL_AND_LINE_SEP_RE.search(path_str):
+        return _escape_json_single_line(json.dumps(path_str, ensure_ascii=False))
+    return path_str
+
+
+def _encode_marker_line(items: Sequence[Dict[str, Any]]) -> str:
+    marker_payload = {
+        "offered": [
+            {"name": item["name"], "path": item["path"], "origin": item["origin"]}
+            for item in items
+        ]
+    }
+    compact_json = _escape_json_single_line(
+        json.dumps(marker_payload, ensure_ascii=False, separators=(",", ":"))
+    )
+    return f"{MARKER_PREFIX}{compact_json}{MARKER_SUFFIX}"
+
+
+def _candidate_sort_key(item: Dict[str, Any]) -> Tuple[int, int, int]:
+    is_manual = item.get("origin") == "manual"
+    is_manual_only = item.get("manual_only") == "yes"
+    if is_manual and is_manual_only:
+        tier = 0
+    elif is_manual:
+        tier = 1
+    elif is_manual_only:
+        tier = 2
+    else:
+        tier = 3
+    last_seq = item.get("last_active_seq", 0)
+    if not isinstance(last_seq, int) or isinstance(last_seq, bool):
+        last_seq = 0
+    last_item_idx = item.get("last_item_idx", 0)
+    if not isinstance(last_item_idx, int) or isinstance(last_item_idx, bool):
+        last_item_idx = 0
+    return (tier, -last_seq, last_item_idx)
+
+
 def format_description(desc: str, max_chars: int = MAX_DESCRIPTION_CHARS) -> str:
-    collapsed = " ".join(desc.split())
+    collapsed = _sanitize_single_line(desc)
     return collapsed if len(collapsed) <= max_chars else collapsed[: max_chars - 3].rstrip() + "..."
 
 
@@ -1098,45 +1282,117 @@ def format_context_line(
     return f"Context after compaction: {used_str} tokens"
 
 
-def build_recovery_message(
-    resolved_items: Sequence[Dict[str, Any]],
-    context_usage: Optional[Tuple[int, bool]] = None,
-    auto_compact_threshold: Optional[int] = None,
+def _render_recovery_message(
+    items: Sequence[Dict[str, Any]],
+    *,
+    context_line: Optional[str],
+    compact_rules: bool,
+    include_desc: bool,
+    omitted_count: int,
 ) -> str:
-    marker_payload = {
-        "offered": [
-            {"name": item["name"], "path": item["path"], "origin": item["origin"]}
-            for item in resolved_items
-        ]
-    }
-    compact_json = json.dumps(marker_payload, ensure_ascii=False, separators=(",", ":"))
-    lines: List[str] = [f"{MARKER_PREFIX}{compact_json}{MARKER_SUFFIX}", RECOVERY_TITLE]
-    context_line = format_context_line(context_usage, auto_compact_threshold)
+    lines: List[str] = [_encode_marker_line(items), RECOVERY_TITLE]
     if context_line is not None:
         lines.append(context_line)
-    lines.append(RECOVERY_RULES)
+    lines.append(RECOVERY_RULES_COMPACT if compact_rules else RECOVERY_RULES)
 
-    for item in resolved_items:
+    for item in items:
         kib = item["size_bytes"] / 1024.0
         tokens = max(1, round(item["size_bytes"] / 3))
+        display_name = _sanitize_single_line(item["name"]) or _format_display_path(item["name"])
         parts = [
-            f"- `{item['name']}`",
+            f"- `{display_name}`",
             f"origin: {item['origin']}",
             f"manual-only: {item['manual_only']}",
             f"status: {item['status']}",
             f"size: ~{kib:.1f} KiB / ~{tokens} tokens",
         ]
         show_path = (item["manual_only"] == "yes") or item["is_builtin"] or item["is_ambiguous"]
-        show_desc = (item["manual_only"] == "yes") or item["is_builtin"]
+        show_desc = include_desc and ((item["manual_only"] == "yes") or item["is_builtin"])
         if show_path:
-            parts.append(f"path: `{item['path']}`")
+            parts.append(f"path: `{_format_display_path(item['path'])}`")
         if show_desc:
             desc_short = format_description(item["description"])
             if desc_short:
                 parts.append(desc_short)
         lines.append(" | ".join(parts))
 
+    if omitted_count > 0:
+        lines.append(
+            f"Note: {omitted_count} additional lower-priority candidate skill(s) omitted "
+            "to stay within the recovery message budget."
+        )
     return "\n".join(lines)
+
+
+def build_recovery_message(
+    resolved_items: Sequence[Dict[str, Any]],
+    context_usage: Optional[Tuple[int, bool]] = None,
+    auto_compact_threshold: Optional[int] = None,
+    *,
+    max_utf16_units: int = MAX_MESSAGE_UTF16_UNITS,
+) -> str:
+    if not resolved_items:
+        return ""
+    sorted_items = sorted(resolved_items, key=_candidate_sort_key)
+    context_line = format_context_line(context_usage, auto_compact_threshold)
+
+    # L0: full rules + descriptions
+    msg = _render_recovery_message(
+        sorted_items,
+        context_line=context_line,
+        compact_rules=False,
+        include_desc=True,
+        omitted_count=0,
+    )
+    if _utf16_len(msg) <= max_utf16_units:
+        return msg
+
+    # L1: full rules, omit descriptions
+    msg = _render_recovery_message(
+        sorted_items,
+        context_line=context_line,
+        compact_rules=False,
+        include_desc=False,
+        omitted_count=0,
+    )
+    if _utf16_len(msg) <= max_utf16_units:
+        return msg
+
+    # L2: compact rules header, omit descriptions
+    msg = _render_recovery_message(
+        sorted_items,
+        context_line=context_line,
+        compact_rules=True,
+        include_desc=False,
+        omitted_count=0,
+    )
+    if _utf16_len(msg) <= max_utf16_units:
+        return msg
+
+    # L3: truncate tail candidates while keeping 1:1 alignment between marker `offered` and body list
+    total = len(sorted_items)
+    if total > 1:
+        lo, hi = 1, total - 1
+        best_msg = ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand_msg = _render_recovery_message(
+                sorted_items[:mid],
+                context_line=context_line,
+                compact_rules=True,
+                include_desc=False,
+                omitted_count=total - mid,
+            )
+            if _utf16_len(cand_msg) <= max_utf16_units:
+                best_msg = cand_msg
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best_msg:
+            return best_msg
+
+    # L4: even a single candidate exceeds budget -> fail-open empty
+    return ""
 
 
 def _raw_bytes_looks_like_pretool(raw_bytes: bytes) -> bool:
@@ -1186,7 +1442,12 @@ def run(raw_stdin: Union[bytes, str]) -> Dict[str, Any]:
             return pass_resp
 
         raw_cwd = payload.get("cwd")
-        base_cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            base_cwd: Optional[str] = raw_cwd
+        elif raw_cwd is not None and not isinstance(raw_cwd, str):
+            base_cwd = "\x00"
+        else:
+            base_cwd = None
         epochs, post_cp, has_checkpoint, context_usage = scan_transcript_events(
             transcript_path, base_cwd=base_cwd
         )
@@ -1210,14 +1471,17 @@ def run(raw_stdin: Union[bytes, str]) -> Dict[str, Any]:
         if not resolved_items:
             return pass_resp
 
-        if is_pre_tool_use:
-            return {"decision": "deny", "reason": PRETOOL_DENY_REASON}
-
         message = build_recovery_message(
             resolved_items,
             context_usage=context_usage,
             auto_compact_threshold=parse_auto_compact_override(),
         )
+        if not message:
+            return pass_resp
+
+        if is_pre_tool_use:
+            return {"decision": "deny", "reason": PRETOOL_DENY_REASON}
+
         # Deliberate omission of "metadata": agy 1.5.20 panics in hookcaller.go:56
         # when systemMessage.metadata is non-empty and silently drops the hook response.
         return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}

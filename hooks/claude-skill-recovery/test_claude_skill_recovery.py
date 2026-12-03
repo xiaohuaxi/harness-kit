@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive offline unit tests for claude-skill-recovery.py (U1-U40 + E2E + Py3.8 AST)."""
+"""Comprehensive offline unit tests for claude-skill-recovery.py (U1-U54 + E2E + Py3.8 AST)."""
 
 from __future__ import annotations
 
@@ -926,21 +926,85 @@ class ClaudeSkillRecoveryTests(unittest.TestCase):
         _, offered_sub = self.extract_context_and_offered(res_sub)
         self.assertEqual([o["name"] for o in offered_sub], ["sub-skill"])
 
-    def test_u31_rewind_to_ancestor_immediate_compact_uses_newer_last_prompt(self) -> None:
-        early = self.create_skill("early", name="early")
-        later = self.create_skill("later", name="later")
+    def test_u31_cross_branch_last_prompt_switches_while_same_chain_lagging_last_prompt_preserves_tail(self) -> None:
+        root_skill = self.create_skill("root-s", name="root-s")
+        branch_a = self.create_skill("branch-a", name="branch-a")
+        branch_b = self.create_skill("branch-b", name="branch-b")
+        deep_spec = self.create_skill("deep-spec", name="deep-spec")
 
-        tb = TranscriptBuilder()
-        ancestor_u = tb.add_manual_skill(str(early.parent), cmd_name="early")
-        tb.add_manual_skill(str(later.parent), cmd_name="later")
-        # User executes /rewind back to ancestor_u and immediately /compact (lp_seq > tail_seq)
-        tb.add_last_prompt(ancestor_u)
-        tpath = self.proj_dir / "u31.jsonl"
-        tb.write(tpath)
+        # 1) Cross-branch newer last-prompt (last_prompt_leaf is NOT an ancestor of tail_uuid, lp_seq > tail_seq):
+        #    MUST switch to last_prompt_leaf's branch and exclude the other branch.
+        tb1 = TranscriptBuilder()
+        fork_point = tb1.add_manual_skill(str(root_skill.parent), cmd_name="root-s")
+        branch_a_leaf = tb1.add_manual_skill(str(branch_a.parent), cmd_name="branch-a")
+        tb1.last_uuid = fork_point
+        tb1.add_manual_skill(str(branch_b.parent), cmd_name="branch-b")
+        # Newer last-prompt switches back to branch_a_leaf (different fork branch).
+        tb1.add_last_prompt(branch_a_leaf)
+        p1 = self.proj_dir / "u31_cross_branch.jsonl"
+        tb1.write(p1)
 
-        res = self.run_hook(self.make_payload(tpath))
-        _, offered = self.extract_context_and_offered(res)
-        self.assertEqual([o["name"] for o in offered], ["early"])
+        res1 = self.run_hook(self.make_payload(p1))
+        _, offered1 = self.extract_context_and_offered(res1)
+        self.assertEqual(sorted(o["name"] for o in offered1), ["branch-a", "root-s"])
+
+        # 2) Same-chain lagging last-prompt (last_prompt_leaf IS an ancestor of tail_uuid, lp_seq > tail_seq):
+        #    MUST retain tail_uuid and NEVER cut off descendant turnCompanion / attachment.
+        tb2 = TranscriptBuilder()
+        tb2.add(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "sk-lag",
+                            "name": "Skill",
+                            "input": {"skill": "deep-spec"},
+                        }
+                    ],
+                },
+            }
+        )
+        tool_result_uid = tb2.add(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "sk-lag",
+                            "content": "Launching skill: deep-spec",
+                        }
+                    ],
+                },
+                "toolUseResult": {"success": True, "commandName": "deep-spec"},
+            }
+        )
+        tb2.add(
+            {
+                "type": "user",
+                "isMeta": True,
+                "turnCompanion": True,
+                "sourceToolUseID": "sk-lag",
+                "message": {
+                    "role": "user",
+                    "content": f"Base directory for this skill: {deep_spec.parent}\n\nDeep spec body.",
+                },
+            }
+        )
+        tb2.add({"type": "attachment", "attachment": {"type": "other", "content": "post-tool"}})
+        # Lagging last-prompt flushed after attachment, still pointing to ancestor tool_result_uid.
+        tb2.add_last_prompt(tool_result_uid)
+        p2 = self.proj_dir / "u31_same_chain.jsonl"
+        tb2.write(p2)
+
+        res2 = self.run_hook(self.make_payload(p2))
+        _, offered2 = self.extract_context_and_offered(res2)
+        self.assertEqual([o["name"] for o in offered2], ["deep-spec"])
 
     # ------------------------------------------------------------------
     # Anti-Spoofing & Source Extraction (U12-U16)
@@ -2671,6 +2735,491 @@ class ClaudeSkillRecoveryTests(unittest.TestCase):
         res_unver = self.run_hook(self.make_payload(p_unver))
         _, offered_unver = self.extract_context_and_offered(res_unver)
         self.assertEqual([o["name"] for o in offered_unver], ["retired-oneshot"])
+
+    def test_u52_subagent_read_without_tool_use_result_credits_valid_and_rejects_empty_eof_or_error(self) -> None:
+        parent_only = self.create_skill("parent-only-u52", name="parent-only-u52", disable_model=True)
+        sub_abs = self.create_skill("sub-abs-u52", name="sub-abs-u52", disable_model=True)
+        sub_rel = self.create_skill("sub-rel-u52", name="sub-rel-u52")
+        sub_multi = self.create_skill("sub-multi-u52", name="sub-multi-u52")
+        sub_empty = self.create_skill("sub-empty-u52", name="sub-empty-u52")
+        sub_eof = self.create_skill("sub-eof-u52", name="sub-eof-u52")
+        sub_err = self.create_skill("sub-err-u52", name="sub-err-u52")
+        sub_mention_empty = self.create_skill(
+            "sub-mention-empty-u52",
+            name="sub-mention-empty-u52",
+            body="If File is empty or returns 0 lines, abort safely.",
+        )
+
+        # Parent transcript has parent-only skill (must never leak into subagent).
+        parent_t = self.proj_dir / "sess-u52.jsonl"
+        tb_parent = TranscriptBuilder()
+        tb_parent.add_manual_skill(str(parent_only.parent), cmd_name="parent-only-u52")
+        tb_parent.write(parent_t)
+
+        # 1) Subagent transcript omitting top-level toolUseResult (Claude Code 2.1.335 format):
+        #    - abs Read with line-numbered content (omitted toolUseResult) -> credited
+        #    - rel Read with record-level cwd and explicit toolUseResult=None -> credited
+        #    - multi-block tool_result without toolUseResult -> valid block credited
+        #    - numbered body mentioning "File is empty" / "0 lines" -> NOT falsely rejected
+        #    - empty / whitespace / system-reminder-only / "File is empty" / "0 lines" / past-EOF / is_error -> rejected
+        tb_sub = TranscriptBuilder()
+        sub_meta = {"isSidechain": True, "agentId": "ag-u52"}
+
+        # First mark sub_abs as manual via manual /skill so we also prove subsequent Read without
+        # toolUseResult preserves origin="manual" without downgrading.
+        tb_sub.add_manual_skill(str(sub_abs.parent), cmd_name="sub-abs-u52", extra_record=sub_meta)
+
+        def add_sub_read_no_tur(
+            tu_id: str,
+            file_path: str,
+            tr_content: Any,
+            *,
+            is_error: bool = False,
+            cwd: Optional[str] = None,
+            explicit_none_tur: bool = False,
+        ) -> None:
+            a_rec: Dict[str, Any] = {
+                "type": "assistant",
+                **sub_meta,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {"type": "tool_use", "id": tu_id, "name": "Read", "input": {"file_path": file_path}}
+                    ],
+                },
+            }
+            if cwd is not None:
+                a_rec["cwd"] = cwd
+            tb_sub.add(a_rec)
+            tr_block: Dict[str, Any] = {
+                "type": "tool_result",
+                "tool_use_id": tu_id,
+                "content": tr_content,
+            }
+            if is_error:
+                tr_block["is_error"] = True
+            u_rec: Dict[str, Any] = {
+                "type": "user",
+                **sub_meta,
+                "message": {"role": "user", "content": [tr_block]},
+            }
+            if explicit_none_tur:
+                u_rec["toolUseResult"] = None
+            if cwd is not None:
+                u_rec["cwd"] = cwd
+            tb_sub.add(u_rec)
+
+        add_sub_read_no_tur(
+            "sr-abs",
+            str(sub_abs),
+            "     1→---\n     2→name: sub-abs-u52\n     3→---\n     4→Follow rules.",
+        )
+        add_sub_read_no_tur(
+            "sr-rel",
+            "sub-rel-u52/SKILL.md",
+            "1\t---\n2\tname: sub-rel-u52\n3\t---\n4\tBody.",
+            cwd=str(self.skills_root),
+            explicit_none_tur=True,
+        )
+        add_sub_read_no_tur(
+            "sr-mention",
+            str(sub_mention_empty),
+            "1\t---\n2\tname: sub-mention-empty-u52\n3\t---\n4\tIf File is empty or returns 0 lines, abort.",
+        )
+        # Invalid/empty/EOF/error cases must NOT be credited:
+        add_sub_read_no_tur("sr-empty-1", str(sub_empty), "")
+        add_sub_read_no_tur("sr-empty-2", str(sub_empty), "   \n\t  ")
+        add_sub_read_no_tur(
+            "sr-empty-3",
+            str(sub_empty),
+            "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>",
+        )
+        add_sub_read_no_tur("sr-empty-4", str(sub_empty), "File is empty.")
+        add_sub_read_no_tur("sr-eof-1", str(sub_eof), "0 lines read")
+        add_sub_read_no_tur("sr-eof-2", str(sub_eof), "Offset 500 exceeds total number of lines (EOF)")
+        add_sub_read_no_tur("sr-err-1", str(sub_err), "Permission denied", is_error=True)
+
+        # Multi-block tool_result record WITHOUT top-level toolUseResult: valid Read credited, empty rejected.
+        tb_sub.add(
+            {
+                "type": "assistant",
+                **sub_meta,
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {"type": "tool_use", "id": "sr-mb-ok", "name": "Read", "input": {"file_path": str(sub_multi)}},
+                        {"type": "tool_use", "id": "sr-mb-empty", "name": "Read", "input": {"file_path": str(sub_empty)}},
+                    ],
+                },
+            }
+        )
+        tb_sub.add(
+            {
+                "type": "user",
+                **sub_meta,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "sr-mb-ok", "content": "1\t---\n2\tname: sub-multi-u52"},
+                        {"type": "tool_result", "tool_use_id": "sr-mb-empty", "content": "File is empty"},
+                    ],
+                },
+            }
+        )
+
+        sub_t = self.proj_dir / "sess-u52" / "subagents" / "agent-ag-u52.jsonl"
+        tb_sub.write(sub_t)
+
+        res1 = self.run_hook(self.make_payload(parent_t, session_id="sess-u52", agent_id="ag-u52"))
+        _, offered1 = self.extract_context_and_offered(res1)
+        by_name1 = {o["name"]: o for o in offered1}
+        self.assertEqual(
+            set(by_name1.keys()),
+            {"sub-abs-u52", "sub-rel-u52", "sub-multi-u52", "sub-mention-empty-u52"},
+        )
+        self.assertNotIn("parent-only-u52", by_name1)
+        self.assertNotIn("sub-empty-u52", by_name1)
+        self.assertNotIn("sub-eof-u52", by_name1)
+        self.assertNotIn("sub-err-u52", by_name1)
+        self.assertEqual(by_name1["sub-abs-u52"]["origin"], "manual")
+        self.assertEqual(by_name1["sub-rel-u52"]["origin"], "auto")
+
+        # 2) Post-compaction Branch A reload without toolUseResult preserves origin="manual" for valid Read,
+        #    while EOF Read does NOT count as reload and is_error Read conservatively protects.
+        tb_sub.add_compact_boundary()
+        tb_sub.add_invoked_skills_attachment([])
+        tb_sub.add_recovery_marker(
+            [
+                {"name": "sub-abs-u52", "path": str(sub_abs), "origin": "manual"},
+                {"name": "sub-rel-u52", "path": str(sub_rel), "origin": "auto"},
+                {"name": "sub-multi-u52", "path": str(sub_multi), "origin": "auto"},
+            ]
+        )
+        # sub-abs-u52 reloaded via Read without toolUseResult -> stays manual!
+        add_sub_read_no_tur("sr-reload-abs", str(sub_abs), "1\t---\n2\tname: sub-abs-u52\n3\t---")
+        # sub-rel-u52 hit EOF (0 lines) without toolUseResult -> NOT reloaded -> pruned!
+        add_sub_read_no_tur("sr-reload-rel-eof", str(sub_rel), "0 lines")
+        # sub-multi-u52 errored on Read -> conservatively protected!
+        add_sub_read_no_tur("sr-reload-multi-err", str(sub_multi), "EACCES", is_error=True)
+        tb_sub.add_assistant_text("Reloaded sub-abs-u52.", stop_reason="end_turn", **sub_meta)
+        tb_sub.write(sub_t)
+
+        res2 = self.run_hook(self.make_payload(parent_t, session_id="sess-u52", agent_id="ag-u52"))
+        _, offered2 = self.extract_context_and_offered(res2)
+        by_name2 = {o["name"]: o for o in offered2}
+        self.assertEqual(set(by_name2.keys()), {"sub-abs-u52", "sub-multi-u52", "sub-mention-empty-u52"})
+        self.assertEqual(by_name2["sub-abs-u52"]["origin"], "manual")
+        self.assertNotIn("sub-rel-u52", by_name2)
+
+    def test_u53_lagging_last_prompt_ancestor_across_mid_turn_and_compact_vs_cross_branch_switch(self) -> None:
+        s_init = self.create_skill("init-u53", name="init-u53", disable_model=True)
+        s_deep = self.create_skill("deep-spec-u53", name="deep-spec-u53")
+        s_alt = self.create_skill("alt-branch-u53", name="alt-branch-u53")
+
+        # 1) Exact S2 mid-turn auto-compact trace:
+        #    Skill("deep-spec-u53") tool_use -> tool_result (L41) -> turnCompanion (L42)
+        #    -> attachment (L43 = tail_uuid) -> last-prompt(leafUuid=L41, lp_seq > tail_seq).
+        tb1 = TranscriptBuilder()
+        u_init = tb1.add_manual_skill(str(s_init.parent), cmd_name="init-u53")
+        tb1.add(
+            {
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "tool_use",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu-deep-u53",
+                            "name": "Skill",
+                            "input": {"skill": "deep-spec-u53"},
+                        }
+                    ],
+                },
+            }
+        )
+        u_tr = tb1.add(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu-deep-u53",
+                            "content": "Launching skill: deep-spec-u53",
+                        }
+                    ],
+                },
+                "toolUseResult": {"success": True, "commandName": "deep-spec-u53"},
+            }
+        )
+        tb1.add(
+            {
+                "type": "user",
+                "isMeta": True,
+                "turnCompanion": True,
+                "sourceToolUseID": "tu-deep-u53",
+                "message": {
+                    "role": "user",
+                    "content": f"Base directory for this skill: {s_deep.parent}\n\nFull spec.",
+                },
+            }
+        )
+        tb1.add({"type": "attachment", "attachment": {"type": "hook_success", "content": "ok"}})
+        tb1.add_last_prompt(u_tr)
+        p1 = self.proj_dir / "u53_s2_midturn.jsonl"
+        tb1.write(p1)
+
+        res1 = self.run_hook(self.make_payload(p1))
+        _, offered1 = self.extract_context_and_offered(res1)
+        self.assertEqual([o["name"] for o in offered1], ["init-u53", "deep-spec-u53"])
+
+        # 2) Lagging last-prompt pointing to an ancestor BEFORE compact_boundary (via logicalParentUuid):
+        #    MUST still preserve tail_uuid after compact_boundary.
+        tb1.add_compact_boundary()
+        tb1.add_invoked_skills_attachment([str(s_init.parent), str(s_deep.parent)])
+        tb1.add_recovery_marker(offered1)
+        tb1.add_skill_tool("tu-alt-u53", "alt-branch-u53", str(s_alt.parent))
+        tb1.add_last_prompt(u_init)
+        p2 = self.proj_dir / "u53_across_compact.jsonl"
+        tb1.write(p2)
+
+        res2 = self.run_hook(self.make_payload(p2))
+        _, offered2 = self.extract_context_and_offered(res2)
+        self.assertEqual(
+            set(o["name"] for o in offered2),
+            {"init-u53", "deep-spec-u53", "alt-branch-u53"},
+        )
+
+        # 3) Contrast: cross-branch last-prompt (lp_seq > tail_seq, leaf on a different fork branch)
+        #    MUST switch to the last-prompt branch and exclude the tail's sibling branch.
+        tb3 = TranscriptBuilder()
+        fork_root = tb3.add_manual_skill(str(s_init.parent), cmd_name="init-u53")
+        alt_leaf = tb3.add_skill_tool("tu-alt-only", "alt-branch-u53", str(s_alt.parent))
+        tb3.last_uuid = fork_root
+        tb3.add_skill_tool("tu-deep-only", "deep-spec-u53", str(s_deep.parent))
+        tb3.add_last_prompt(alt_leaf)
+        p3 = self.proj_dir / "u53_cross_branch.jsonl"
+        tb3.write(p3)
+
+        res3 = self.run_hook(self.make_payload(p3))
+        _, offered3 = self.extract_context_and_offered(res3)
+        self.assertEqual([o["name"] for o in offered3], ["init-u53", "alt-branch-u53"])
+
+    def test_u54_sdk_cli_worker_multi_resume_and_plugin_cache_symlink_dedup(self) -> None:
+        # 1) Worker (`entrypoint: "sdk-cli"`, `turnOrigin: "sdk"`, `rowSource: "local"`):
+        #    matches real `claude -p "/<skill>"` 2.1.335 format across multi-turn --resume + compactions.
+        worker_guard = self.create_skill("worker-guard", name="worker-guard", disable_model=True)
+        oneshot = self.create_skill("oneshot-worker", name="oneshot-worker")
+
+        tb = TranscriptBuilder()
+        cmd_uid = tb.add(
+            {
+                "type": "user",
+                "rowSource": "local",
+                "turnOrigin": "sdk",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": (
+                        "<command-message>worker-guard</command-message>\n"
+                        "<command-name>/worker-guard</command-name>\n"
+                        "<command-args>confirm</command-args>"
+                    ),
+                },
+            }
+        )
+        tb.add(
+            {
+                "type": "user",
+                "isMeta": True,
+                "turnCompanion": True,
+                "rowSource": "local",
+                "entrypoint": "sdk-cli",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"Base directory for this skill: {worker_guard.parent}\n\nAlways enforce guard.",
+                        }
+                    ],
+                },
+            },
+            parent=cmd_uid,
+        )
+        tb.add_assistant_text("MANUAL_SKILL_OK", entrypoint="sdk-cli")
+        # Turn 2 (--resume): model invokes oneshot skill, then session exits cold and resumes for C1.
+        tb.add_user_text("Run one-shot task.", turnOrigin="sdk", entrypoint="sdk-cli")
+        tb.add_skill_tool(
+            "tu-sdk-oneshot",
+            "oneshot-worker",
+            str(oneshot.parent),
+            extra_record={"entrypoint": "sdk-cli"},
+        )
+        tb.add_assistant_text("One-shot done.", entrypoint="sdk-cli")
+
+        p1 = self.proj_dir / "u54_worker_c1.jsonl"
+        tb.write(p1)
+        res1 = self.run_hook(self.make_payload(p1))
+        _, offered1 = self.extract_context_and_offered(res1)
+        self.assertEqual(
+            [(o["name"], o["origin"]) for o in offered1],
+            [("worker-guard", "manual"), ("oneshot-worker", "auto")],
+        )
+
+        # C1 cold-resume compaction (invoked_skills=[]): worker reloads worker-guard via Read,
+        # ignores oneshot-worker, finishes cleanly -> C2 prunes oneshot-worker and keeps worker-guard manual.
+        tb.add_compact_boundary()
+        tb.add_invoked_skills_attachment([])
+        tb.add_recovery_marker(offered1)
+        tb.add_user_text("Next resumed turn.", turnOrigin="sdk", entrypoint="sdk-cli")
+        tb.add_read_tool("r-sdk-guard", str(worker_guard), num_lines=10, extra_record={"entrypoint": "sdk-cli"})
+        tb.add_assistant_text("Kept worker-guard, dropped oneshot-worker.", entrypoint="sdk-cli")
+        p2 = self.proj_dir / "u54_worker_c2.jsonl"
+        tb.write(p2)
+
+        res2 = self.run_hook(self.make_payload(p2))
+        _, offered2 = self.extract_context_and_offered(res2)
+        self.assertEqual(
+            [(o["name"], o["origin"]) for o in offered2],
+            [("worker-guard", "manual")],
+        )
+
+        # 2) Plugin cache + symlinked skill directory deduplication + distinct same-name coexistence:
+        plugin_cache_dir = self.root / "plugins" / "cache" / "acme" / "pack" / "1.2.3" / "skills" / "shared-plug"
+        plugin_cache_dir.mkdir(parents=True)
+        plugin_skill = plugin_cache_dir / "SKILL.md"
+        plugin_skill.write_text(
+            "---\nname: shared-plug\ndescription: Plugin cached skill\n---\nPlugin body.\n",
+            encoding="utf-8",
+        )
+        # Symlinked project skill directory pointing to the same physical plugin cache directory.
+        symlinked_proj_dir = self.skills_root / "linked-shared-plug"
+        os.symlink(str(plugin_cache_dir), str(symlinked_proj_dir))
+        symlinked_skill = symlinked_proj_dir / "SKILL.md"
+
+        # Separate physical skill with the same frontmatter name in a different project path.
+        local_override = self.create_skill("local-override-plug", name="shared-plug", description="Local copy")
+
+        tb_mix = TranscriptBuilder()
+        tb_mix.add_manual_skill(str(plugin_cache_dir), cmd_name="acme:shared-plug")
+        tb_mix.add_read_tool("r-link-dup", str(symlinked_skill), num_lines=8)
+        tb_mix.add_skill_tool("sk-local-dup", "shared-plug", str(local_override.parent))
+        p_mix = self.proj_dir / "u54_mix.jsonl"
+        tb_mix.write(p_mix)
+
+        res_mix = self.run_hook(self.make_payload(p_mix))
+        _, offered_mix = self.extract_context_and_offered(res_mix)
+        # Plugin cache + symlink to same physical dir collapse to ONE entry (still origin="manual",
+        # using latest valid SKILL.md entry path), while distinct physical local_override coexists.
+        self.assertEqual(len(offered_mix), 2)
+        by_rp = {os.path.realpath(o["path"]): o for o in offered_mix}
+        self.assertEqual(
+            set(by_rp.keys()),
+            {os.path.realpath(str(plugin_skill)), os.path.realpath(str(local_override))},
+        )
+        plugin_entry = by_rp[os.path.realpath(str(plugin_skill))]
+        self.assertEqual(plugin_entry["origin"], "manual")
+        self.assertEqual(plugin_entry["path"], str(symlinked_skill))
+        self.assertEqual(by_rp[os.path.realpath(str(local_override))]["origin"], "auto")
+
+    def test_u55_read_without_tool_use_result_prose_not_false_empty_and_utf16_surrogate(self) -> None:
+        # 1) Direct unit assertions on _has_valid_read_result_content:
+        #    Normal unnumbered skill prose mentioning empty/zero-line conditions MUST be accepted.
+        valid_prose_samples = [
+            "If the query returned 0 lines, retry once.",
+            "When no lines returned, fall back to the cached summary.",
+            "Always check whether the file is empty before writing.",
+            "Returned 0 lines means the table is fresh; continue to step 2.",
+            "If offset 10 exceeds EOF, wrap around to line 1.",
+            "File is empty handling:\nVerify size before reading.",
+            "File is empty-safe and handles zero-byte files.",
+        ]
+        for sample in valid_prose_samples:
+            with self.subTest(valid_prose=sample):
+                self.assertTrue(CSR._has_valid_read_result_content(sample))
+
+        #    Strict Read empty/EOF diagnostic lines MUST still be rejected.
+        empty_diag_samples = [
+            "File is empty",
+            "File is empty.",
+            "Warning: file is empty.",
+            "The file /tmp/a/SKILL.md is empty.",
+            "The file exists but the contents are empty.",
+            "(empty)",
+            "(empty file)",
+            "Empty file.",
+            "0 lines",
+            "0 lines read",
+            "Returned 0 lines",
+            "Returned 0 lines.",
+            "No lines found",
+            "No lines to read",
+            "No lines returned",
+            "Offset 500 exceeds total number of lines (EOF)",
+            "Line offset 120 exceeds file length",
+            "File is shorter than the provided offset 500.",
+            "File has 0 lines.",
+            "Reached EOF.",
+            "End of file.",
+        ]
+        for sample in empty_diag_samples:
+            with self.subTest(empty_diag=sample):
+                self.assertFalse(CSR._has_valid_read_result_content(sample))
+
+        # 2) End-to-end S1 (no top-level toolUseResult): unnumbered prose skill credited & reloads cleanly,
+        #    while strict empty/EOF diagnostic reads are still rejected.
+        prose_skill = self.create_skill(
+            "prose-zero-u55",
+            name="prose-zero-u55",
+            body="If the query returned 0 lines, retry once.",
+        )
+        empty_skill = self.create_skill("empty-diag-u55", name="empty-diag-u55")
+        parent_t = self.proj_dir / "sess-u55.jsonl"
+        TranscriptBuilder().write(parent_t)
+
+        tb_sub = TranscriptBuilder()
+        sub_meta = {"isSidechain": True, "agentId": "ag-u55"}
+        for tu_id, fp, content in (
+            ("r-prose", str(prose_skill), "If the query returned 0 lines, retry once."),
+            ("r-empty-paren", str(empty_skill), "(empty file)"),
+            ("r-empty-ret0", str(empty_skill), "Returned 0 lines"),
+            ("r-empty-off", str(empty_skill), "Line offset 50 exceeds file length"),
+        ):
+            tb_sub.add(
+                {
+                    "type": "assistant",
+                    **sub_meta,
+                    "message": {
+                        "role": "assistant",
+                        "stop_reason": "tool_use",
+                        "content": [{"type": "tool_use", "id": tu_id, "name": "Read", "input": {"file_path": fp}}],
+                    },
+                }
+            )
+            tb_sub.add(
+                {
+                    "type": "user",
+                    **sub_meta,
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": tu_id, "content": content}],
+                    },
+                }
+            )
+        sub_t = self.proj_dir / "sess-u55" / "subagents" / "agent-ag-u55.jsonl"
+        tb_sub.write(sub_t)
+
+        res = self.run_hook(self.make_payload(parent_t, session_id="sess-u55", agent_id="ag-u55"))
+        _, offered = self.extract_context_and_offered(res)
+        self.assertEqual([o["name"] for o in offered], ["prose-zero-u55"])
+
+        # 3) utf16_len handles lone surrogate code points (POSIX non-UTF-8 bytes) without UnicodeEncodeError
+        self.assertEqual(CSR.utf16_len("abc\udcffxyz"), 7)
 
 
 if __name__ == "__main__":

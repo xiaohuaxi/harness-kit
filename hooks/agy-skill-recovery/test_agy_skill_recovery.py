@@ -1950,6 +1950,691 @@ class AgySkillRecoveryTests(unittest.TestCase):
                     self.assertTrue(HOOK_MOD._tail_has_step_rewind(raw_rw, cp_start_rw))
                     self.assertEqual(mock_loads.call_count, 0)
 
+    def test_nul_byte_bad_paths_isolated_and_pretool_allow(self) -> None:
+        good_skill = self.write_skill(
+            self.workspace / ".agents/skills",
+            "healthy-skill",
+            disable_model_invocation=True,
+            description="Healthy skill survives bad NUL paths.",
+            body="# Healthy Body\nKeep going.",
+        )
+
+        # Direct unit checks on NUL-byte rejection
+        self.assertIsNone(HOOK_MOD.normalize_realpath("/tmp/bad\x00/SKILL.md"))
+        self.assertIsNone(
+            HOOK_MOD.parse_recovery_marker(
+                make_hook_system_message(
+                    make_v1_marker_line(
+                        [{"name": "healthy-skill", "path": f"{good_skill}\x00poison", "origin": "auto"}]
+                    )
+                    + "\nNotice"
+                )
+            )
+        )
+
+        # skills.json containing a bad NUL entry alongside a valid entry must not break discovery
+        extra_dir = self.workspace / "extra_skills"
+        extra_skill = self.write_skill(extra_dir, "extra-healthy", body="# Extra Body")
+        (self.workspace / ".agents/skills.json").write_text(
+            json.dumps({"entries": [{"path": "bad\x00dir"}, {"path": "extra_skills"}]}),
+            encoding="utf-8",
+        )
+
+        bad_marker = make_hook_system_message(
+            make_v1_marker_line(
+                [{"name": "healthy-skill", "path": f"{good_skill}\x00bad", "origin": "auto"}]
+            )
+            + "\nNotice"
+        )
+        tpath = self.write_transcript(
+            [
+                make_user_input("load skills"),
+                make_planner_response(
+                    [
+                        {"name": "read_file", "args": {"Path": "/bad\x00/SKILL.md"}},
+                        {"name": "read_file", "args": {"Path": str(good_skill)}},
+                        {"name": "read_file", "args": {"Path": str(extra_skill)}},
+                    ]
+                ),
+                make_generic_tool_output("bad path", status="DONE"),
+                make_generic_tool_output("# Healthy Body\nKeep going.", status="DONE"),
+                make_generic_tool_output("# Extra Body", status="DONE"),
+                make_checkpoint(),
+                make_user_input("continue"),
+                bad_marker,
+            ]
+        )
+
+        payload = self.make_payload(
+            tpath,
+            cwd=Path("/bad\x00/cwd"),
+            workspace_paths=["/bad\x00/workspace", str(self.workspace)],
+        )
+        _, resp = self.run_hook(payload)
+        msg = extract_injected_message(resp)
+        marker = parse_marker_from_message(msg)
+        self.assertEqual(
+            [item["name"] for item in marker["offered"]],
+            ["healthy-skill", "extra-healthy"],
+        )
+
+        # PreToolUse with NUL transcriptPath -> allow
+        pt_bad_tp = self.make_pretool_payload(Path("/bad\x00/transcript_full.jsonl"))
+        _, resp_pt_tp = self.run_hook(pt_bad_tp)
+        self.assertEqual(resp_pt_tp, {"decision": "allow"})
+
+        # PreToolUse with NUL read_file arg, NUL workspacePaths, and no healthy unrecovered skills -> allow
+        tpath_only_bad = self.write_transcript(
+            [
+                make_user_input("read bad path"),
+                make_planner_response([{"name": "read_file", "args": {"Path": "/bad\x00/SKILL.md"}}]),
+                make_generic_tool_output("err", status="DONE"),
+                make_checkpoint(),
+                make_planner_response([{"name": "read_file", "args": {"Path": "/other\x00/file.txt"}}]),
+            ],
+            filename="only_bad_nul.jsonl",
+        )
+        pt_payload = self.make_pretool_payload(
+            tpath_only_bad,
+            tool_name="read_file",
+            tool_args={"Path": "/other\x00/file.txt"},
+            cwd=Path("/bad\x00/cwd"),
+            workspace_paths=["/bad\x00/ws", str(self.workspace)],
+        )
+        _, resp_pt = self.run_hook(pt_payload)
+        self.assertEqual(resp_pt, {"decision": "allow"})
+
+    def test_budget_degradation_priority_last_active_seq_and_marker_alignment(self) -> None:
+        skills_root = self.workspace / ".agents/skills"
+        long_desc = "Detailed governance workflow description " * 3  # ~120 chars
+        records: List[Dict[str, Any]] = []
+
+        # Create 28 skills across all 4 priority tiers, activated in separate turns so last_active_seq varies.
+        # Tier 3: auto + manual_only=no (7 skills)
+        tier3_names: List[str] = []
+        for i in range(7):
+            sname = f"t3-auto-regular-skill-{i:02d}-long-identifier"
+            p = self.write_skill(
+                skills_root, sname, disable_model_invocation=False, description=long_desc, body=f"Body {sname}"
+            )
+            tier3_names.append(sname)
+            records.append(make_user_input(f"turn t3 {i}"))
+            records.append(make_planner_response([{"name": "read_file", "args": {"Path": str(p)}}]))
+            records.append(make_generic_tool_output(f"Body {sname}", status="DONE"))
+
+        # Tier 2: auto + manual_only=yes (7 skills)
+        tier2_names: List[str] = []
+        for i in range(7):
+            sname = f"t2-auto-manualonly-skill-{i:02d}-long-identifier"
+            p = self.write_skill(
+                skills_root, sname, disable_model_invocation=True, description=long_desc, body=f"Body {sname}"
+            )
+            tier2_names.append(sname)
+            records.append(make_user_input(f"turn t2 {i}"))
+            records.append(make_planner_response([{"name": "read_file", "args": {"Path": str(p)}}]))
+            records.append(make_generic_tool_output(f"Body {sname}", status="DONE"))
+
+        # Tier 1: manual + manual_only=no (7 skills)
+        tier1_names: List[str] = []
+        for i in range(7):
+            sname = f"t1-manual-regular-skill-{i:02d}-long-identifier"
+            self.write_skill(
+                skills_root, sname, disable_model_invocation=False, description=long_desc, body=f"Body {sname}"
+            )
+            tier1_names.append(sname)
+            records.append(make_user_input(f"/{sname}", skills=[(sname, f"Body {sname}")]))
+
+        # Tier 0: manual + manual_only=yes (7 skills)
+        tier0_names: List[str] = []
+        for i in range(7):
+            sname = f"t0-manual-manualonly-skill-{i:02d}-long-identifier"
+            self.write_skill(
+                skills_root, sname, disable_model_invocation=True, description=long_desc, body=f"Body {sname}"
+            )
+            tier0_names.append(sname)
+            records.append(make_user_input(f"/{sname}", skills=[(sname, f"Body {sname}")]))
+
+        # Re-invoke the oldest tier-0 skill (00) last so its last_active_seq becomes the highest in tier 0
+        records.append(make_user_input(f"/{tier0_names[0]}", skills=[(tier0_names[0], f"Body {tier0_names[0]}")]))
+        records.append(make_checkpoint())
+        records.append(make_user_input("continue after compaction"))
+
+        tpath = self.write_transcript(records, filename="budget_28.jsonl")
+        _, resp = self.run_hook(self.make_payload(tpath))
+        msg = extract_injected_message(resp)
+        marker = parse_marker_from_message(msg)
+
+        # Must stay within MAX_MESSAGE_UTF16_UNITS and trigger L3 truncation
+        self.assertLessEqual(HOOK_MOD._utf16_len(msg), HOOK_MOD.MAX_MESSAGE_UTF16_UNITS)
+        self.assertIn(HOOK_MOD.RECOVERY_RULES_COMPACT, msg)
+        self.assertNotIn("Detailed governance workflow description", msg)
+
+        offered = marker["offered"]
+        self.assertGreater(len(offered), 0)
+        self.assertLess(len(offered), 28)
+
+        # Exact 1:1 alignment between marker `offered` and body candidate lines
+        body_lines = [line for line in msg.splitlines() if line.startswith("- `")]
+        body_names = [line.split("`")[1] for line in body_lines]
+        offered_names = [item["name"] for item in offered]
+        self.assertEqual(body_names, offered_names)
+
+        # Omitted count notice must match exact omitted count
+        omitted = 28 - len(offered)
+        self.assertIn(f"Note: {omitted} additional lower-priority candidate skill(s) omitted", msg)
+
+        # Expected full priority order: tier0 (00 refreshed first, then 06..01), tier1 (06..00), tier2 (06..00), tier3 (06..00)
+        expected_full_order = (
+            [tier0_names[0]]
+            + list(reversed(tier0_names[1:]))
+            + list(reversed(tier1_names))
+            + list(reversed(tier2_names))
+            + list(reversed(tier3_names))
+        )
+        self.assertEqual(offered_names, expected_full_order[: len(offered)])
+
+        # Directly verify all degradation levels L0 -> L1 -> L2 -> L3 -> L4
+        sample_items = [
+            {
+                "name": f"skill-{i}",
+                "path": f"/abs/path/to/skill-{i}/SKILL.md",
+                "origin": "manual" if i < 2 else "auto",
+                "status": "active",
+                "manual_only": "yes",
+                "size_bytes": 1024,
+                "description": "Long description text " * 5,
+                "is_builtin": False,
+                "is_ambiguous": False,
+                "last_active_seq": i + 1,
+            }
+            for i in range(4)
+        ]
+        msg_l0 = HOOK_MOD.build_recovery_message(sample_items, max_utf16_units=10_000)
+        self.assertIn(HOOK_MOD.RECOVERY_RULES, msg_l0)
+        self.assertIn("Long description text", msg_l0)
+
+        # Budget just below L0 triggers L1 (full rules, descriptions omitted)
+        msg_l1 = HOOK_MOD.build_recovery_message(
+            sample_items, max_utf16_units=HOOK_MOD._utf16_len(msg_l0) - 1
+        )
+        self.assertIn(HOOK_MOD.RECOVERY_RULES, msg_l1)
+        self.assertNotIn("Long description text", msg_l1)
+        self.assertEqual(len(parse_marker_from_message(msg_l1)["offered"]), 4)
+
+        # Budget just below L1 triggers L2 (compact rules, descriptions omitted, all 4 kept)
+        msg_l2 = HOOK_MOD.build_recovery_message(
+            sample_items, max_utf16_units=HOOK_MOD._utf16_len(msg_l1) - 1
+        )
+        self.assertIn(HOOK_MOD.RECOVERY_RULES_COMPACT, msg_l2)
+        self.assertNotIn("Long description text", msg_l2)
+        self.assertEqual(len(parse_marker_from_message(msg_l2)["offered"]), 4)
+
+        # Budget just below L2 triggers L3 (truncated with omitted note and 1:1 alignment)
+        msg_l3 = HOOK_MOD.build_recovery_message(
+            sample_items, max_utf16_units=HOOK_MOD._utf16_len(msg_l2) - 1
+        )
+        self.assertTrue(msg_l3)
+        self.assertLessEqual(HOOK_MOD._utf16_len(msg_l3), HOOK_MOD._utf16_len(msg_l2) - 1)
+        l3_offered = parse_marker_from_message(msg_l3)["offered"]
+        l3_body_names = [line.split("`")[1] for line in msg_l3.splitlines() if line.startswith("- `")]
+        self.assertEqual([x["name"] for x in l3_offered], l3_body_names)
+        self.assertLess(len(l3_offered), 4)
+        self.assertIn(f"Note: {4 - len(l3_offered)} additional lower-priority candidate skill(s) omitted", msg_l3)
+
+        # L4: single candidate still exceeds budget -> returns empty string (fail-open)
+        msg_l4 = HOOK_MOD.build_recovery_message(sample_items, max_utf16_units=100)
+        self.assertEqual(msg_l4, "")
+
+    def test_scan_skills_dir_exact_case_skill_md_only(self) -> None:
+        skills_dir = self.workspace / ".agents/skills"
+        lower_dir = skills_dir / "lower-only"
+        lower_dir.mkdir(parents=True, exist_ok=True)
+        lower_file = lower_dir / "skill.md"
+        lower_file.write_text("---\nname: lower-only\n---\nLowercase body.\n", encoding="utf-8")
+
+        mixed_dir = skills_dir / "mixed-only"
+        mixed_dir.mkdir(parents=True, exist_ok=True)
+        mixed_file = mixed_dir / "Skill.md"
+        mixed_file.write_text("---\nname: mixed-only\n---\nMixed body.\n", encoding="utf-8")
+
+        exact_file = self.write_skill(skills_dir, "exact-ok", body="Exact body.")
+
+        scanned = HOOK_MOD._scan_skills_dir(skills_dir)
+        self.assertEqual(scanned, [exact_file])
+
+        # End-to-end: lowercase skill.md must not be discovered or recovered
+        tpath = self.write_transcript(
+            [
+                make_user_input(
+                    "/lower-only /exact-ok go",
+                    skills=[("lower-only", "Lowercase body.\n"), ("exact-ok", "Exact body.")],
+                ),
+                make_planner_response([{"name": "read_file", "args": {"Path": str(lower_file)}}]),
+                make_generic_tool_output("Lowercase body.", status="DONE"),
+                make_checkpoint(),
+                make_user_input("continue"),
+            ]
+        )
+        _, resp = self.run_hook(self.make_payload(tpath))
+        marker = parse_marker_from_message(extract_injected_message(resp))
+        self.assertEqual(
+            marker["offered"],
+            [{"name": "exact-ok", "path": str(exact_file), "origin": "manual"}],
+        )
+
+    def test_single_line_sanitization_and_u2028_u2029_marker_roundtrip(self) -> None:
+        skills_dir = self.workspace / ".agents/skills"
+        normal_path = self.write_skill(
+            skills_dir,
+            "normal-skill",
+            disable_model_invocation=True,
+            description="Normal clean description.",
+            body="Normal body.",
+        )
+
+        # Directory with newline + U+2028 + U+2029, frontmatter name with newline, description with controls & line seps
+        weird_dir_name = "weird\ndir\u2028sep\u2029end"
+        weird_skill_path = self.write_skill(
+            skills_dir,
+            weird_dir_name,
+            raw_content=(
+                "---\n"
+                'name: "foo\\nbar"\n'
+                'description: "Line1\\nLine2\\u2028Line3\\u2029Ctrl\\u001b[31mEnd"\n'
+                "disable-model-invocation: true\n"
+                "---\n"
+                "# Weird Skill Body\n"
+            ),
+        )
+
+        tpath = self.write_transcript(
+            [
+                make_user_input("/normal-skill go", skills=[("normal-skill", "Normal body.")]),
+                make_planner_response([{"name": "read_file", "args": {"Path": str(weird_skill_path)}}]),
+                make_generic_tool_output("# Weird Skill Body\n", status="DONE"),
+                make_checkpoint(),
+                make_user_input("continue"),
+            ]
+        )
+        _, resp = self.run_hook(self.make_payload(tpath))
+        msg = extract_injected_message(resp)
+
+        # 1. Marker line has no literal U+2028/U+2029 and is identical under split("\n", 1)[0] and splitlines()[0]
+        first_by_nl = msg.split("\n", 1)[0].rstrip("\r")
+        first_by_splitlines = msg.splitlines()[0]
+        self.assertEqual(first_by_nl, first_by_splitlines)
+        self.assertNotIn("\u2028", first_by_nl)
+        self.assertNotIn("\u2029", first_by_nl)
+        self.assertIn("\\u2028", first_by_nl)
+        self.assertIn("\\u2029", first_by_nl)
+
+        # 2. Marker roundtrip preserves exact raw name ("foo\nbar") and raw path (with \n, \u2028, \u2029)
+        parsed = HOOK_MOD.parse_recovery_marker(make_hook_system_message(msg))
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        by_name = {item["name"]: item for item in parsed["offered"]}
+        self.assertIn("foo\nbar", by_name)
+        self.assertEqual(by_name["foo\nbar"]["path"], str(weird_skill_path))
+        self.assertEqual(by_name["normal-skill"]["path"], str(normal_path))
+
+        # 3. Body candidate lines are strictly single-line with sanitized name/description and reversible path escaping
+        cand_lines = [line for line in msg.split("\n") if line.startswith("- `")]
+        self.assertEqual(len(cand_lines), 2)
+        weird_line = next(line for line in cand_lines if line.startswith("- `foo bar`"))
+        normal_line = next(line for line in cand_lines if line.startswith("- `normal-skill`"))
+
+        self.assertNotIn("\u2028", weird_line)
+        self.assertNotIn("\u2029", weird_line)
+        self.assertNotIn("\x1b", weird_line)
+        self.assertIn("Line1 Line2 Line3 Ctrl [31mEnd", weird_line)
+
+        # Weird path rendered with reversible single-line JSON escaping; normal path rendered unchanged
+        expected_escaped_path = (
+            json.dumps(str(weird_skill_path), ensure_ascii=False)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        self.assertIn(f"path: `{expected_escaped_path}`", weird_line)
+        self.assertEqual(json.loads(expected_escaped_path), str(weird_skill_path))
+        self.assertIn(f"path: `{normal_path}`", normal_line)
+
+        # 4. Parser also tolerates raw unescaped U+2028/U+2029 in incoming marker line (uses split("\n", 1)[0])
+        raw_unescaped_marker = (
+            f"{MARKER_PREFIX}"
+            + json.dumps(
+                {"offered": [{"name": "foo\nbar", "path": str(weird_skill_path), "origin": "auto"}]},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + f"{MARKER_SUFFIX}\nBody"
+        )
+        self.assertIn("\u2028", raw_unescaped_marker)
+        parsed_unescaped = HOOK_MOD.parse_recovery_marker(make_hook_system_message(raw_unescaped_marker))
+        self.assertIsNotNone(parsed_unescaped)
+        assert parsed_unescaped is not None
+        self.assertEqual(parsed_unescaped["offered"][0]["path"], str(weird_skill_path))
+
+    def test_aliased_file_symlink_skill_md_to_instructions_md_across_two_compactions(self) -> None:
+        target_dir = self.tmpdir / "shared_instructions"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        real_target = target_dir / "instructions.md"
+        real_target.write_text(
+            "---\n"
+            "name: aliased-skill\n"
+            "description: Symlinked to differently named instructions.md.\n"
+            "disable-model-invocation: true\n"
+            "---\n"
+            "# Aliased Skill Rules\nAlways preserve SKILL.md entry path.\n",
+            encoding="utf-8",
+        )
+
+        skill_dir = self.workspace / ".agents/skills/aliased-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        symlink_skill_md = skill_dir / "SKILL.md"
+        symlink_skill_md.symlink_to(real_target)
+
+        # Round 1: auto-loaded via read_file on SKILL.md symlink -> CP1
+        records_cp1 = [
+            make_user_input("read aliased skill"),
+            make_planner_response([{"name": "read_file", "args": {"Path": str(symlink_skill_md)}}]),
+            make_generic_tool_output("# Aliased Skill Rules\n", status="DONE"),
+            make_checkpoint(step_index=3),
+            make_user_input("continue after cp1"),
+        ]
+        tpath1 = self.write_transcript(records_cp1, filename="aliased_cp1.jsonl")
+        _, resp1 = self.run_hook(self.make_payload(tpath1))
+        msg1 = extract_injected_message(resp1)
+        marker1 = parse_marker_from_message(msg1)
+        self.assertEqual(
+            marker1["offered"],
+            [{"name": "aliased-skill", "path": str(symlink_skill_md), "origin": "auto"}],
+        )
+        self.assertTrue(marker1["offered"][0]["path"].endswith("SKILL.md"))
+        self.assertIn(f"path: `{symlink_skill_md}`", msg1)
+
+        # Round 2: retained via read_file(SKILL.md) -> CP2 -> still preserves SKILL.md entry path
+        records_cp2 = list(records_cp1) + [
+            make_hook_system_message(msg1),
+            make_planner_response([{"name": "read_file", "args": {"Path": str(symlink_skill_md)}}]),
+            make_generic_tool_output("# Aliased Skill Rules\n", status="DONE"),
+            make_checkpoint(step_index=8),
+            make_user_input("continue after cp2"),
+        ]
+        tpath2 = self.write_transcript(records_cp2, filename="aliased_cp2.jsonl")
+        _, resp2 = self.run_hook(self.make_payload(tpath2))
+        msg2 = extract_injected_message(resp2)
+        marker2 = parse_marker_from_message(msg2)
+        self.assertEqual(
+            marker2["offered"],
+            [{"name": "aliased-skill", "path": str(symlink_skill_md), "origin": "auto"}],
+        )
+        self.assertIn("origin: auto | manual-only: yes | status: retained", msg2)
+        self.assertIn(f"path: `{symlink_skill_md}`", msg2)
+
+        # Also verify retaining via read_file on the resolved target instructions.md still matches & preserves SKILL.md
+        records_cp2_target = list(records_cp1) + [
+            make_hook_system_message(msg1),
+            make_planner_response([{"name": "read_file", "args": {"Path": str(real_target)}}]),
+            make_generic_tool_output("# Aliased Skill Rules\n", status="DONE"),
+            make_checkpoint(step_index=8),
+            make_user_input("continue after cp2 via target"),
+        ]
+        tpath2_target = self.write_transcript(records_cp2_target, filename="aliased_cp2_target.jsonl")
+        _, resp2_target = self.run_hook(self.make_payload(tpath2_target))
+        msg2_target = extract_injected_message(resp2_target)
+        marker2_target = parse_marker_from_message(msg2_target)
+        self.assertEqual(
+            marker2_target["offered"],
+            [{"name": "aliased-skill", "path": str(symlink_skill_md), "origin": "auto"}],
+        )
+        self.assertIn("status: retained", msg2_target)
+
+    def test_pretool_allows_when_l4_budget_exceeded(self) -> None:
+        huge_name = "oversized-skill-" + ("x" * 9000)
+        huge_skill = self.write_skill(
+            self.workspace / ".agents/skills",
+            "oversized-skill",
+            name=huge_name,
+            disable_model_invocation=True,
+            body="# Oversized Skill\nExceeds L4 single-candidate budget.",
+        )
+        tpath_huge = self.write_transcript(
+            [
+                make_user_input("read huge skill"),
+                make_planner_response([{"name": "read_file", "args": {"Path": str(huge_skill)}}]),
+                make_generic_tool_output("# Oversized Skill", status="DONE"),
+                make_checkpoint(step_index=3),
+                make_planner_response([{"name": "run_command", "args": {"CommandLine": "echo hi"}}]),
+            ],
+            filename="l4_huge.jsonl",
+        )
+        # PreInvocation hits L4 fail-open -> {}
+        _, resp_inv = self.run_hook(self.make_payload(tpath_huge))
+        self.assertEqual(resp_inv, {})
+        # PreToolUse must align with PreInvocation fail-open -> {"decision": "allow"} (not deny!)
+        _, resp_pt = self.run_hook(
+            self.make_pretool_payload(tpath_huge, tool_name="run_command", tool_args={"CommandLine": "echo hi"})
+        )
+        self.assertEqual(resp_pt, {"decision": "allow"})
+
+        # Contrast: normal-sized skill that fits budget still triggers PreToolUse deny
+        normal_skill = self.write_skill(
+            self.workspace / ".agents/skills",
+            "normal-budget-skill",
+            disable_model_invocation=True,
+            body="# Normal Skill",
+        )
+        tpath_norm = self.write_transcript(
+            [
+                make_user_input("read normal skill"),
+                make_planner_response([{"name": "read_file", "args": {"Path": str(normal_skill)}}]),
+                make_generic_tool_output("# Normal Skill", status="DONE"),
+                make_checkpoint(step_index=3),
+                make_planner_response([{"name": "run_command", "args": {"CommandLine": "echo hi"}}]),
+            ],
+            filename="l4_normal.jsonl",
+        )
+        _, resp_pt_norm = self.run_hook(
+            self.make_pretool_payload(tpath_norm, tool_name="run_command", tool_args={"CommandLine": "echo hi"})
+        )
+        self.assertEqual(resp_pt_norm.get("decision"), "deny")
+
+    def test_corrupt_nul_base_cwd_skips_relative_path_and_preserves_absolute(self) -> None:
+        trap_skill = self.write_skill(
+            self.workspace / ".agents/skills",
+            "cwd-trap",
+            body="# Trap Skill in Hook Process CWD",
+        )
+        abs_skill = self.write_skill(
+            self.workspace / ".agents/skills",
+            "abs-healthy",
+            body="# Absolute Healthy Skill",
+        )
+        rel_trap = ".agents/skills/cwd-trap/SKILL.md"
+        self.assertTrue((self.workspace / rel_trap).is_file())
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(self.workspace))
+            # Direct unit check: corrupt base_cwd + relative path MUST return None (never os.getcwd())
+            self.assertIsNone(HOOK_MOD.normalize_realpath(rel_trap, base_cwd="/bad\x00/cwd"))
+            # Direct unit check: corrupt base_cwd + valid absolute path resolves normally
+            self.assertEqual(
+                HOOK_MOD.normalize_realpath(str(abs_skill), base_cwd="/bad\x00/cwd"),
+                os.path.realpath(str(abs_skill)),
+            )
+
+            # End-to-end: payload cwd contains NUL while hook process cwd == self.workspace
+            tpath = self.write_transcript(
+                [
+                    make_user_input("read both"),
+                    make_planner_response(
+                        [
+                            {"name": "read_file", "args": {"Path": rel_trap}},
+                            {"name": "read_file", "args": {"Path": str(abs_skill)}},
+                        ]
+                    ),
+                    make_generic_tool_output("# Trap Skill", status="DONE"),
+                    make_generic_tool_output("# Absolute Healthy Skill", status="DONE"),
+                    make_checkpoint(step_index=4),
+                    make_user_input("continue"),
+                ],
+                filename="corrupt_base_cwd.jsonl",
+            )
+            payload = self.make_payload(
+                tpath,
+                cwd=Path("/bad\x00/cwd"),
+                workspace_paths=[str(self.workspace)],
+            )
+            resp = HOOK_MOD.run(json.dumps(payload))
+            marker = parse_marker_from_message(extract_injected_message(resp))
+            self.assertEqual([item["name"] for item in marker["offered"]], ["abs-healthy"])
+            self.assertNotIn("cwd-trap", [item["name"] for item in marker["offered"]])
+            self.assertTrue(trap_skill.is_file())
+        finally:
+            os.chdir(old_cwd)
+
+    def test_utf16_len_handles_surrogate_codepoints_without_dropping_healthy_candidates(self) -> None:
+        # Simulate POSIX non-UTF-8 filename byte 0xff decoded as lone surrogate U+DCFF
+        surrogate_text = "prefix-\udcff-suffix"
+        self.assertEqual(HOOK_MOD._utf16_len(surrogate_text), len(surrogate_text))
+        self.assertGreaterEqual(HOOK_MOD.estimate_tokens(surrogate_text), 1)
+
+        items = [
+            {
+                "name": "bad-byte-skill",
+                "path": "/tmp/nonutf8-\udcff/SKILL.md",
+                "origin": "auto",
+                "status": "active",
+                "manual_only": "yes",
+                "size_bytes": 512,
+                "description": "Surrogate path skill",
+                "is_builtin": False,
+                "is_ambiguous": False,
+                "last_active_seq": 2,
+                "last_item_idx": 0,
+            },
+            {
+                "name": "healthy-peer",
+                "path": "/tmp/healthy-peer/SKILL.md",
+                "origin": "manual",
+                "status": "active",
+                "manual_only": "yes",
+                "size_bytes": 512,
+                "description": "Healthy peer skill",
+                "is_builtin": False,
+                "is_ambiguous": False,
+                "last_active_seq": 1,
+                "last_item_idx": 0,
+            },
+        ]
+        msg = HOOK_MOD.build_recovery_message(items)
+        self.assertTrue(msg)
+        self.assertLessEqual(HOOK_MOD._utf16_len(msg), HOOK_MOD.MAX_MESSAGE_UTF16_UNITS)
+        # Ensure wire JSON serialization via emit (ensure_ascii=True) also succeeds cleanly
+        wire = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=True)
+        self.assertIn("healthy-peer", wire)
+        marker = parse_marker_from_message(msg)
+        self.assertEqual([item["name"] for item in marker["offered"]], ["healthy-peer", "bad-byte-skill"])
+
+    def test_same_event_multi_candidate_preserves_in_event_order(self) -> None:
+        skills_dir = self.workspace / ".agents/skills"
+        s_a = self.write_skill(skills_dir, "skill-a", disable_model_invocation=True, body="# Skill A")
+        s_b = self.write_skill(skills_dir, "skill-b", disable_model_invocation=True, body="# Skill B")
+
+        # Event 1 reads A; Event 2 reads [B, A] in the same PLANNER_RESPONSE -> output order must be [B, A]
+        tpath = self.write_transcript(
+            [
+                make_user_input("read A first"),
+                make_planner_response([{"name": "read_file", "args": {"Path": str(s_a)}}]),
+                make_generic_tool_output("# Skill A", status="DONE"),
+                make_user_input("read B then A together"),
+                make_planner_response(
+                    [
+                        {"name": "read_file", "args": {"Path": str(s_b)}},
+                        {"name": "read_file", "args": {"Path": str(s_a)}},
+                    ]
+                ),
+                make_generic_tool_output("# Skill B", status="DONE"),
+                make_generic_tool_output("# Skill A", status="DONE"),
+                make_checkpoint(step_index=7),
+                make_user_input("continue"),
+            ],
+            filename="same_event_order.jsonl",
+        )
+        _, resp = self.run_hook(self.make_payload(tpath))
+        msg = extract_injected_message(resp)
+        marker = parse_marker_from_message(msg)
+        self.assertEqual([item["name"] for item in marker["offered"]], ["skill-b", "skill-a"])
+
+        # Under L3 budget that fits only 1 candidate, B must be retained (not A!)
+        epochs, post_cp, _, _ = HOOK_MOD.scan_transcript_events(tpath, base_cwd=str(self.workspace))
+        by_rp, by_name = HOOK_MOD.load_skill_index(HOOK_MOD.discover_skill_files(self.make_payload(tpath)))
+        resolved = HOOK_MOD.replay_active_skills(epochs, post_cp, by_rp, by_name, base_cwd=str(self.workspace))
+        msg_l2 = HOOK_MOD._render_recovery_message(
+            sorted(resolved, key=HOOK_MOD._candidate_sort_key),
+            context_line=None,
+            compact_rules=True,
+            include_desc=False,
+            omitted_count=0,
+        )
+        msg_l3_one = HOOK_MOD.build_recovery_message(resolved, max_utf16_units=HOOK_MOD._utf16_len(msg_l2) - 1)
+        self.assertTrue(msg_l3_one)
+        l3_offered = parse_marker_from_message(msg_l3_one)["offered"]
+        self.assertEqual([item["name"] for item in l3_offered], ["skill-b"])
+
+    def test_c1_control_chars_escaped_in_marker_and_display_path(self) -> None:
+        skills_dir = self.workspace / ".agents/skills"
+        c1_dir_name = "c1\x7fdel\u009bcsi\u0085nel"
+        c1_skill = self.write_skill(
+            skills_dir,
+            c1_dir_name,
+            raw_content=(
+                "---\n"
+                'name: "c1\\u009bname"\n'
+                'description: "Desc\\u009bclean\\u007fend"\n'
+                "disable-model-invocation: true\n"
+                "---\n"
+                "# C1 Skill\n"
+            ),
+        )
+        tpath = self.write_transcript(
+            [
+                make_user_input("read c1"),
+                make_planner_response([{"name": "read_file", "args": {"Path": str(c1_skill)}}]),
+                make_generic_tool_output("# C1 Skill", status="DONE"),
+                make_checkpoint(step_index=3),
+                make_user_input("continue"),
+            ],
+            filename="c1_escape.jsonl",
+        )
+        _, resp = self.run_hook(self.make_payload(tpath))
+        msg = extract_injected_message(resp)
+
+        # Protocol header line: no literal U+007F/U+0085/U+009B, escaped as \u007f/\u0085/\u009b
+        marker_line = msg.split("\n", 1)[0]
+        for ch in ("\x7f", "\u0085", "\u009b"):
+            self.assertNotIn(ch, marker_line)
+            self.assertNotIn(ch, msg)
+        self.assertIn("\\u007f", marker_line)
+        self.assertIn("\\u0085", marker_line)
+        self.assertIn("\\u009b", marker_line)
+
+        # Marker roundtrips cleanly back to exact raw path and name
+        parsed = HOOK_MOD.parse_recovery_marker(make_hook_system_message(msg))
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed["offered"][0]["path"], str(c1_skill))
+        self.assertEqual(parsed["offered"][0]["name"], "c1\u009bname")
+
+        # Body display path escapes C1 controls reversibly
+        cand_line = next(line for line in msg.split("\n") if line.startswith("- `"))
+        self.assertIn("\\u009b", cand_line)
+        self.assertIn("\\u007f", cand_line)
+        expected_escaped = HOOK_MOD._escape_json_single_line(json.dumps(str(c1_skill), ensure_ascii=False))
+        self.assertIn(f"path: `{expected_escaped}`", cand_line)
+        self.assertEqual(json.loads(expected_escaped), str(c1_skill))
+
 
 if __name__ == "__main__":
     unittest.main()

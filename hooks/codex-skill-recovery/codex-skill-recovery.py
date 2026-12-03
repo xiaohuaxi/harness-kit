@@ -60,6 +60,8 @@ TARGET_FM_KEYS = frozenset(("name", "description"))
 BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*$")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SHORT_SHELL_C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")
+_CONTROL_OR_LINEBREAK_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_EXTRA_JSON_ESCAPE_RE = re.compile(r"[\x7f-\x9f\u2028\u2029]")
 
 MANUAL_SKILL_BLOCK_RE = re.compile(
     r"\A<skill>\r?\n<name>([^\r\n]+)</name>\r?\n<path>([^\r\n]+)</path>\r?\n"
@@ -145,7 +147,7 @@ def _opt_int(val: Any, *, min_val: int = 0) -> Optional[int]:
 
 
 def codex_token_estimate(text: str) -> int:
-    return (len(text.encode("utf-8")) + 3) // 4
+    return (len(text.encode("utf-8", errors="replace")) + 3) // 4
 
 
 def format_token_count(tokens: int) -> str:
@@ -154,7 +156,12 @@ def format_token_count(tokens: int) -> str:
 
 def get_codex_home() -> Path:
     raw = os.environ.get("CODEX_HOME")
-    return Path(os.path.expanduser(raw.strip())) if raw and raw.strip() else Path.home() / ".codex"
+    if raw and raw.strip() and "\x00" not in raw:
+        try:
+            return Path(os.path.expanduser(raw.strip()))
+        except (OSError, UnicodeError, ValueError):
+            pass
+    return Path.home() / ".codex"
 
 
 def decode_path_uri(raw: str, *, expand_tilde: bool = True) -> str:
@@ -165,14 +172,67 @@ def decode_path_uri(raw: str, *, expand_tilde: bool = True) -> str:
         if parsed.netloc and parsed.netloc.lower() != "localhost":
             path = f"//{parsed.netloc}{path}"
         return path
-    return os.path.expanduser(s) if expand_tilde else s
+    if not expand_tilde or "\x00" in s:
+        return s
+    try:
+        return os.path.expanduser(s)
+    except (OSError, UnicodeError, ValueError):
+        return s
 
 
-def normalize_realpath(path_str: str, base_cwd: Optional[str] = None, *, expand_tilde: bool = True) -> str:
-    decoded = decode_path_uri(path_str, expand_tilde=expand_tilde)
-    if base_cwd and not os.path.isabs(decoded):
-        decoded = os.path.join(base_cwd, decoded)
-    return os.path.realpath(decoded)
+def _safe_decode_path(raw: Any, *, expand_tilde: bool = True) -> Optional[str]:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return None
+    decoded = decode_path_uri(raw, expand_tilde=expand_tilde)
+    if not decoded or "\x00" in decoded:
+        return None
+    return decoded
+
+
+def _safe_realpath(path_str: str) -> Optional[str]:
+    if not path_str or "\x00" in path_str:
+        return None
+    try:
+        return os.path.realpath(path_str)
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+_CORRUPT_CWD_SENTINEL = "\x00"
+
+
+def _resolve_cwd_override(raw_cwd: Any, fallback_cwd: Optional[str]) -> Optional[str]:
+    """Decode an explicit cwd/workdir field; mark corrupted values with NUL sentinel instead of falling back."""
+    if isinstance(raw_cwd, str) and raw_cwd.strip():
+        decoded = _safe_decode_path(raw_cwd)
+        return decoded if decoded is not None else _CORRUPT_CWD_SENTINEL
+    if raw_cwd is not None and not isinstance(raw_cwd, str):
+        return _CORRUPT_CWD_SENTINEL
+    return fallback_cwd
+
+
+def _first_valid_cwd(*candidates: Optional[str]) -> Optional[str]:
+    for cand in candidates:
+        if isinstance(cand, str) and cand and "\x00" not in cand:
+            return cand
+    return None
+
+
+def normalize_realpath(
+    path_str: str,
+    base_cwd: Optional[str] = None,
+    *,
+    expand_tilde: bool = True,
+) -> Optional[str]:
+    decoded = _safe_decode_path(path_str, expand_tilde=expand_tilde)
+    if decoded is None:
+        return None
+    if not os.path.isabs(decoded) and base_cwd is not None:
+        if not isinstance(base_cwd, str) or "\x00" in base_cwd:
+            return None
+        if base_cwd:
+            decoded = os.path.join(base_cwd, decoded)
+    return _safe_realpath(decoded)
 
 
 def _decode_json_line(raw_line: bytes) -> Any:
@@ -183,6 +243,8 @@ def _decode_json_line(raw_line: bytes) -> Any:
 
 
 def _read_first_session_meta(path: Path) -> Optional[Dict[str, Any]]:
+    if "\x00" in str(path):
+        return None
     try:
         with open(path, "rb") as fh:
             for raw_line in fh:
@@ -193,7 +255,7 @@ def _read_first_session_meta(path: Path) -> Optional[Dict[str, Any]]:
                     payload = obj.get("payload")
                     return payload if isinstance(payload, dict) else None
                 return None
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return None
     return None
 
@@ -213,14 +275,17 @@ def find_rollout_by_thread_id(
     codex_home: Path,
     visited: Set[str],
 ) -> Optional[Path]:
-    if not thread_id or "/" in thread_id or "\\" in thread_id or ".." in thread_id:
+    if not thread_id or "\x00" in thread_id or "/" in thread_id or "\\" in thread_id or ".." in thread_id:
         return None
 
     def check_cand(cand: Path) -> Optional[Path]:
+        s = str(cand)
+        if "\x00" in s:
+            return None
         try:
-            if cand.is_file() and os.path.realpath(str(cand)) not in visited:
+            if cand.is_file() and os.path.realpath(s) not in visited:
                 return cand
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             pass
         return None
 
@@ -230,13 +295,13 @@ def find_rollout_by_thread_id(
                 hit = check_cand(Path(entry.path))
                 if hit is not None:
                     return hit
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         pass
 
     for root in (codex_home / "sessions", codex_home / "archived_sessions"):
-        if not root.is_dir():
-            continue
         try:
+            if "\x00" in str(root) or not root.is_dir():
+                continue
             for dirpath, dirnames, filenames in os.walk(str(root)):
                 dirnames.sort()
                 for fname in sorted(filenames):
@@ -244,7 +309,7 @@ def find_rollout_by_thread_id(
                         hit = check_cand(Path(dirpath) / fname)
                         if hit is not None:
                             return hit
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             continue
     return None
 
@@ -254,6 +319,8 @@ def _iter_bounded_rollout_lines(
     byte_limit: Optional[int],
     ord_limit: Optional[int],
 ) -> Iterator[Dict[str, Any]]:
+    if "\x00" in str(path):
+        return
     try:
         with open(path, "rb") as fh:
             byte_pos = 0
@@ -276,7 +343,7 @@ def _iter_bounded_rollout_lines(
                 line_idx += 1
                 if truncated:
                     break
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return
 
 
@@ -297,9 +364,12 @@ def iter_reconstructed_rollout(
     if visited is None:
         visited = set()
     try:
-        rp = os.path.realpath(str(path))
+        s = str(path)
+        if "\x00" in s:
+            raise ValueError("NUL byte in path")
+        rp = os.path.realpath(s)
         file_size = path.stat().st_size
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         if depth > 0 and state is not None:
             state["prefix_truncated"] = True
         return
@@ -452,7 +522,7 @@ def parse_recovery_marker(obj: Any) -> Optional[Dict[str, Any]]:
         name, path, origin = item.get("name"), item.get("path"), item.get("origin")
         if (
             not isinstance(name, str) or not name.strip()
-            or not isinstance(path, str) or not path.strip() or not os.path.isabs(path)
+            or not isinstance(path, str) or not path.strip() or "\x00" in path or not os.path.isabs(path)
             or origin not in ("manual", "auto")
         ):
             return None
@@ -473,7 +543,10 @@ def extract_manual_skills_from_message_payload(payload: Any) -> List[ManualSkill
         if m is not None:
             name, raw_path = m.group(1).strip(), m.group(2).strip()
             if name and raw_path:
-                results.append((name, normalize_realpath(raw_path), decode_path_uri(raw_path), has_pt))
+                rp = normalize_realpath(raw_path)
+                decoded = _safe_decode_path(raw_path)
+                if rp is not None and decoded is not None:
+                    results.append((name, rp, decoded, has_pt))
     return results
 
 
@@ -527,7 +600,7 @@ def parse_world_state_host_skills(body: str) -> Tuple[List[Path], List[Path]]:
     skill_files: List[Path] = []
     in_roots = False
 
-    for raw_line in body.splitlines():
+    for raw_line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = raw_line.strip()
         if line.startswith("###"):
             in_roots = line.lower() == "### skill roots"
@@ -535,24 +608,27 @@ def parse_world_state_host_skills(body: str) -> Tuple[List[Path], List[Path]]:
         if in_roots:
             m = WS_ROOT_LINE_RE.match(raw_line)
             if m is not None and m.group(1).strip() and m.group(2).strip():
-                decoded_dir = decode_path_uri(m.group(2).strip())
-                roots_map[m.group(1).strip()] = decoded_dir
-                root_dirs.append(Path(decoded_dir))
+                decoded_dir = _safe_decode_path(m.group(2).strip())
+                if decoded_dir is not None:
+                    roots_map[m.group(1).strip()] = decoded_dir
+                    root_dirs.append(Path(decoded_dir))
             continue
         if "(file:" in raw_line:
             for fm in WS_FILE_REF_RE.finditer(raw_line):
                 ref = fm.group(1).strip()
-                cand: Optional[Path] = None
+                if not ref or "\x00" in ref:
+                    continue
+                cand_str: Optional[str] = None
                 if os.path.isabs(ref):
-                    cand = Path(ref)
+                    cand_str = ref
                 elif ref.startswith("file://"):
-                    cand = Path(decode_path_uri(ref))
+                    cand_str = _safe_decode_path(ref)
                 elif "/" in ref:
                     alias, rel = ref.split("/", 1)
                     if alias in roots_map and rel:
-                        cand = Path(roots_map[alias]) / rel
-                if cand is not None and os.path.basename(str(cand)) == "SKILL.md":
-                    skill_files.append(cand)
+                        cand_str = str(Path(roots_map[alias]) / rel)
+                if cand_str is not None and "\x00" not in cand_str and os.path.basename(cand_str) == "SKILL.md":
+                    skill_files.append(Path(cand_str))
     return root_dirs, skill_files
 
 
@@ -677,8 +753,11 @@ def _lex_shell_segments(script: str) -> List[Tuple[List[Tuple[str, bool]], Optio
                 parts.append(_expand_safe_vars(script[start_u:i]))
 
         word = "".join(parts)
-        if leading_tilde and (word == "~" or word.startswith("~/")):
-            word = os.path.expanduser(word)
+        if leading_tilde and (word == "~" or word.startswith("~/")) and "\x00" not in word:
+            try:
+                word = os.path.expanduser(word)
+            except (OSError, UnicodeError, ValueError):
+                pass
         tokens.append((word, False))
 
     segments: List[Tuple[List[Tuple[str, bool]], Optional[str]]] = []
@@ -860,12 +939,14 @@ def _try_parse_cd_target(words: Sequence[str], current_cwd: Optional[str]) -> Op
     if not args:
         return str(Path.home())
     target = args[0]
-    if target == "-" or "$" in target or any(ch in target for ch in ("*", "?", "[")):
+    if target == "-" or "\x00" in target or "$" in target or any(ch in target for ch in ("*", "?", "[")):
         return None
-    decoded = decode_path_uri(target, expand_tilde=False)
+    decoded = _safe_decode_path(target, expand_tilde=False)
+    if decoded is None:
+        return None
     if os.path.isabs(decoded):
         return os.path.normpath(decoded)
-    return os.path.normpath(os.path.join(current_cwd, decoded)) if current_cwd else None
+    return os.path.normpath(os.path.join(current_cwd, decoded)) if current_cwd and "\x00" not in current_cwd else None
 
 
 def _analyze_shell_command(cmd: Any, base_cwd: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -882,6 +963,8 @@ def _analyze_shell_command(cmd: Any, base_cwd: Optional[str]) -> Optional[Dict[s
 
     def record(path_str: str, cwd: Optional[str], complete: Optional[bool], *, expand_tilde: bool) -> None:
         rp = normalize_realpath(path_str, base_cwd=cwd, expand_tilde=expand_tilde)
+        if rp is None:
+            return
         bname = os.path.basename(rp)
         if complete is None:
             discarded_rps.add(rp)
@@ -985,8 +1068,7 @@ def extract_reads_from_command_execution(
     else:
         succeeded = None
 
-    raw_cwd = item.get("cwd")
-    cwd_path = decode_path_uri(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd.strip() else fallback_cwd
+    cwd_path = _resolve_cwd_override(item.get("cwd"), fallback_cwd)
     cmd_analysis = _analyze_shell_command(item.get("command"), cwd_path)
     reads_map: Dict[str, bool] = {}
     parsed_cmd = item.get("parsed_cmd")
@@ -1004,6 +1086,8 @@ def extract_reads_from_command_execution(
                     continue
                 # Codex already folds leading `cd` into parsed_cmd.read.path; cross-check raw command!
                 rp = normalize_realpath(raw_path, base_cwd=cwd_path)
+                if rp is None:
+                    continue
                 e_an = _analyze_shell_command(entry.get("cmd"), cwd_path)
                 e_comp = True if e_an is None else not e_an["has_trunc"]
                 e_disc = False if e_an is None else e_an["has_discard"]
@@ -1046,14 +1130,16 @@ def _extract_reads_from_function_call(payload: Dict[str, Any], fallback_cwd: Opt
         args = raw_args
     if not isinstance(args, dict):
         return []
-    raw_workdir = args.get("workdir") or args.get("cwd")
-    cwd_path = decode_path_uri(raw_workdir) if isinstance(raw_workdir, str) and raw_workdir.strip() else fallback_cwd
+    raw_workdir = args.get("workdir") if args.get("workdir") not in (None, "") else args.get("cwd")
+    cwd_path = _resolve_cwd_override(raw_workdir, fallback_cwd)
     if name in COMPAT_SHELL_TOOLS:
         return extract_reads_from_shell_command(args.get("cmd") if "cmd" in args else args.get("command"), cwd_path)
     if name == "read_file":
         raw_path = args.get("file_path") or args.get("path") or args.get("Path")
         if isinstance(raw_path, str) and raw_path.strip():
-            return [(normalize_realpath(raw_path, base_cwd=cwd_path), True)]
+            rp = normalize_realpath(raw_path, base_cwd=cwd_path)
+            if rp is not None:
+                return [(rp, True)]
     return []
 
 
@@ -1206,15 +1292,18 @@ def scan_rollout_events(
             continue
 
         if rec_type == "session_meta":
-            raw_cwd = payload.get("cwd")
-            if isinstance(raw_cwd, str) and raw_cwd.strip():
-                session_cwd = decode_path_uri(raw_cwd)
-                if latest_cwd is None:
+            resolved_meta_cwd = _resolve_cwd_override(payload.get("cwd"), None)
+            if resolved_meta_cwd is not None:
+                if resolved_meta_cwd != _CORRUPT_CWD_SENTINEL or session_cwd is None:
+                    session_cwd = resolved_meta_cwd
+                if latest_cwd is None or (
+                    latest_cwd == _CORRUPT_CWD_SENTINEL and resolved_meta_cwd != _CORRUPT_CWD_SENTINEL
+                ):
                     latest_cwd = session_cwd
         elif rec_type == "turn_context":
-            raw_cwd = payload.get("cwd")
-            if isinstance(raw_cwd, str) and raw_cwd.strip():
-                latest_cwd = decode_path_uri(raw_cwd)
+            resolved_turn_cwd = _resolve_cwd_override(payload.get("cwd"), None)
+            if resolved_turn_cwd is not None:
+                latest_cwd = resolved_turn_cwd
                 events.append(("turn_cwd", latest_cwd))
         elif rec_type == "world_state":
             state = payload.get("state")
@@ -1323,7 +1412,7 @@ def scan_rollout_events(
         "has_compaction": bool(epochs),
         "epochs": epochs,
         "post_cp": cur,
-        "effective_cwd": initial_cwd or latest_cwd or session_cwd,
+        "effective_cwd": _first_valid_cwd(initial_cwd, latest_cwd, session_cwd),
         "world_state_roots": world_state_roots,
         "world_state_files": world_state_files,
         "prefix_truncated": reconstruct_state["prefix_truncated"],
@@ -1340,7 +1429,14 @@ def extract_post_cp_watermark(post_cp: Sequence[RolloutEvent]) -> Optional[Tuple
 
 def extract_post_cp_visible_catalog(post_cp: Sequence[RolloutEvent]) -> Optional[Set[str]]:
     ws = next((d for k, d in reversed(post_cp) if k == "world_state" and isinstance(d, tuple) and len(d) == 2), None)
-    return {os.path.realpath(str(p)) for p in ws[1]} if ws is not None else None
+    if ws is None:
+        return None
+    visible: Set[str] = set()
+    for p in ws[1]:
+        rp = _safe_realpath(str(p))
+        if rp is not None:
+            visible.add(rp)
+    return visible
 
 
 # ---------------------------------------------------------------------------
@@ -1518,22 +1614,33 @@ def parse_openai_yaml_allow_implicit(text: str) -> Optional[bool]:
 
 def is_skill_manual_only(skill_md_path: Path) -> bool:
     openai_yaml = skill_md_path.parent / "agents" / "openai.yaml"
+    if "\x00" in str(openai_yaml):
+        return False
     try:
         return openai_yaml.is_file() and parse_openai_yaml_allow_implicit(
             openai_yaml.read_bytes().decode("utf-8", errors="replace")
         ) is False
-    except OSError:
+    except (OSError, UnicodeError, ValueError):
         return False
 
 
 def _workspace_ancestor_chain(start_dir: Path) -> List[Path]:
-    current = Path(os.path.abspath(str(start_dir)))
-    if not current.is_dir():
+    raw = str(start_dir)
+    if not raw or "\x00" in raw:
+        return []
+    try:
+        current = Path(os.path.abspath(raw))
+        if not current.is_dir():
+            return []
+    except (OSError, UnicodeError, ValueError):
         return []
     chain: List[Path] = []
     while True:
         chain.append(current)
-        if (current / ".git").exists():
+        try:
+            if (current / ".git").exists():
+                return chain
+        except (OSError, UnicodeError, ValueError):
             return chain
         if current.parent == current:
             return [chain[0]]
@@ -1547,31 +1654,33 @@ def _scan_skills_tree(
     max_depth: int = SKILL_SCAN_MAX_DEPTH,
 ) -> List[Path]:
     results: List[Path] = []
-    if not root.is_dir():
+    if "\x00" in str(root):
+        return results
+    try:
+        if not root.is_dir():
+            return results
+    except (OSError, UnicodeError, ValueError):
         return results
     seen_dirs: Set[str] = set()
 
     def _walk(cur: Path, depth: int) -> None:
         if depth > max_depth:
             return
-        try:
-            dir_rp = os.path.realpath(str(cur))
-        except OSError:
-            return
-        if dir_rp in seen_dirs:
+        dir_rp = _safe_realpath(str(cur))
+        if dir_rp is None or dir_rp in seen_dirs:
             return
         seen_dirs.add(dir_rp)
 
         try:
             entries = sorted(os.scandir(cur), key=lambda e: e.name)
-        except OSError:
+        except (OSError, UnicodeError, ValueError):
             return
         for entry in entries:
             if entry.name == "SKILL.md":
                 try:
                     if entry.is_file(follow_symlinks=True):
                         results.append(Path(entry.path))
-                except OSError:
+                except (OSError, UnicodeError, ValueError):
                     pass
                 continue
             if depth == max_depth or entry.name in SKIP_SCAN_DIRS or (depth == 0 and entry.name in exclude_names):
@@ -1579,7 +1688,7 @@ def _scan_skills_tree(
             try:
                 if entry.is_dir(follow_symlinks=True):
                     _walk(Path(entry.path), depth + 1)
-            except OSError:
+            except (OSError, UnicodeError, ValueError):
                 continue
 
     _walk(root, 0)
@@ -1598,24 +1707,28 @@ def discover_skill_files(
 
     def add_paths(paths: Sequence[Path], *, is_system: bool = False) -> None:
         for p in paths:
-            if os.path.basename(str(p)) != "SKILL.md":
+            s = str(p)
+            if "\x00" in s or os.path.basename(s) != "SKILL.md":
                 continue
             try:
                 if not p.is_file():
                     continue
-                rp = os.path.realpath(str(p))
-            except OSError:
+                rp = os.path.realpath(s)
+            except (OSError, UnicodeError, ValueError):
                 continue
             if rp not in seen_real:
                 seen_real.add(rp)
                 ordered.append((p, is_system))
 
     def scan_root(root: Path, *, exclude_names: Set[str] = frozenset(), is_system: bool = False) -> None:
+        s = str(root)
+        if "\x00" in s:
+            return
         try:
             if not root.is_dir():
                 return
-            root_rp = os.path.realpath(str(root))
-        except OSError:
+            root_rp = os.path.realpath(s)
+        except (OSError, UnicodeError, ValueError):
             return
         key = (root_rp, tuple(sorted(exclude_names)))
         if key in seen_roots or (exclude_names and (root_rp, ()) in seen_roots):
@@ -1623,7 +1736,7 @@ def discover_skill_files(
         seen_roots.add(key)
         add_paths(_scan_skills_tree(root, exclude_names=exclude_names), is_system=is_system)
 
-    if effective_cwd:
+    if effective_cwd and "\x00" not in effective_cwd:
         for ancestor in _workspace_ancestor_chain(Path(effective_cwd)):
             scan_root(ancestor / ".codex" / "skills")
             scan_root(ancestor / ".agents" / "skills")
@@ -1633,9 +1746,10 @@ def discover_skill_files(
     scan_root(Path.home() / ".agents" / "skills")
     scan_root(user_skills_root / ".system", is_system=True)
     try:
-        if user_skills_root.is_dir():
-            seen_roots.add((os.path.realpath(str(user_skills_root)), ()))
-    except OSError:
+        s_usr = str(user_skills_root)
+        if "\x00" not in s_usr and user_skills_root.is_dir():
+            seen_roots.add((os.path.realpath(s_usr), ()))
+    except (OSError, UnicodeError, ValueError):
         pass
     scan_root(Path("/etc/codex/skills"))
 
@@ -1646,10 +1760,13 @@ def discover_skill_files(
 
 
 def _load_single_skill_info(path: Path, *, is_system: bool = False) -> Optional[Dict[str, Any]]:
+    s = str(path)
+    if "\x00" in s:
+        return None
     try:
         raw_bytes = path.read_bytes()
-        rp = os.path.realpath(str(path))
-    except OSError:
+        rp = os.path.realpath(s)
+    except (OSError, UnicodeError, ValueError):
         return None
     fields = parse_skill_markdown(raw_bytes.decode("utf-8", errors="replace"))
     name = fields.get("name", "").strip() or path.parent.name
@@ -1693,8 +1810,14 @@ def _resolve_manual_ref_info(
     info = by_realpath.get(rp)
     if info is not None or not has_passthrough:
         return info
+    if "\x00" in raw_path:
+        return None
     p = Path(raw_path)
-    if os.path.basename(str(p)) == "SKILL.md" and p.is_file():
+    try:
+        is_skill = os.path.basename(str(p)) == "SKILL.md" and p.is_file()
+    except (OSError, UnicodeError, ValueError):
+        is_skill = False
+    if is_skill:
         loaded = _load_single_skill_info(p, is_system=False)
         if loaded is not None:
             by_realpath[loaded["realpath"]] = loaded
@@ -1811,6 +1934,8 @@ def replay_active_skills(
             offered_rps: Set[str] = set()
             for item in last_marker_offered:
                 rp = normalize_realpath(item["path"])
+                if rp is None:
+                    continue
                 offered_rps.add(rp)
                 if rp in complete_read_seq:
                     touch(rp, item["origin"], complete_read_seq[rp])
@@ -1869,8 +1994,22 @@ def replay_active_skills(
 # ---------------------------------------------------------------------------
 
 
+def _escape_json_single_line(json_text: str) -> str:
+    return _EXTRA_JSON_ESCAPE_RE.sub(lambda m: f"\\u{ord(m.group(0)):04x}", json_text)
+
+
+def _sanitize_single_line_text(text: str) -> str:
+    return " ".join(_CONTROL_OR_LINEBREAK_RE.sub(" ", text).split())
+
+
+def _format_display_path(path_str: str) -> str:
+    if _CONTROL_OR_LINEBREAK_RE.search(path_str) is None:
+        return path_str
+    return _escape_json_single_line(json.dumps(path_str, ensure_ascii=False))
+
+
 def format_description(desc: str, max_chars: int = MAX_DESCRIPTION_CHARS) -> str:
-    collapsed = " ".join(desc.split())
+    collapsed = _sanitize_single_line_text(desc)
     return collapsed if len(collapsed) <= max_chars else collapsed[: max_chars - 3].rstrip() + "..."
 
 
@@ -1897,10 +2036,12 @@ def _render_recovery_message(
     include_description: bool,
     compact_rules: bool,
 ) -> str:
-    marker_json = json.dumps(
-        {"offered": [{"name": it["name"], "path": it["path"], "origin": it["origin"]} for it in items]},
-        ensure_ascii=False,
-        separators=(",", ":"),
+    marker_json = _escape_json_single_line(
+        json.dumps(
+            {"offered": [{"name": it["name"], "path": it["path"], "origin": it["origin"]} for it in items]},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     )
     lines: List[str] = [f"{MARKER_PREFIX}{marker_json}{MARKER_SUFFIX}", RECOVERY_TITLE]
     ctx_line = format_context_line(watermark)
@@ -1909,15 +2050,18 @@ def _render_recovery_message(
     lines.append(RECOVERY_RULES_COMPACT if compact_rules else RECOVERY_RULES_FULL)
 
     for it in items:
+        display_name = _sanitize_single_line_text(it["name"]) or _escape_json_single_line(
+            json.dumps(it["name"], ensure_ascii=False)
+        )
         parts = [
-            f"- `{it['name']}`",
+            f"- `{display_name}`",
             f"origin: {it['origin']}",
             f"manual-only: {it['manual_only']}",
             f"size: ~{it['size_bytes'] / 1024.0:.1f} KiB / ~{max(1, round(it['size_bytes'] / 3))} tokens",
         ]
         omit_redundant = it["manual_only"] == "no" and not it["is_system"] and not it["is_ambiguous"] and it["in_visible_catalog"]
         if not omit_redundant:
-            parts.append(f"path: `{it['path']}`")
+            parts.append(f"path: `{_format_display_path(it['path'])}`")
         if include_description and (it["manual_only"] == "yes" or it["is_system"] or not it["in_visible_catalog"]):
             desc_short = format_description(it["description"])
             if desc_short:
@@ -1971,15 +2115,21 @@ def run(raw_stdin: Union[bytes, str]) -> Dict[str, Any]:
         source = payload.get("source")
         if source not in ("compact", "resume"):
             return {}
-        raw_transcript = payload.get("transcript_path")
-        if not isinstance(raw_transcript, str) or not raw_transcript.strip():
+        decoded_transcript = _safe_decode_path(payload.get("transcript_path"))
+        if decoded_transcript is None:
             return {}
-        transcript_path = Path(decode_path_uri(raw_transcript))
-        if not transcript_path.is_file() or is_blocked_session_source(_read_first_session_meta(transcript_path)):
+        transcript_path = Path(decoded_transcript)
+        if transcript_path.name.lower().endswith(".zst"):
+            return {}
+        try:
+            if not transcript_path.is_file():
+                return {}
+        except (OSError, UnicodeError, ValueError):
+            return {}
+        if is_blocked_session_source(_read_first_session_meta(transcript_path)):
             return {}
 
-        raw_cwd = payload.get("cwd")
-        initial_cwd = decode_path_uri(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+        initial_cwd = _resolve_cwd_override(payload.get("cwd"), None)
         codex_home = get_codex_home()
         scan = scan_rollout_events(transcript_path, codex_home, initial_cwd)
         post_cp = scan["post_cp"]

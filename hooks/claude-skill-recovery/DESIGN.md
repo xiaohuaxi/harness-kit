@@ -161,15 +161,16 @@ Claude Code 的 `.jsonl` transcript 是纯追加的树形事件日志：
 - 维护按出现序号递增的 `nodes: dict[str, dict]`（键为合法非空字符串 `uuid`，同时记录每条记录在文件中的顺序号 `_seq`）；
 - 记录 `tail_uuid`（经上述身份过滤后，文件中按出现顺序最后一条具备合法 `uuid` 的树节点及其顺序号 `tail_seq`）与 `last_prompt_leaf`（最后一条 `type == "last-prompt"` 记录中合法的非空字符串 `leafUuid` 及其出现顺序号 `lp_seq`）。
 
-#### 活跃叶节点定位（优先按文件顺序裁决 `/rewind` 与 mid-turn 续跑）
+#### 活跃叶节点定位（区分同链滞后 `last-prompt` 与跨分支切换）
 
 1. 若 `tail_uuid` 不存在（空文件或无树节点），返回空链（fail-open 返回 `{}`）。
-2. 若不存在有效 `last_prompt_leaf` 或 `last_prompt_leaf` 不在 `nodes` 中：直接以 `tail_uuid` 为活跃叶节点。
-3. 若 `last_prompt_leaf in nodes`，**先比较文件顺序 `lp_seq` 与 `tail_seq`**：
-   - 若 `lp_seq > tail_seq`：说明 `last-prompt` 是在最后一个树节点之后更新的权威叶指针（覆盖 `/rewind` 退回某祖先节点或另一分支后、尚未发新消息即立刻 `/compact` 的场景）→ **优先取 `last_prompt_leaf`**；
-   - 否则（`tail_seq > lp_seq`，即新树节点在 `last-prompt` 之后追加，如 mid-turn 续跑或 `/rewind` 后已发新消息并推进了新节点）→ 取 `tail_uuid`。
+2. 先从 `tail_uuid` 沿 `parentUuid`（为空时回退 `logicalParentUuid`）逆向回溯得到主链 `tail_chain` 及其全部祖先节点集合 `tail_ancestors`（含 `tail_uuid` 自身）。
+3. 若不存在有效 `last_prompt_leaf`、或 `last_prompt_leaf` 不在 `nodes` 中、或 `lp_seq <= tail_seq`：直接返回 `tail_chain`。
+4. 若 `last_prompt_leaf in nodes` 且 `lp_seq > tail_seq`，**先校验 `last_prompt_leaf` 是否位于 `tail_ancestors` 中**：
+   - 若 `last_prompt_leaf in tail_ancestors`（即 `last_prompt_leaf` 是 `tail_uuid` 自身或其同链祖先）：**始终保留 `tail_uuid`**，绝不倒退切掉同链已落盘的后代节点——实测 `2.1.335` 在 `Skill(...)` 调用后立即触发 mid-turn 自动压缩时，写出的 `last-prompt` 行号靠后（`lp_seq > tail_seq`）但 `leafUuid` 仍滞留在 `tool_result`，其后代 `turnCompanion` 与 `attachment` 已在同一线性链上落盘，保留 `tail_uuid` 可彻底避免漏检刚加载的 Skill；
+   - 仅当 `last_prompt_leaf not in tail_ancestors`（即 `last_prompt_leaf` 位于**另一分叉分支**）且 `lp_seq > tail_seq` 时，才切换为从 `last_prompt_leaf` 回溯。
 
-> **平台异步刷盘边界说明**：若某版本 Claude Code 在用户执行 `/rewind` 后、尚未向磁盘刷出更新后的 `last-prompt` 指针即触发 `/compact`，仅凭磁盘记录无法区分本次回退，属于平台异步刷盘固有边界。
+> **`/rewind` 实测行为与落盘边界说明**：在 `2.1.335` 实测确认，执行 `/rewind` 本身向 transcript 写 **0 字节**（不会把 `last-prompt` 往回改写到祖先）；当用户在回退点后发出新消息时，新消息挂在回退目标节点的 `uuid` 下形成新分支并成为新的 `tail_uuid`，本树形回溯据此精确排除被撤销分支的 Skill（甚至反超仍从内存保留被撤销 Skill 的原生 `invoked_skills`）。仅当用户执行 `/rewind` 后**尚未发新消息**即立刻触发 `/compact` 时，因磁盘上零新字节可资区分，属于平台未落盘固有边界。
 
 #### 跨压缩段逆向回溯与环路保护
 
@@ -201,16 +202,16 @@ chain.reverse()
 
 | 来源类型 | 归属 `origin` | 必备结构化特征与防伪条件 | 磁盘 `SKILL.md` 路径与名称提取 |
 | :--- | :--- | :--- | :--- |
-| **手动 `/skill`** | `"manual"` | 核心防伪门槛（全部必备）：<br>1. `type == "user"`、`isMeta is True`、`turnCompanion is True`、**不含**非空 `sourceToolUseID`，且 **`"rowSource" not in record or record.get("rowSource") == "local"`**（兼容 Claude Code `2.1.330` 缺 `rowSource` 键的落盘格式，明确拒绝显式 `rowSource: null`、`"harness"`、`"human"` 等非 `"local"` 值）；<br>2. 消息正文（兼容 `str` 或文本块列表）的**首非空行**严格匹配 `Base directory for this skill: <abs_dir>`（`<abs_dir>` 为绝对路径）。<br>（同一连续本地展开序列中紧邻前置的 `<command-name>...</command-name>` 本地命令记录仅作为**可选名称回退**，不作为前置门槛；`2.1.330` 中无 `rowSource`、无 `isMeta` 的前导 `user` 记录仅当其 `uuid` 被已验证的无 `rowSource` 手动 `/skill` 伴生记录的 `parentUuid` 严格背书时才提取 `<command-name>` 回退名。） | 拼出 `<abs_dir>/SKILL.md`；名称优先取磁盘 frontmatter `name`，回退前置 `<command-name>` 去掉前导 `/` 的值或目录名。 |
+| **手动 `/skill`** | `"manual"` | 核心防伪门槛（全部必备）：<br>1. `type == "user"`、`isMeta is True`、`turnCompanion is True`、**不含**非空 `sourceToolUseID`，且 **`"rowSource" not in record or record.get("rowSource") == "local"`**（实测 `2.1.335` 交互式与 `claude -p "/<skill>"` 非交互 Worker 均落盘 `rowSource: "local"`，兼容 `2.1.330` 缺 `rowSource` 键的格式，明确拒绝显式 `rowSource: null`、`"harness"`、`"human"` 等非 `"local"` 值）；<br>2. 消息正文（兼容 `str` 或文本块列表）的**首非空行**严格匹配 `Base directory for this skill: <abs_dir>`（`<abs_dir>` 为绝对路径）。<br>（同一连续本地展开序列中紧邻前置的 `<command-name>...</command-name>` 本地命令记录仅作为**可选名称回退**，不作为前置门槛；`2.1.330` 中无 `rowSource`、无 `isMeta` 的前导 `user` 记录仅当其 `uuid` 被已验证的无 `rowSource` 手动 `/skill` 伴生记录的 `parentUuid` 严格背书时才提取 `<command-name>` 回退名。） | 拼出 `<abs_dir>/SKILL.md`；名称优先取磁盘 frontmatter `name`，回退前置 `<command-name>` 去掉前导 `/` 的值或目录名。 |
 | **模型 `Skill` 工具** | `"auto"`（若该路径已为 `manual` **绝不降级**） | 三件套严格按 `tool_use.id` 关联：<br>1. `assistant` 消息中的 `tool_use` 内容块，`name == "Skill"`，记 `id = tu_id`；<br>2. 后续 `user` 消息中对应 `tool_result` 块（`tool_use_id == tu_id`），满足 `is_error` 非真，且当该 `user` 记录仅含单个 `tool_result` 块时其顶层 `toolUseResult` 为字典且 `toolUseResult.get("success") is True`（单记录多 `tool_result` 块时禁串配，见下述细则）；<br>3. 伴生消息 `type == "user"`、`isMeta is True`、`turnCompanion is True`、`sourceToolUseID == tu_id`，且正文**首非空行**严格匹配 `Base directory for this skill: <abs_dir>`。 | 拼出 `<abs_dir>/SKILL.md`；名称优先取磁盘 frontmatter `name`，回退 `toolUseResult.get("commandName")`、`tool_use.input.skill`（去前导 `/`）或目录名。成功三件套同样更新 `last_active_seq` 且保留既有 `origin: "manual"` 不降级。 |
-| **`Read` 工具读 `SKILL.md`** | `"auto"`（若该路径已为 `manual` **绝不降级**） | 两件套严格按 `tool_use.id` 关联：<br>1. `assistant` 消息中的 `tool_use` 内容块，`name == "Read"`，记 `id = tu_id`；<br>2. 后续 `user` 消息中对应 `tool_result` 块（`tool_use_id == tu_id`），满足 `is_error` 非真、未发生多块顶层 `toolUseResult` 串配，且对应 `toolUseResult` 满足以下两类成功形态之一：<br>   - **常规文本读**：`toolUseResult.get("type") == "text"`、`file.filePath` 为非空绝对路径，且返回正行数（`file.numLines > 0`，越过 EOF 返回 `0` 行不算有效重载）；<br>   - **未变更重复读**：`toolUseResult.get("type") == "file_unchanged"`（非错重复读，路径回退取对应 `tool_use.input.file_path`，若为相对路径仅允许结合该条记录携带的绝对 `cwd` 解析）；<br>3. **精确文件名校验**：解析出的绝对路径满足 `os.path.basename(file_path) == "SKILL.md"`（**严格区分大小写**，与 Linux / WSL2 语义一致，不误匹配 `skill.md`、`README.md` 或 `references/*.md`）。 | 直接取解析后的绝对路径作为 `SKILL.md` 入口路径；名称优先取磁盘 frontmatter `name`，回退父目录名。 |
+| **`Read` 工具读 `SKILL.md`** | `"auto"`（若该路径已为 `manual` **绝不降级**） | 两件套严格按 `tool_use.id` 关联：<br>1. `assistant` 消息中的 `tool_use` 内容块，`name == "Read"`，记 `id = tu_id`；<br>2. 后续 `user` 消息中对应 `tool_result` 块（`tool_use_id == tu_id`），满足 `is_error` 非真，且符合以下三类成功形态之一：<br>   - **常规文本读**（单块且存在顶层 `toolUseResult`）：`toolUseResult.get("type") == "text"`、`file.filePath` 为非空绝对路径，且返回正行数（`file.numLines > 0`，越过 EOF 返回 `0` 行不算有效重载）；<br>   - **未变更重复读**（单块且存在顶层 `toolUseResult`）：`toolUseResult.get("type") == "file_unchanged"`（非错重复读，路径回退取对应 `tool_use.input.file_path`，若为相对路径仅允许结合该条记录携带的绝对 `cwd` 解析）；<br>   - **无顶层 `toolUseResult` 读**（实测 `2.1.335` Subagent `agent-<id>.jsonl` 中 `Read` 记录完全不含 `toolUseResult`，兼容单块与多块）：`"toolUseResult" not in record` 或为 `None`，校验该 `tool_result` 块自身文本内容非空且非空文件 / `0 lines` / 越过 EOF 提示（剥离 `<system-reminder>` 后核验，行号正文豁免防误杀），并从匹配 `tool_use.input.file_path`（相对路径仅结合记录级绝对 `cwd`）解析路径；<br>3. **精确文件名校验**：解析出的绝对路径满足 `os.path.basename(file_path) == "SKILL.md"`（**严格区分大小写**，与 Linux / WSL2 语义一致，不误匹配 `skill.md`、`README.md` 或 `references/*.md`）。 | 直接取解析后的绝对路径作为 `SKILL.md` 入口路径；名称优先取磁盘 frontmatter `name`，回退父目录名。 |
 
 **五项关键细则**：
 
-1. **分段 `Read`（`offset` / `limit`）与 `file_unchanged` 均视为有效活跃/重载**：对超过 20,000 字符被原生截尾的 Skill，模型按需使用 `Read(file_path, offset=..., limit=...)` 补读尾部时，只要返回成功且读出正行数（`numLines > 0`），或返回 `toolUseResult.type == "file_unchanged"`（非错重复读且路径回退指向 `SKILL.md`），一律视为确认该 Skill 活跃/已重载；若 `offset` 越过文件末尾导致 `numLines == 0`，则不计为有效重载。
-2. **多 `tool_result` 块防串配**：当单条 `user` 记录的 `message.content` 包含多个 `tool_result` 块时，该记录顶层单一的 `toolUseResult` 无法可靠映射到每个 `tool_use_id`——**严禁**将顶层单一 `toolUseResult` 串配给其他 `tool_use_id`：
+1. **分段 `Read`（`offset` / `limit`）与 `file_unchanged` 均视为有效活跃/重载**：对超过 20,000 字符被原生截尾的 Skill，模型按需使用 `Read(file_path, offset=..., limit=...)` 补读尾部时，只要返回成功且读出正行数（`numLines > 0`），或返回 `toolUseResult.type == "file_unchanged"`（非错重复读且路径回退指向 `SKILL.md`），或在无顶层 `toolUseResult` 时块内返回非空有效文件内容，一律视为确认该 Skill 活跃/已重载；若 `offset` 越过文件末尾导致 `numLines == 0` 或返回空/EOF 提示，则不计为有效重载。
+2. **多 `tool_result` 块防串配**：当单条 `user` 记录的 `message.content` 包含多个 `tool_result` 块且顶层存在非空 `toolUseResult` 时，该顶层单一 `toolUseResult` 无法可靠映射到每个 `tool_use_id`——**严禁**将其串配给其他 `tool_use_id`：
    - 仅当该 `user` 记录恰好含 1 个 `tool_result` 块时，才将其与顶层 `toolUseResult` 绑定；
-   - 含多个 `tool_result` 块时，`Read` 不得凭顶层单一 `toolUseResult` 跨块归属（若某块 `is_error is True` 则正常按 `tool_use.input` 记入失败保护）；`Skill` 则仍须同时满足该块 `is_error` 非真且存在严格绑定 `sourceToolUseID == tu_id` 的独立伴生消息（若顶层 `toolUseResult` 无法唯一归属则不强行读取其字段，依赖 `is_error` 非真 + 独立伴生消息闭环）。
+   - 含多个 `tool_result` 块且顶层存在非空 `toolUseResult` 时，`Read` 不得凭该顶层单一 `toolUseResult` 跨块归属（若顶层完全缺失 `toolUseResult` 如 Subagent 日志，则各 `Read` 块独立按自身 `is_error`、块内有效正文与匹配 `tool_use.input` 校验；若某块 `is_error is True` 则正常按 `tool_use.input` 记入失败保护）；`Skill` 则仍须同时满足该块 `is_error` 非真且存在严格绑定 `sourceToolUseID == tu_id` 的独立伴生消息（若顶层 `toolUseResult` 无法唯一归属则不强行读取其字段，依赖 `is_error` 非真 + 独立伴生消息闭环）。
 3. **失败调用归属与保守保护（绝不猜 Hook `cwd`）**：
    - **失败 `Read`**：优先从对应 `tool_use.input.file_path` 解析（若为相对路径，仅允许结合该条 `tool_use` 或 `tool_result` 记录自身携带的绝对 `cwd` 拼接，**严禁使用 Hook 进程当前工作目录 `os.getcwd()` 瞎猜**）；若解析为 `basename == "SKILL.md"` 的绝对路径，记入当前回合 `failed_reload_rps`；若 `file_path` 指向 `SKILL.md` 但因相对路径缺少记录级绝对 `cwd` 而无法唯一解析（含原始相对路径在 `normpath` 前包含独立 `..` 分量的情形，防软链目录折叠错配），则保守保护可能匹配的 `offered` 候选。
    - **失败 `Skill`**：优先从对应 `tool_use.input.skill`（去除前导 `/`）或唯一绑定的 `toolUseResult.get("commandName")` 提取名称记入 `failed_reload_names`；若失败 `Skill` 无法唯一归属到单个候选（例如名称缺失或存在多个同名候选），则保守保护全部可能匹配的候选。
@@ -461,7 +462,7 @@ Candidates:
 3. **无法呈报当次压缩后的 `postTokens` 与精确原生保留清单**：`SessionStart(compact)` 触发早于本次压缩刷盘，脚本无法预知当次压缩后的实际 token 占用及新 `invoked_skills` 名单；因此刻意不拿压缩前旧 `usage` 冒充压后水位，而将「核对上方是否完整可见」交给第一帧模型完成。
 4. **仅限磁盘现存 `SKILL.md` 与标准调用通道**：已删除/卸载的 `SKILL.md` 静默跳过，不做历史正文内联回放；通过 `Bash` / 自定义脚本间接读取 `SKILL.md` 而未走 `Read` 工具的读取不在本钩子捕获范围内。
 5. **Subagent Transcript 未落盘或目录结构变更**：若某子代理压缩时专属日志尚未落盘或未来版本更改了子代理日志路径约定，脚本严格 fail-open 返回 `{}`，宁可跳过也不回退读取父会话日志，杜绝跨代理 Skill 污染。
-6. **`/rewind` 后平台异步刷盘边界**：如 §3.2 所述，若某版本 Claude Code 在执行 `/rewind` 后尚未将更新后的 `last-prompt` 指针刷入磁盘即触发 `/compact`，仅凭磁盘日志无法感知该未落盘的回退状态，属于平台异步刷盘固有边界。
+6. **`/rewind` 后未发新消息即刻 `/compact` 的落盘边界**：如 §3.2 实测所示，`2.1.335` 执行 `/rewind` 本身写 0 字节，直到用户在回退点后发出新消息挂出新分支才在磁盘上形成新的 `tail_uuid`（此时本钩子可精确排除被撤销分支的 Skill，反超原生内存保留）。若用户在 `/rewind` 后尚未发任何新消息即立刻触发 `/compact`，磁盘上尚无分支切换记录，无法仅凭 transcript 感知该未落盘的回退。
 
 ### 9.2 已实测淘汰的备选方案
 
@@ -514,7 +515,7 @@ Candidates:
 | **安全与边界专项（冷审补强）** | U28 | `agent_id` 为非字符串类型（整数/布尔/列表）或纯空白字符串（`"  "`） | 直接 fail-open 返回 `{}`，**绝不落入主会话** |
 | | U29 | Subagent 软链越界：`<session_id>` 或 `subagents` 为逃逸软链，或 `agent-<agent_id>.jsonl` 软链指向父 transcript 或同目录兄弟 `agent-<other>.jsonl`；以及前向兼容直传合法 `<dir>/<session_id>/subagents/agent-<agent_id>.jsonl` | 各类软链越界与父/兄弟重定向全部拦截返回 `{}`；合规前向直传路径通过校验后直接读取、不重复拼接 |
 | | U30 | 主会话含 `/btw`（`isSidechain: true`）侧链节点 vs 子代理日志自带 `isSidechain: true`（含混合不匹配 `agentId` 记录） | 主会话跳过 `isSidechain: true` 不劫持活跃叶；子代理保留自身 `isSidechain: true` 并跳过不匹配 `agentId` |
-| | U31 | `/rewind` 退回祖先节点（或另一分支）后尚未发新消息即立刻 `/compact`（`lp_seq > tail_seq` 且 `last_prompt_leaf` 是旧 `tail_uuid` 的祖先） | 优先选定 `last_prompt_leaf`，废弃后续旧分支调用不生效 |
+| | U31 | 跨分支较新 `last-prompt`（`lp_seq > tail_seq` 且 `last_prompt_leaf` 位于另一分叉分支）vs 同链滞后 `last-prompt`（`lp_seq > tail_seq` 且 `last_prompt_leaf` 为 `tail_uuid` 的同链祖先如 `tool_result`，其后代 `turnCompanion`/`attachment` 已落盘） | 跨分支场景切换至 `last_prompt_leaf` 排除旧分支；同链滞后场景保留 `tail_uuid`，绝不切掉后代 `turnCompanion` |
 | | U32 | 手动 `/compact` 后先有用户发新问题、再由助手完成首轮决策回复、再遇下一条新用户消息（或周期末尾） | `seen_assistant` 状态机正确跨过首条触发用户消息，在干净收敛后正常执行分支 A 结算 |
 | | U33 | 决策窗口未干净收敛细分：`isApiErrorMessage: true` 报错结尾、`thinking`-only 结尾、混合文本+`tool_use` 缺少对应 `tool_result` 中断、`interrupted: true` 标记 | 全部判中断待决跳过分支 A 负向裁剪，且本周期新加载事件与 `manual` 升级仍正常入账 |
 | | U34 | 小型 `Read`-only `SKILL.md` 在上轮压缩后以带实际正文的 `attachment(type="file")` 留存 vs 无正文的 `compact_file_reference` | 前者进入 `native_kept_rps` 受分支 B 保护不被误裁；后者不进保护，干净未重载时由分支 A 正常退出 |
@@ -524,6 +525,9 @@ Candidates:
 | | U38 | `Read` 精度与多块防串配：越过 EOF（`numLines == 0`）、`file_unchanged`（结合记录级 `cwd`）、单条 `user` 含多个 `tool_result` 防串配顶层 `toolUseResult`、失败相对路径缺记录级 `cwd` 或失败 `Skill` 无法唯一归属 | 0 行不算重载；`file_unchanged` 算重载；多块绝不串配；无法唯一归属的失败调用保守保护而不猜 Hook `os.getcwd()` |
 | | U39 | Frontmatter 边角：`disable-model-invocation: true # comment`、无 `|`/`>` 缩进多行普通标量 `description`、带前导空白 `  ---` | 剥离未引号行尾注释后判 `manual-only: yes`；多行普通标量正确折叠；缩进 `---` 不闭合 frontmatter |
 | | U40 | 历史 `v1` 协议头 `M.offered` 包含从未在活跃主链加载过的磁盘存在路径 | `M.offered` 不凭空造项，该路径不会无中生有进入 `active` |
+| **2.1.335 实测回归（S1/S2/Worker）** | U52 | Subagent `Read(SKILL.md)` 缺失顶层 `toolUseResult`（省略或 `None`，单块与多块、绝对与相对路径+记录级 `cwd`），对照空内容/EOF/`is_error: true` 与保留 `origin: manual` | 有效非空正文正常入账且不降级 `manual`、不泄漏父会话 Skill；空/`0 lines`/EOF/`is_error` 严格拒收（`is_error` 在分支 A 保守保护） |
+| | U53 | `Skill` 刚完成后 mid-turn 压缩的 `last-prompt.leafUuid` 滞后于同链 `turnCompanion`/`attachment`（含跨 `compact_boundary` 祖先），对照跨分支 `lp_seq > tail_seq` 切换 | 同链滞后始终保留 `tail_uuid` 不漏掉刚加载 Skill；跨分支较新 `last-prompt` 正确切换分支 |
+| | U54 | 非交互 Worker（`entrypoint: "sdk-cli"`, `turnOrigin: "sdk"`, `rowSource: "local"`）多轮 `--resume` 压缩演进 + 插件缓存与软链目录混合 Skill 来源去重 | 准确识别 `manual` 并完成多轮分支 A 结算；同一物理文件去重不降级、不同物理同名共存 |
 
 ### 10.2 双机活体 E2E 验证矩阵（macOS arm64 + Linux / WSL2）
 

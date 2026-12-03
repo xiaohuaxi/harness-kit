@@ -2912,6 +2912,385 @@ class CodexSkillRecoveryTests(unittest.TestCase):
         m_indet = parse_marker_from_message(extract_additional_context(resp_indet))
         self.assertEqual([x["name"] for x in m_indet["offered"]], ["skill-a"])
 
+    # ------------------------------------------------------------------
+    # 14. Hardening: NUL-Byte Paths, Single-Line Hygiene, Direct .zst & Symlink
+    # ------------------------------------------------------------------
+
+    def test_nul_byte_paths_in_shell_world_state_and_marker_do_not_break_recovery(self) -> None:
+        s_manual = self.write_skill(self.workspace / ".codex/skills", "healthy-manual")
+        s_auto = self.write_skill(self.workspace / ".codex/skills", "healthy-auto")
+        rp_auto = os.path.realpath(str(s_auto))
+
+        # Direct API checks: NUL byte returns None / skips single bad entry without ValueError
+        self.assertIsNone(HOOK_MOD.normalize_realpath("/tmp/bad\x00/SKILL.md"))
+        self.assertIsNone(HOOK_MOD.normalize_realpath("file:///tmp/bad%00/SKILL.md"))
+        self.assertIsNone(HOOK_MOD.normalize_realpath("rel/SKILL.md", base_cwd="/tmp/bad\x00cwd"))
+        self.assertEqual(
+            HOOK_MOD.extract_reads_from_shell_command(
+                "cat '/tmp/bad\x00a'; sed -n '1,5p' '/tmp/bad\x00b'; "
+                "awk '{print}' '/tmp/bad\x00c'; head -n 30 '/tmp/bad\x00d'; tail -n 30 '/tmp/bad\x00e'",
+                str(self.workspace),
+            ),
+            [],
+        )
+        self.assertEqual(
+            HOOK_MOD.extract_reads_from_shell_command(f"cat '/tmp/bad\x00a' '{s_auto}'", str(self.workspace)),
+            [(rp_auto, True)],
+        )
+        with unittest.mock.patch.dict(os.environ, {"HOME": str(self.fake_home), "CODEX_HOME": str(self.codex_home)}):
+            discovered = HOOK_MOD.discover_skill_files(
+                str(self.workspace),
+                self.codex_home,
+                [Path("/tmp/bad\x00root")],
+                [Path("/tmp/bad\x00dir/SKILL.md"), s_auto],
+            )
+            self.assertIn(rp_auto, [os.path.realpath(str(p)) for p, _ in discovered])
+
+        bad_nul_marker = make_developer_marker(
+            make_v1_marker_line(
+                [{"name": "bad-nul", "path": "/tmp/bad\x00dir/SKILL.md", "origin": "manual"}]
+            )
+            + "\nCorrupt marker"
+        )
+        self.assertIsNone(HOOK_MOD.parse_recovery_marker(bad_nul_marker))
+
+        # End-to-end: NUL bytes in shell commands, parsed_cmd, read_file, world_state, and markers
+        # must NOT raise ValueError or drop healthy skills.
+        ws_with_nul = make_world_state(
+            {
+                "r0": self.workspace / ".codex/skills",
+                "rbad": "/tmp/bad\x00root",
+                "ruri": "file:///tmp/bad%00root",
+            },
+            [
+                ("healthy-manual", "r0/healthy-manual/SKILL.md"),
+                ("bad-rel", "r0/bad\x00skill/SKILL.md"),
+                ("bad-abs", "/tmp/bad\x00abs/SKILL.md"),
+                ("bad-uri", "file:///tmp/bad%00uri/SKILL.md"),
+            ],
+        )
+        rollout = self.write_rollout(
+            [
+                make_session_meta(cwd=self.workspace),
+                ws_with_nul,
+                make_user_text("start"),
+                make_skill_msg("healthy-manual", s_manual),
+                make_command_execution(["cat", "/tmp/bad\x00file"], cwd=self.workspace),
+                make_command_execution(
+                    ["/bin/zsh", "-lc", "sed -n '1,5p' '/tmp/bad\x00sed'; awk '{print}' '/tmp/bad\x00awk'"],
+                    cwd=self.workspace,
+                ),
+                make_command_execution(
+                    ["/bin/zsh", "-lc", f"cat '/tmp/bad\x00x' '{s_auto}'"],
+                    cwd=self.workspace,
+                    parsed_cmd=[
+                        {"type": "read", "path": "/tmp/bad\x00x/SKILL.md", "cmd": "cat '/tmp/bad\x00x/SKILL.md'"},
+                        {"type": "read", "path": str(s_auto), "cmd": f"cat '{s_auto}'"},
+                    ],
+                ),
+                make_function_call("rf-nul", "read_file", {"file_path": "/tmp/bad\x00rf/SKILL.md"}),
+                make_function_call_output("rf-nul", {"content": "ok"}),
+                make_compacted(),
+                bad_nul_marker,
+                make_user_text("next"),
+                make_compacted(),
+                bad_nul_marker,
+                ws_with_nul,
+            ]
+        )
+        _, resp = self.run_hook(self.make_hook_payload(rollout))
+        marker = parse_marker_from_message(extract_additional_context(resp))
+        self.assertEqual(
+            {(x["name"], x["origin"]) for x in marker["offered"]},
+            {("healthy-manual", "manual"), ("healthy-auto", "auto")},
+        )
+
+    def test_single_line_sanitization_and_marker_roundtrip_with_special_chars(self) -> None:
+        raw_name = 'quoted"name\nline2\u2028ls\u2029ps\x1b[31m'
+        raw_desc = "Desc line1\nline2\u2028ls\u2029ps\x1b[31mend"
+        odd_rel_dir = "odd\ndir\u2028ls\u2029ps"
+
+        s_odd = self.write_skill(
+            self.workspace / ".codex/skills",
+            odd_rel_dir,
+            name=json.dumps(raw_name, ensure_ascii=False),
+            description=json.dumps(raw_desc, ensure_ascii=False),
+            openai_yaml="policy:\n  allow_implicit_invocation: false\n",
+        )
+        s_normal = self.write_skill(
+            self.workspace / ".codex/skills",
+            "normal-skill",
+            name="normal-skill",
+            description="Plain description.",
+            openai_yaml="policy:\n  allow_implicit_invocation: false\n",
+        )
+
+        # Round 1: both skills active
+        r1 = self.write_rollout(
+            [
+                make_session_meta(cwd=self.workspace),
+                make_command_execution(["cat", str(s_odd)], cwd=self.workspace),
+                make_command_execution(["cat", str(s_normal)], cwd=self.workspace),
+                make_compacted(),
+            ]
+        )
+        _, resp1 = self.run_hook(self.make_hook_payload(r1))
+        msg1 = extract_additional_context(resp1)
+
+        # Protocol header must escape U+2028/U+2029 so split("\n") and splitlines() agree on line 0
+        first_line = msg1.split("\n", 1)[0].rstrip("\r")
+        self.assertEqual(msg1.splitlines()[0], first_line)
+        self.assertNotIn("\u2028", first_line)
+        self.assertNotIn("\u2029", first_line)
+        self.assertIn("\\u2028", first_line)
+        self.assertIn("\\u2029", first_line)
+
+        marker1 = parse_marker_from_message(msg1)
+        by_path1 = {x["path"]: x for x in marker1["offered"]}
+        self.assertIn(str(s_odd), by_path1)
+        self.assertEqual(by_path1[str(s_odd)]["name"], raw_name)
+        self.assertIn(str(s_normal), by_path1)
+
+        # Every rendered candidate line must be strictly single-line with no control chars or U+2028/U+2029
+        self.assertEqual(msg1.split("\n"), msg1.splitlines())
+        cand_lines = [ln for ln in msg1.split("\n") if ln.startswith("- `")]
+        self.assertEqual(len(cand_lines), 2)
+        for ln in cand_lines:
+            self.assertIsNone(HOOK_MOD._CONTROL_OR_LINEBREAK_RE.search(ln), f"dirty candidate line: {ln!r}")
+
+        odd_line = next(ln for ln in cand_lines if 'quoted"name' in ln)
+        self.assertIn('`quoted"name line2 ls ps [31m`', odd_line)
+        self.assertIn("Desc line1 line2 ls ps [31mend", odd_line)
+        expected_escaped_path = (
+            json.dumps(str(s_odd), ensure_ascii=False)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+        )
+        self.assertIn(f"path: `{expected_escaped_path}`", odd_line)
+        # Displayed escaped path is reversible via json.loads back to the exact original path
+        self.assertEqual(json.loads(expected_escaped_path), str(s_odd))
+
+        normal_line = next(ln for ln in cand_lines if ln.startswith("- `normal-skill`"))
+        self.assertIn(f"path: `{s_normal}`", normal_line)
+
+        # parse_recovery_marker also parses unescaped U+2028/U+2029 on first line via split("\n", 1)[0]
+        raw_u2028_marker = make_developer_marker(
+            f'{MARKER_PREFIX}{{"offered":[{{"name":"{raw_name.replace(chr(34), chr(92) + chr(34)).replace(chr(10), chr(92) + "n").replace(chr(27), chr(92) + "u001b")}","path":{json.dumps(str(s_odd), ensure_ascii=False)},"origin":"auto"}}]}}{MARKER_SUFFIX}\nBody'
+        )
+        parsed_raw = HOOK_MOD.parse_recovery_marker(raw_u2028_marker)
+        self.assertIsNotNone(parsed_raw)
+        assert parsed_raw is not None
+        self.assertEqual(parsed_raw["offered"][0]["path"], str(s_odd))
+
+        # Round 2: feed emitted msg1 back as developer marker; reload s_odd, drop normal-skill
+        r2 = self.write_rollout(
+            [
+                make_session_meta(cwd=self.workspace),
+                make_command_execution(["cat", str(s_odd)], cwd=self.workspace),
+                make_command_execution(["cat", str(s_normal)], cwd=self.workspace),
+                make_compacted(),
+                make_developer_marker(msg1),
+                make_command_execution(["cat", str(s_odd)], cwd=self.workspace),
+                make_assistant_msg("Reloaded odd skill, dropped normal-skill.", phase="final_answer"),
+                make_event_msg("task_complete"),
+                make_compacted(),
+            ]
+        )
+        _, resp2 = self.run_hook(self.make_hook_payload(r2))
+        marker2 = parse_marker_from_message(extract_additional_context(resp2))
+        self.assertEqual(
+            [(x["name"], x["path"], x["origin"]) for x in marker2["offered"]],
+            [(raw_name, str(s_odd), "auto")],
+        )
+
+    def test_direct_zst_transcript_fail_open_and_renamed_symlink_two_rounds(self) -> None:
+        # 1. transcript_path pointing directly to .jsonl.zst fails open cleanly with {}
+        zst_path = self.archived_dir / "rollout-direct-cold.jsonl.zst"
+        zst_path.write_bytes(b"\x28\xb5\x2f\xfd\x00\x58\x00\x00compressed-rollout-bytes")
+        for src in ("compact", "resume"):
+            with self.subTest(direct_zst_source=src):
+                _, resp_zst = self.run_hook(self.make_hook_payload(zst_path, source=src))
+                self.assertEqual(resp_zst, {})
+
+        # 2. Renamed file symlink: SKILL.md -> instructions.md across two compaction rounds
+        shared_dir = self.tmpdir / "shared_docs"
+        shared_dir.mkdir(parents=True)
+        keep_target = shared_dir / "instructions.md"
+        keep_target.write_text(
+            "---\nname: linked-keep\ndescription: Symlinked instructions skill.\n---\n# Linked Keep\nFollow rules.\n",
+            encoding="utf-8",
+        )
+        drop_target = shared_dir / "other_guide.md"
+        drop_target.write_text(
+            "---\nname: linked-drop\ndescription: Symlinked droppable skill.\n---\n# Linked Drop\nOptional rules.\n",
+            encoding="utf-8",
+        )
+
+        keep_dir = self.workspace / ".codex/skills/linked-keep"
+        (keep_dir / "agents").mkdir(parents=True)
+        (keep_dir / "agents/openai.yaml").write_text("policy:\n  allow_implicit_invocation: false\n", encoding="utf-8")
+        keep_link = keep_dir / "SKILL.md"
+        keep_link.symlink_to(keep_target)
+
+        drop_dir = self.workspace / ".codex/skills/linked-drop"
+        drop_dir.mkdir(parents=True)
+        drop_link = drop_dir / "SKILL.md"
+        drop_link.symlink_to(drop_target)
+
+        # Round 1: activate both renamed-symlink skills (manual + auto)
+        r1 = self.write_rollout(
+            [
+                make_session_meta(cwd=self.workspace),
+                make_user_text("run linked workflows"),
+                make_skill_msg("linked-keep", keep_link),
+                make_command_execution(["cat", str(drop_link)], cwd=self.workspace),
+                make_compacted(),
+            ]
+        )
+        _, resp1 = self.run_hook(self.make_hook_payload(r1))
+        msg1 = extract_additional_context(resp1)
+        m1 = parse_marker_from_message(msg1)
+        self.assertEqual(
+            {(x["name"], x["path"], x["origin"]) for x in m1["offered"]},
+            {
+                ("linked-keep", str(keep_link), "manual"),
+                ("linked-drop", str(drop_link), "auto"),
+            },
+        )
+
+        # Round 2a: reload via symlink path `SKILL.md`, drop `linked-drop` -> only `linked-keep` survives cp2
+        r2_via_link = self.write_rollout(
+            [
+                make_session_meta(cwd=self.workspace),
+                make_user_text("run linked workflows"),
+                make_skill_msg("linked-keep", keep_link),
+                make_command_execution(["cat", str(drop_link)], cwd=self.workspace),
+                make_compacted(),
+                make_developer_marker(msg1),
+                make_command_execution(["cat", str(keep_link)], cwd=self.workspace),
+                make_assistant_msg("Kept linked-keep, dropped linked-drop.", phase="final_answer"),
+                make_event_msg("task_complete"),
+                make_compacted(),
+            ]
+        )
+        _, resp2a = self.run_hook(self.make_hook_payload(r2_via_link))
+        m2a = parse_marker_from_message(extract_additional_context(resp2a))
+        self.assertEqual(
+            [(x["name"], x["path"], x["origin"]) for x in m2a["offered"]],
+            [("linked-keep", str(keep_link), "manual")],
+        )
+
+        # Round 2b: reload via real target `instructions.md` matches by realpath -> `linked-keep` still survives cp2
+        r2_via_target = self.write_rollout(
+            [
+                make_session_meta(cwd=self.workspace),
+                make_user_text("run linked workflows"),
+                make_skill_msg("linked-keep", keep_link),
+                make_command_execution(["cat", str(drop_link)], cwd=self.workspace),
+                make_compacted(),
+                make_developer_marker(msg1),
+                make_command_execution(["cat", str(keep_target)], cwd=self.workspace),
+                make_assistant_msg("Reloaded target instructions.md directly.", phase="final_answer"),
+                make_event_msg("task_complete"),
+                make_compacted(),
+            ]
+        )
+        _, resp2b = self.run_hook(self.make_hook_payload(r2_via_target))
+        m2b = parse_marker_from_message(extract_additional_context(resp2b))
+        self.assertEqual(
+            [(x["name"], x["path"], x["origin"]) for x in m2b["offered"]],
+            [("linked-keep", str(keep_link), "manual")],
+        )
+
+    def test_corrupt_nul_cwd_or_workdir_never_falls_back_to_process_cwd(self) -> None:
+        s_trap = self.write_skill(self.workspace / ".codex/skills", "cwd-trap")
+        s_abs = self.write_skill(self.workspace / ".codex/skills", "abs-healthy")
+        rp_abs = os.path.realpath(str(s_abs))
+        rel_trap = ".codex/skills/cwd-trap/SKILL.md"
+        self.assertTrue((self.workspace / rel_trap).is_file())
+
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(self.workspace))
+            # 1. Direct normalize_realpath check
+            self.assertIsNone(HOOK_MOD.normalize_realpath(rel_trap, base_cwd="/bad\x00/dir"))
+            self.assertEqual(HOOK_MOD.normalize_realpath(str(s_abs), base_cwd="/bad\x00/dir"), rp_abs)
+
+            # 2. CommandExecution with corrupt cwd (raw NUL & %00 file:// URI):
+            #    relative path MUST be skipped; valid absolute path in same command still resolves.
+            for bad_cwd in ("/bad\x00/dir", "file:///bad%00/dir"):
+                with self.subTest(cmd_exec_bad_cwd=bad_cwd):
+                    item = {
+                        "type": "CommandExecution",
+                        "status": "completed",
+                        "exit_code": 0,
+                        "cwd": bad_cwd,
+                        "command": ["/bin/zsh", "-lc", f"cat '{rel_trap}' '{s_abs}'"],
+                        "parsed_cmd": [
+                            {"type": "read", "cmd": f"cat '{rel_trap}'", "path": rel_trap},
+                            {"type": "read", "cmd": f"cat '{s_abs}'", "path": str(s_abs)},
+                        ],
+                    }
+                    reads, ok = HOOK_MOD.extract_reads_from_command_execution(item, fallback_cwd=str(self.workspace))
+                    self.assertIs(ok, True)
+                    self.assertEqual(reads, [(rp_abs, True)])
+
+            # 3. function_call (exec_command & read_file) with corrupt workdir
+            fc_shell = {
+                "name": "exec_command",
+                "arguments": json.dumps({"cmd": f"cat '{rel_trap}' '{s_abs}'", "workdir": "/bad\x00/wd"}),
+            }
+            self.assertEqual(
+                HOOK_MOD._extract_reads_from_function_call(fc_shell, fallback_cwd=str(self.workspace)),
+                [(rp_abs, True)],
+            )
+            fc_rf_rel = {
+                "name": "read_file",
+                "arguments": json.dumps({"file_path": rel_trap, "workdir": "/bad\x00/wd"}),
+            }
+            self.assertEqual(
+                HOOK_MOD._extract_reads_from_function_call(fc_rf_rel, fallback_cwd=str(self.workspace)),
+                [],
+            )
+            fc_rf_abs = {
+                "name": "read_file",
+                "arguments": json.dumps({"file_path": str(s_abs), "workdir": "/bad\x00/wd"}),
+            }
+            self.assertEqual(
+                HOOK_MOD._extract_reads_from_function_call(fc_rf_abs, fallback_cwd=str(self.workspace)),
+                [(rp_abs, True)],
+            )
+
+            # 4. End-to-end run() while hook process cwd == self.workspace:
+            #    corrupt turn_context/workdir/cwd relative reads must NEVER hit cwd-trap; abs-healthy still recovers.
+            rollout = self.write_rollout(
+                [
+                    make_session_meta(cwd=self.workspace),
+                    make_command_execution(
+                        ["/bin/zsh", "-lc", f"cat '{rel_trap}'"],
+                        cwd="/bad\x00/cmd",
+                        parsed_cmd=[{"type": "read", "cmd": f"cat '{rel_trap}'", "path": rel_trap}],
+                    ),
+                    make_function_call("fc-bad-rel", "read_file", {"file_path": rel_trap, "workdir": "/bad\x00/wd"}),
+                    make_function_call_output("fc-bad-rel", {"content": "ok"}),
+                    {"type": "turn_context", "payload": {"cwd": "/bad\x00/turn"}},
+                    make_function_call("fc-turn-rel", "exec_command", {"cmd": f"cat '{rel_trap}'"}),
+                    make_function_call_output("fc-turn-rel", "Exit code: 0\nbody"),
+                    make_function_call("fc-turn-abs", "exec_command", {"cmd": f"cat '{s_abs}'"}),
+                    make_function_call_output("fc-turn-abs", "Exit code: 0\nbody"),
+                    make_compacted(),
+                ],
+                filename="rollout-corrupt-cwd.jsonl",
+            )
+            with unittest.mock.patch.dict(os.environ, {"HOME": str(self.fake_home), "CODEX_HOME": str(self.codex_home)}):
+                resp = HOOK_MOD.run(json.dumps(self.make_hook_payload(rollout, cwd="/bad\x00/payload")))
+            marker = parse_marker_from_message(extract_additional_context(resp))
+            self.assertEqual([x["name"] for x in marker["offered"]], ["abs-healthy"])
+            self.assertNotIn("cwd-trap", [x["name"] for x in marker["offered"]])
+            self.assertTrue(s_trap.is_file())
+        finally:
+            os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

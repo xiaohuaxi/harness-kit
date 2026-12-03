@@ -145,7 +145,7 @@ flowchart TD
 
 **插件启停优先级**：扫描任意层级的 `plugins/<dir_name>` 时，优先读取 `~/.gemini/config/config.json` 中 `plugins.<dir_name>.enabled` 的布尔覆盖值（`true` 强制启用、`false` 强制禁用）；仅当 `config.json` 未为该 `<dir_name>` 配置布尔 `enabled` 时，才回退检查 `plugin.json` 中的 `"disabled": true`。
 
-**纯磁盘解析（不内联转储日志快照）**：所有候选均须解析到上述发现列表中实际存在的磁盘 `SKILL.md`，不从历史日志提取正文做内联回放：
+**纯磁盘解析（不内联转储日志快照）**：所有候选均须解析到上述发现列表中实际存在的磁盘 `SKILL.md`（目录扫描核对精确文件名 `"SKILL.md"`，避免大小写不敏感文件系统误收小写 `skill.md`；路径入口均拒收含 `\x00` 的异常路径并隔离跳过），不从历史日志提取正文做内联回放：
 - `origin: "auto"` 天生以规范 `realpath` 精确对应磁盘文件；
 - `origin: "manual"` 按 skill 名称匹配发现索引；若同名存在多个候选文件，将各文件去 YAML frontmatter 后的归一化正文（统一 `\n` 并 `strip`）与 transcript `<SKILL>` 正文比对消除歧义（若均已被编辑漂移，则按发现优先级取首个）；
 - 若该 skill 已被删除或卸载导致磁盘上解析不到 `SKILL.md`，**直接静默跳过**，不生成内联快照。
@@ -196,12 +196,12 @@ flowchart TD
 <!-- agy-skill-recovery:v1 {"offered":[{"name":"release-guard","path":"/abs/path/to/release-guard/SKILL.md","origin":"manual"}]} -->
 ```
 
-- 编码：单行紧凑 JSON（`separators=(",", ":")`, `ensure_ascii=False`），包裹在 `<!-- agy-skill-recovery:v1 ` 与 ` -->` 之间，位于 `PreInvocation` 注入 `systemMessage` 的首行。
+- 编码：单行紧凑 JSON（`separators=(",", ":")`, `ensure_ascii=False`，序列化后再将 `U+2028`/`U+2029`/`U+0085` 显式转义为 `\uXXXX` 以防 `splitlines()` 切碎首行），包裹在 `<!-- agy-skill-recovery:v1 ` 与 ` -->` 之间，位于 `PreInvocation` 注入 `systemMessage` 的首行（解析首行统一采用 `split("\n", 1)[0].rstrip("\r")`）。
 - 必填结构：
   - 顶层必须为 JSON 对象，包含非空数组 `offered`；
   - `offered` 的每一项必须为 JSON 对象，且包含：
     - `name`：非空（去空白后非空）字符串；
-    - `path`：非空绝对路径字符串（`os.path.isabs(path)` 为真）；
+    - `path`：非空、不含 `\x00` 的绝对路径字符串（`os.path.isabs(path)` 为真）；
     - `origin`：枚举值，仅允许 `"manual"` 或 `"auto"`。
 - **刻意保持精简的字段边界**：
   - 不写 `cp_line` / `cp_step`：该消息本身在 `.jsonl` 中已有 `step_index` 与相对 `CHECKPOINT` 的位置，避免协议与物理行号耦合；
@@ -266,6 +266,8 @@ flowchart TD
 - **`manual-only: yes`**、**内置来源（`builtin/skills`）**、或**磁盘存在同名多候选需要消歧**的项：
   在自然语言行**展示 `path`**（确保模型读回精确版本）；其中 **`manual-only: yes` 或内置来源**同时展示折叠为单行并截断至最多 120 字符的 **`description`**。
 - 第 1 行 `<!-- agy-skill-recovery:v1 ... -->` 协议头始终统一记录每个候选的绝对 `path`，供状态机跨压缩追踪 `read_file` 保留判定。
+- **单行与字符卫生**：正文候选行的 `name` 与 `description` 清洗换行、控制符及 `U+2028`/`U+2029`；展示 `path` 仅在含换行或控制符时使用可逆单行 JSON 转义（正常路径保持原样），协议头 `offered` 保留原值以保证无损往返。
+- **优先级排序与输出预算护栏**：所有候选按四级优先级 `(manual+manual_only > manual > auto+manual_only > auto, -last_active_seq)` 稳定排序（同事件多 skill 保持原序），并受输出预算上限约束（`MAX_MESSAGE_UTF16_UNITS = 8_500`，对标约 2,200 tokens），按 `L0 完整版 → L1 省略描述 → L2 精简提示词头 → L3 截断尾部候选（严格保持协议头 offered 与正文列表 1:1 一致，并附省略条数说明计入预算）→ L4 单条仍超限则 fail-open 返回空` 逐级降级；常规少量候选（如 1–8 个）均落在 L0 完整版。
 
 ### 6.4 完整提示词模板
 

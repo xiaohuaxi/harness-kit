@@ -35,6 +35,23 @@ LOCAL_COMMAND_TAG_RE = re.compile(
     r"</\1>"
 )
 INTERRUPT_TEXT_MARKER = "[Request interrupted by user"
+SYSTEM_REMINDER_BLOCK_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>", re.IGNORECASE)
+NUMBERED_READ_LINE_RE = re.compile(r"^\s*\d+(?:\t|→)", re.MULTILINE)
+EMPTY_OR_EOF_READ_RE = re.compile(
+    r"^(?:warning:\s*)?(?:"
+    r"(?:the\s+)?file(?:\s+[^\r\n]{1,200})?\s+(?:exists\s+but\s+(?:the\s+contents\s+are|is)\s+empty|is\s+empty)(?:\s*\([^)]*\))?[.!]?"
+    r"|empty\s+file\.?"
+    r"|\(empty(?:\s+file)?\)"
+    r"|(?:there\s+are\s+|read\s+|returned\s+|found\s+)?0\s+lines?(?:\s+(?:read|returned|remaining|found|to\s+read|in\s+(?:the\s+)?file))?(?:\s*\([^)]*\))?\.?"
+    r"|no\s+lines?\s+(?:read|returned|remaining|found|to\s+read)(?:\s+(?:at\s+offset\s+\d+|in\s+(?:the\s+)?file))?(?:\s*\([^)]*\))?\.?"
+    r"|(?:(?:line|start)\s+)?offset\s+\d+\s+(?:exceeds?|is\s+(?:past|beyond|greater\s+than))\b[^\r\n]*"
+    r"|(?:line\s+number|start\s*line)\s+\d+\s+(?:exceeds?|is\s+(?:past|beyond|greater\s+than))\b[^\r\n]*"
+    r"|(?:the\s+)?file(?:\s+[^\r\n]{1,200})?\s+is\s+shorter\s+than\s+(?:the\s+)?(?:provided\s+|requested\s+)?offset\b[^\r\n]*"
+    r"|(?:the\s+)?file(?:\s+[^\r\n]{1,200})?\s+has\s+0\s+lines?(?:\s*\([^)]*\))?[.!]?"
+    r"|(?:reached\s+(?:eof|end\s+of\s+file)|end\s+of\s+file)(?:\s*\([^)]*\))?[.!]?"
+    r")$",
+    re.IGNORECASE,
+)
 
 RECOVERY_BODY_FULL = (
     "[Post-Compaction Skill Recovery]\n"
@@ -96,7 +113,7 @@ def emit(response: Dict[str, Any]) -> None:
 
 
 def utf16_len(text: str) -> int:
-    return len(text.encode("utf-16-le")) // 2
+    return len(text.encode("utf-16-le", errors="replace")) // 2
 
 
 def sanitize_inline_text(text: str) -> str:
@@ -337,6 +354,29 @@ def resolve_target_transcript(payload: Dict[str, Any]) -> Tuple[Optional[str], b
         return None, True, None
 
 
+def _trace_chain_from_leaf(
+    nodes: Dict[str, Dict[str, Any]],
+    leaf_uuid: str,
+) -> Tuple[List[Dict[str, Any]], Set[str]]:
+    chain: List[Dict[str, Any]] = []
+    visited: Set[str] = set()
+    cur: Any = leaf_uuid
+    while isinstance(cur, str) and cur and cur not in visited:
+        visited.add(cur)
+        node = nodes.get(cur)
+        if node is None:
+            break
+        chain.append(node)
+        parent = node.get("parentUuid")
+        if isinstance(parent, str) and parent:
+            cur = parent
+        else:
+            logical_parent = node.get("logicalParentUuid")
+            cur = logical_parent if isinstance(logical_parent, str) and logical_parent else None
+    chain.reverse()
+    return chain, visited
+
+
 def load_active_chain(
     transcript_path: str,
     *,
@@ -390,28 +430,19 @@ def load_active_chain(
     if tail_uuid is None:
         return []
 
-    if last_prompt_leaf is not None and last_prompt_leaf in nodes and lp_seq > tail_seq:
-        active_leaf = last_prompt_leaf
-    else:
-        active_leaf = tail_uuid
-
-    chain: List[Dict[str, Any]] = []
-    visited: Set[str] = set()
-    cur: Any = active_leaf
-    while isinstance(cur, str) and cur and cur not in visited:
-        visited.add(cur)
-        node = nodes.get(cur)
-        if node is None:
-            break
-        chain.append(node)
-        parent = node.get("parentUuid")
-        if isinstance(parent, str) and parent:
-            cur = parent
-        else:
-            logical_parent = node.get("logicalParentUuid")
-            cur = logical_parent if isinstance(logical_parent, str) and logical_parent else None
-    chain.reverse()
-    return chain
+    tail_chain, tail_ancestors = _trace_chain_from_leaf(nodes, tail_uuid)
+    # Never roll back to a lagging last-prompt pointing at an ancestor on the same linear chain
+    # (e.g. mid-turn auto-compact where last-prompt points at tool_result while turnCompanion/attachment
+    # already flushed as descendants). Switch only when last-prompt points to a different fork branch.
+    if (
+        last_prompt_leaf is not None
+        and last_prompt_leaf in nodes
+        and lp_seq > tail_seq
+        and last_prompt_leaf not in tail_ancestors
+    ):
+        alt_chain, _ = _trace_chain_from_leaf(nodes, last_prompt_leaf)
+        return alt_chain
+    return tail_chain
 
 
 # ---------------------------------------------------------------------------
@@ -1174,6 +1205,38 @@ def _matches_failed_skill_name(
     return False
 
 
+def _has_valid_read_result_content(tr_content: Any) -> bool:
+    """Return True if a Read tool_result block without top-level toolUseResult carries non-empty file content."""
+    text = extract_text_from_content(tr_content)
+    if not isinstance(text, str) or not text.strip():
+        return False
+
+    body = SYSTEM_REMINDER_BLOCK_RE.sub("", text).strip()
+    if not body:
+        lower_text = text.lower()
+        return "file has not changed" in lower_text or "file unchanged" in lower_text
+
+    if NUMBERED_READ_LINE_RE.search(body):
+        return True
+
+    if "\n" not in body and "\r" not in body and len(body) <= 300 and EMPTY_OR_EOF_READ_RE.fullmatch(body):
+        return False
+
+    return True
+
+
+def _resolve_read_candidate_path(cand_fp: Any, effective_cwd: Optional[str]) -> Optional[str]:
+    if not isinstance(cand_fp, str) or not cand_fp.strip() or "\x00" in cand_fp:
+        return None
+    fp_s = cand_fp.strip()
+    if os.path.isabs(fp_s):
+        return fp_s if os.path.basename(fp_s) == "SKILL.md" else None
+    if effective_cwd is not None:
+        raw_joined = os.path.join(effective_cwd, fp_s)
+        return raw_joined if os.path.basename(raw_joined) == "SKILL.md" else None
+    return None
+
+
 def _process_record_events(
     record: Dict[str, Any],
     seq: int,
@@ -1293,7 +1356,9 @@ def _process_record_events(
         return
 
     single_block = len(tr_blocks) == 1
-    top_tur = record.get("toolUseResult") if single_block else None
+    raw_top_tur = record.get("toolUseResult")
+    top_tur_absent = raw_top_tur is None
+    top_tur = raw_top_tur if single_block else None
     result_cwd = _record_abs_cwd(record)
 
     for tr in tr_blocks:
@@ -1414,46 +1479,48 @@ def _process_record_events(
                                     capture_window["failed_read_rel_suffixes"].add(norm_rel)
                 continue
 
-            # Multi-block user record must NOT attribute top-level single toolUseResult to Read.
-            if not single_block or tur_dict is None:
-                continue
-
-            tur_type = tur_dict.get("type")
             resolved_fp: Optional[str] = None
 
-            if tur_type == "text":
-                file_obj = tur_dict.get("file")
-                if isinstance(file_obj, dict):
-                    fp = file_obj.get("filePath")
-                    num_lines = file_obj.get("numLines")
-                    if (
-                        isinstance(fp, str)
-                        and "\x00" not in fp
-                        and os.path.isabs(fp)
-                        and os.path.basename(fp) == "SKILL.md"
-                        and isinstance(num_lines, int)
-                        and not isinstance(num_lines, bool)
-                        and num_lines > 0
-                    ):
-                        resolved_fp = fp
-            elif tur_type == "file_unchanged":
-                cand_fp: Optional[str] = None
-                file_obj = tur_dict.get("file")
-                if isinstance(file_obj, dict) and isinstance(file_obj.get("filePath"), str):
-                    cand_fp = file_obj["filePath"]
-                elif isinstance(tur_dict.get("filePath"), str):
-                    cand_fp = tur_dict["filePath"]
-                elif isinstance(tu_input.get("file_path"), str):
-                    cand_fp = tu_input["file_path"]
-                if isinstance(cand_fp, str) and cand_fp.strip() and "\x00" not in cand_fp:
-                    fp_s = cand_fp.strip()
-                    if os.path.isabs(fp_s):
-                        if os.path.basename(fp_s) == "SKILL.md":
-                            resolved_fp = fp_s
-                    elif effective_cwd is not None:
-                        raw_joined = os.path.join(effective_cwd, fp_s)
-                        if os.path.basename(raw_joined) == "SKILL.md":
-                            resolved_fp = raw_joined
+            if top_tur_absent:
+                # Subagent transcripts (e.g. Claude Code 2.1.335 agent-<id>.jsonl) omit top-level
+                # toolUseResult on Read tool_result records (single- or multi-block). Validate the
+                # block's own non-empty content and resolve SKILL.md from the matched tool_use input.
+                if _has_valid_read_result_content(tr.get("content")):
+                    resolved_fp = _resolve_read_candidate_path(
+                        tu_input.get("file_path"), effective_cwd
+                    )
+            else:
+                # Multi-block user record must NOT attribute top-level single toolUseResult to Read.
+                if not single_block or tur_dict is None:
+                    continue
+
+                tur_type = tur_dict.get("type")
+
+                if tur_type == "text":
+                    file_obj = tur_dict.get("file")
+                    if isinstance(file_obj, dict):
+                        fp = file_obj.get("filePath")
+                        num_lines = file_obj.get("numLines")
+                        if (
+                            isinstance(fp, str)
+                            and "\x00" not in fp
+                            and os.path.isabs(fp)
+                            and os.path.basename(fp) == "SKILL.md"
+                            and isinstance(num_lines, int)
+                            and not isinstance(num_lines, bool)
+                            and num_lines > 0
+                        ):
+                            resolved_fp = fp
+                elif tur_type == "file_unchanged":
+                    cand_fp: Optional[str] = None
+                    file_obj = tur_dict.get("file")
+                    if isinstance(file_obj, dict) and isinstance(file_obj.get("filePath"), str):
+                        cand_fp = file_obj["filePath"]
+                    elif isinstance(tur_dict.get("filePath"), str):
+                        cand_fp = tur_dict["filePath"]
+                    elif isinstance(tu_input.get("file_path"), str):
+                        cand_fp = tu_input["file_path"]
+                    resolved_fp = _resolve_read_candidate_path(cand_fp, effective_cwd)
 
             if resolved_fp is not None:
                 ident = resolve_skill_identity(resolved_fp)
