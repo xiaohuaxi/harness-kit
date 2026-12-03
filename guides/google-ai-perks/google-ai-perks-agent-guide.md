@@ -38,7 +38,7 @@ test -x "$CHROME_MAC" && "$CHROME_MAC" --version || true
 command -v google-chrome && google-chrome --version || true
 ```
 
-2. Report local tool availability concisely (and remind the user they can run `/usage` inside `agy` to confirm they are signed in with the primary Pro or Ultra subscription account). Ask only for intake details the user has not already shared:
+2. Report local tool availability concisely (and remind the user they can run `/usage` inside `agy` at any time to verify that the model quota pool reflects their Pro or Ultra tier and confirm they are signed in with the primary subscriber account). Ask only for intake details the user has not already shared:
    - Which tier is active: `Google AI Pro ($20/mo)`, `Ultra 5x ($100/mo)`, or `Ultra 20x ($200/mo)`? Confirm this is the primary subscriber account (not a family-group member, free trial, or student plan), and whether it was billed directly via Google or through the Apple App Store / third-party store.
    - Does the account already have an active Google Cloud Billing account, or does the user have a physical international `Visa / Mastercard / Amex` card if a new billing account is needed?
      (Routing rule: If an existing Cloud Billing account is present, check whether the Developer Program benefits page can bind to it directly. If the user has no Cloud Billing account and no eligible physical card, or subscribed via Apple App Store billing that cannot sync developer credits, explain clearly and **skip Stage 2**, jumping straight to Stage 3 for the 6 perks that require no Cloud Billing account.)
@@ -48,7 +48,7 @@ command -v google-chrome && google-chrome --version || true
 
 Check your declared tools and connect to the browser accordingly (you may run Stage 3's local CLI installation while waiting for a user handshake):
 
-- Mode A: Your session already has a built-in `browser` tool (such as `Antigravity App` desktop `v2.30.0+` or an `agy` session after `/browser` handshake).
+- Mode A: Your session already has a built-in `browser` tool (such as `Antigravity App` desktop personal accounts `v2.30.0+`, or an `agy` session after a `/browser` handshake).
   Open target URLs directly with the built-in `browser` tool (no external browser skill needed). If the browser is not signed in to the primary subscriber Google account, pause and let the user sign in before continuing.
 
 - Mode B: Running in interactive `Antigravity CLI` (`agy`) without a mounted `browser` tool yet.
@@ -68,6 +68,7 @@ Check your declared tools and connect to the browser accordingly (you may run St
 
 1. Open the Google Developer Program benefits page and verify you are signed in as the primary subscriber (family members do not receive this credit):
    `https://me.developers.google.com/benefits`
+   (Alternatively, you can also claim the monthly API credits via the guided sidebar entry in Google AI Studio at `https://aistudio.google.com/`.)
 2. Locate the `Google Cloud credits` card (`$10/mo` on Pro, `$40/mo` on Ultra 5x, `$100/mo` on Ultra 20x). Each grant stays valid for 365 days from issuance, renews monthly on your activation anniversary date, and unused balances stack across months.
 3. Follow the actual page state:
    - Already linked and `Always use this billing account` is checked: record status and proceed to `5.2`.
@@ -95,12 +96,12 @@ Verify that the current month's grant (`$10 / $40 / $100`, or the equivalent amo
 
 ### 5.4 Sub-`$0.0001` Live API Smoke Test
 
-Pass the API key header via stdin (never in process CLI arguments) and test against the active lightweight model `gemini-3.8-flash` (replace `KEY_FILE` if the user chose a different path):
+Pass the API key header via stdin (never in process CLI arguments) and test against the active ultra-lightweight stable model `gemini-3.5-flash-lite` (default `minimal` thinking, lowest cost; replace `KEY_FILE` if the user chose a different path):
 
 ```bash
 KEY_FILE="$HOME/.config/gemini/api_key"
 BASE="https://generativelanguage.googleapis.com/v1beta"
-URL="$BASE/models/gemini-3.8-flash:generateContent"
+URL="$BASE/models/gemini-3.5-flash-lite:generateContent"
 BODY='{"contents":[{"parts":[{"text":"Reply OK"}]}]}'
 OPTS=(-sS -w "\nHTTP_STATUS:%{http_code}\n" -H "Content-Type: application/json")
 printf 'x-goog-api-key: %s\n' "$(tr -d '\r\n ' < "$KEY_FILE")" |
@@ -156,19 +157,38 @@ test -s "$TMP_SKILL" && mv "$TMP_SKILL" "$SKILL_DIR/SKILL.md"
 
 ### 6.3 First-Time Interactive OAuth & Zero-Cost Balance Check (Required)
 
-1. Check whether local OAuth credentials exist (existence check only; **never** read the file contents):
+1. Check whether local OAuth credentials exist. Newer `google-colab-cli` releases store OAuth2 tokens in the system Keyring (`service_name="google-colab-cli"`, `username="oauth_token"`) and automatically migrate and delete the legacy plaintext `~/.config/colab-cli/token.json` file; do not rely solely on `token.json` existence. On macOS, perform an offline metadata-only Keychain lookup without `-w` (never decrypting or reading secret values) before checking the legacy file; on non-macOS systems (such as Linux), check only the legacy file and otherwise return `UNKNOWN` (avoiding `keyring.get_password` so secrets are never read and locked keyrings never block):
 
 ```bash
-test -f "$HOME/.config/colab-cli/token.json" && echo "HAS_TOKEN" || echo "NO_TOKEN"
+# Existence check only (offline, metadata-only); NEVER pass -w or read secret values
+if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/security ]; then
+  RC=0
+  /usr/bin/security find-generic-password -s "google-colab-cli" -a "oauth_token" >/dev/null 2>&1 || RC=$?
+  if [ "$RC" -eq 0 ]; then
+    echo "HAS_TOKEN_KEYRING"
+  elif [ -f "$HOME/.config/colab-cli/token.json" ]; then
+    echo "HAS_TOKEN_LEGACY"
+  elif [ "$RC" -eq 44 ]; then
+    echo "NO_TOKEN"
+  else
+    echo "UNKNOWN"
+  fi
+elif [ -f "$HOME/.config/colab-cli/token.json" ]; then
+  echo "HAS_TOKEN_LEGACY"
+else
+  echo "UNKNOWN"
+fi
 ```
 
-2. **Anti-hang rule**: Current `google-colab-cli` defaults to `--auth oauth2` remote paste flow (it prints an auth URL and blocks on terminal `stdin` waiting for the pasted code rather than running a localhost callback server). If `NO_TOKEN` is returned (or a later command returns `401`), **do not run it in a background shell where it will hang**. Instead, ask the user to run the binary path discovered in `6.1` once in their own terminal (for example `~/.local/bin/colab usage`), open the printed Google authorization link in their browser, approve access, and paste the authorization code back into that terminal (the code never passes through chat and writes `~/.config/colab-cli/token.json` automatically).
-3. Once credentials exist, run read-only verification:
+2. **Anti-hang rule**: Current `google-colab-cli` defaults to `--auth oauth2` remote paste flow (it prints an auth URL and blocks on terminal `stdin` waiting for the pasted code rather than running a localhost callback server).
+   - If `HAS_TOKEN_KEYRING` or `HAS_TOKEN_LEGACY` is returned, proceed directly to step 3.
+   - If `UNKNOWN` is returned (for example on Linux without a legacy `token.json`, on a headless host, or if Keychain metadata lookup returned an unexpected exit code), **ask the user first** whether they have already authorized `colab` in a terminal to avoid prompting them to re-authorize unnecessarily (if yes, proceed to step 3; if no, follow the terminal auth flow below).
+   - If `NO_TOKEN` is returned (or a later command returns `401`), **do not run it in a background shell where it will hang**. Instead, ask the user to run the binary path discovered in `6.1` once in their own terminal (for example `~/.local/bin/colab usage`), open the printed Google authorization link in their browser, approve access, and paste the authorization code back into that terminal (the code never passes through chat, and the token is saved automatically in the system Keyring, or `~/.config/colab-cli/token.json` on legacy versions).
+3. Once credentials exist, run read-only verification (when running in a background shell, close `stdin` with `< /dev/null` and explicitly set a tool command timeout, such as 30 seconds, so an expired token cannot hang waiting for an auth code; if re-authorization is triggered, hand off to the user to complete interactively in their own terminal):
 
 ```bash
 COLAB_BIN="$(command -v colab || echo "$HOME/.local/bin/colab")"
-"$COLAB_BIN" usage
-"$COLAB_BIN" sessions
+"$COLAB_BIN" usage < /dev/null && "$COLAB_BIN" sessions < /dev/null
 ```
 
 Record `Current balance` (each CU grant is valid for 90 days, so rollover can exceed the monthly allotment), `Usage rate`, and any pre-existing active sessions.
@@ -204,34 +224,34 @@ COLAB_BIN="$(command -v colab || echo "$HOME/.local/bin/colab")"
 
 None of the perks below require a Google Cloud Billing account. Inspect them read-only in the browser and report status plus key boundaries:
 
-1. Perk 3: `YouTube Premium` (`Premium Lite` individual on Pro / full `YouTube Premium Family` on Ultra 5x & 20x) and region/hardware extras
-   - Check membership status on both pages (availability depends on account region):
-     `https://www.youtube.com/paid_memberships`
-     `https://one.google.com/benefits`
-   - Tier & conflict rules: Eligible paid `Pro` primary accounts without an existing standalone YouTube plan automatically activate `YouTube Premium Lite` (ad-free on most non-music videos, no YouTube Music, non-shareable). On `Ultra 5x / 20x` in supported regions, Google automatically upgraded the perk to the full **`YouTube Premium Family` plan** (site-wide ad-free, background play, offline downloads, YouTube Music, shareable with up to 5 family members for 6 total; the Ultra subscriber must be the Google family manager to share). If the account already has a separate paid YouTube plan preventing activation, **report the conflict neutrally and never push the user to cancel an existing subscription**.
-   - Hardware & region extras: Ultra also includes `Project Genie` (Genie 3 real-time 3D worlds, 60s sessions), region-gated `Chrome auto-browse` / calling experiments, `Google Home Premium` (requires Nest hardware), and `Fitbit / Health Premium` (requires Pixel Watch / Fitbit); note these only if relevant to the user's region/hardware.
+1. Perk 3: `Veo Video Generation` (`Google Flow`, `1,000 / 10,000 / 25,000 credits/mo`)
+   - Check monthly credit balance in the top-right corner (web-only; no official CLI):
+     `https://labs.google/fx/tools/flow`
+   - Credit rates & resolution (legacy `Veo 3.1 Quality` and `Veo 3.1 Fast` retire from Flow on December 5, 2026): active core models are **`Omni Flash 1.2`** (billed per second per generated output: `1` credit/s at 360p and `3` credits/s at 720p for the **first 10 seconds**, then `2` / `6` credits/s for seconds `11–15`, so an 8s 720p clip is `~24` credits) and **`Veo 3.1 Lite`** (supports 4s/6s/8s at 720p: in standard-priority normal mode, `10` credits per generated output on standard/Pro tiers and `5` credits on Ultra; `0` credits in Lower Priority mode for eligible `Ultra 20x` users). Estimated in **standard-priority (normal) mode, per generated output** from `Omni Flash 1.2` (8s 720p) to `Veo 3.1 Lite`, monthly allotments yield roughly `41 to 100` clips on Pro (`1080p` max), `416 to 2,000` on Ultra 5x, and `1,041 to 5,000` on Ultra 20x. `4K` upscaling (Ultra exclusive) costs `+50` credits for clips up to 10s, plus `+5` credits per second beyond 10s.
 
-2. Perk 4: `Google One Storage` (`5 TB / 20 TB / 30 TB` with zero egress fees)
+2. Perk 4: `AI Music Generation` (`Google Flow Music`, `10,000 / 30,000 / 30,000 credits/mo`)
+   - Separate service and independent credit pool from Flow video. Check balance at:
+     `https://flowmusic.app`
+   - `10,000` credits yield roughly `2,000` songs and `30,000` yield roughly `6,000` songs (`~5 credits/song`), powered by `Lyria 3.5` with vocal/instrumental generation, stems, and royalty-free commercial license (web-only).
+
+3. Perk 5: `Gemini Notebook` (formerly `NotebookLM`, `300 / 500 / 600` sources per notebook)
+   - Check upgrade badge next to avatar or click `Add sources` in any notebook:
+     `https://notebooklm.google.com`
+   - Expected limits: Free is `50` sources; `Pro` is `300`; `Ultra 5x (20 TB)` is `500` (`600` for note sources); `Ultra 20x (30 TB)` is `600`. All three paid tiers support up to `500` notebooks.
+
+4. Perk 6: `Google One Storage` (`5 TB / 20 TB / 30 TB` with zero egress fees)
    - Check total storage and up to 6-member (primary + 5) family sharing settings:
      `https://one.google.com/storage`
      `https://one.google.com/settings`
      (Note: Drive storage, consumer AI, and Ultra YouTube Family can be shared with the family group; Cloud/API credits and Colab CU remain exclusive to the primary subscriber.)
    - Practical workflows & 403 limit: (a) Mount Drive directly inside Colab (`from google.colab import drive; drive.mount('/content/drive')`, or run `colab drivemount -s <name>` manually in an interactive local terminal; note `colab drivemount`, `colab repl`, and `colab console` require an interactive TTY so **Agents must never invoke them in background shells**) to read/write 100GB+ weights and datasets over Google's internal network; (b) Archive 4K/8K raw footage or run scheduled encrypted `rclone` backups; (c) **Never** use Drive public links to host public web video streams or media CDN, as concurrent playback quickly triggers a 24-hour `HTTP 403` lockout (use Stage 2 Cloud credits on `Cloud Storage + Cloud CDN` instead).
 
-3. Perk 5: `Veo Video Generation` (`Google Flow`, `1,000 / 10,000 / 25,000 credits/mo`)
-   - Check monthly credit balance in the top-right corner (web-only; no official CLI):
-     `https://labs.google/fx/tools/flow`
-   - Per 8-second clip with audio: `Veo 3.1 Quality` costs `100` credits, `Omni Flash 1.2` costs `24` credits, and `Veo 3.1 Fast` costs `20` credits on Pro / `10` on Ultra, giving `10 to 50` clips/mo on Pro (`1080p` max), `100 to 1,000` on 5x, and `250 to 2,500` on 20x. `5x` and `20x` support `4K` output (`+50` credits per 1 to 10s clip).
-
-4. Perk 6: `AI Music Generation` (`Google Flow Music`, `10,000 / 30,000 / 30,000 credits/mo`)
-   - Separate service and independent credit pool from Flow video. Check balance at:
-     `https://flowmusic.app`
-   - `10,000` credits yield roughly `2,000` songs and `30,000` yield roughly `6,000` songs (`~5 credits/song`), powered by `Lyria 3.5` with vocal/instrumental generation, stems, and royalty-free commercial license (web-only).
-
-5. Perk 7: `Gemini Notebook` (formerly `NotebookLM`, `300 / 500 / 600` sources per notebook)
-   - Check upgrade badge next to avatar or click `Add sources` in any notebook:
-     `https://notebooklm.google.com`
-   - Expected limits: Free is `50` sources; `Pro` is `300`; `Ultra 5x (20 TB)` is `500` (`600` for note sources); `Ultra 20x (30 TB)` is `600`. All three paid tiers support up to `500` notebooks.
+5. Perk 7: `YouTube Premium` (`Premium Lite` individual on Pro / full `YouTube Premium Family` on Ultra 5x & 20x) and region/hardware extras
+   - Check membership status on both pages (availability depends on account region):
+     `https://www.youtube.com/paid_memberships`
+     `https://one.google.com/benefits`
+   - Tier & conflict rules: Eligible paid `Pro` primary accounts without an existing standalone YouTube plan automatically activate `YouTube Premium Lite` (ad-free on most non-music videos, no YouTube Music, non-shareable). On `Ultra 5x / 20x` in supported regions, Google automatically upgraded the perk to the full **`YouTube Premium Family` plan** (site-wide ad-free, background play, offline downloads, YouTube Music, shareable with up to 5 family members for 6 total; the Ultra subscriber must be the Google family manager to share). If the account already has a separate paid YouTube plan preventing activation, **report the conflict neutrally and never push the user to cancel an existing subscription**.
+   - Hardware & region extras: Ultra also includes `Project Genie` (rolling out **`Genie 4`** to eligible Ultra users since November 2026 with native audio and real-time steering, while the updated **`Genie 3`** remains available when longer session duration is needed), region-gated `Chrome auto-browse` / calling experiments, `Google Home Premium` (requires Nest hardware), and `Fitbit / Health Premium` (requires Pixel Watch / Fitbit); note these only if relevant to the user's region/hardware.
 
 ### Sunset Corrections (2026)
 
@@ -246,8 +266,8 @@ Both workflows have consolidated into `AI Studio` and `Antigravity` (VS Code / J
 Once all checks and configurations finish, present a concise summary table covering all 7 active perks plus optional extras:
 1. `Cloud & Gemini API Credits` (Developer Program link & auto-apply checkbox, credit balance & earliest expiry, Prepay/Postpay mode, `Auto-reload` & `Spend Cap` status, API key smoke test & saved path);
 2. `Colab GPU Compute Units` (`google-colab-cli` & `~/.gemini/config/skills/colab-operator` status, remaining `CU` balance, smoke test teardown confirmation);
-3. `YouTube Premium & Extras` (active Lite / Family plan status, family-manager eligibility for sharing, region/hardware notes, or existing-plan conflict);
-4. `Google One Storage` (`5 TB / 20 TB / 30 TB` total capacity & family sharing status);
-5. `Veo Video (Google Flow)` (monthly video credit balance);
-6. `AI Music (Google Flow Music)` (monthly independent music credit balance);
-7. `Gemini Notebook (formerly NotebookLM)` (tier badge & per-notebook source limit: `300 / 500 / 600`).
+3. `Veo Video (Google Flow)` (monthly video credit balance);
+4. `AI Music (Google Flow Music)` (monthly independent music credit balance);
+5. `Gemini Notebook (formerly NotebookLM)` (tier badge & per-notebook source limit: `300 / 500 / 600`);
+6. `Google One Storage` (`5 TB / 20 TB / 30 TB` total capacity & family sharing status);
+7. `YouTube Premium & Extras` (active Lite / Family plan status, family-manager eligibility for sharing, region/hardware notes, or existing-plan conflict).

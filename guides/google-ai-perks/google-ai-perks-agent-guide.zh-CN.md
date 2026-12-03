@@ -68,13 +68,14 @@ command -v google-chrome && google-chrome --version || true
 
 1. 打开以下网址，确认当前登录的是开通订阅的主账号（家庭共享成员无此项赠金）：
    `https://me.developers.google.com/benefits`
+   （除开发者权益页外，也可通过 Google AI Studio `https://aistudio.google.com/` 左侧栏的月度 API 赠金引导入口领取。）
 2. 查找 `Google Cloud credits` 权益卡片（Pro 为 `$10/月`，Ultra 5x 为 `$40/月`，Ultra 20x 为 `$100/月`；每笔自入账起 365 天有效，按首次激活周年日按月发放，未使用余额跨月叠加滚存）。
 3. 按页面实际状态分三路处理：
    - 已绑定结算账号且已勾选 `Always use this billing account`：记录状态，直接进入 `5.2`。
    - 已绑定结算账号但**未勾选** `Always use this billing account`（始终使用此结算账号）：补勾保存（漏勾会导致次月或升档后的新赠金留在权益页不自动入账），然后进入 `5.2`。
    - 尚未领取或未绑定结算账号：
      * 若账号下已有可用的 Google Cloud 结算账号，选中关联并勾选 `Always use this billing account`。
-     * 若尚无云结算账号，点击新建进入支付资料页后**立即暂停**，请用户本人填写外币实体卡信息（不支持单标银联卡、虚拟卡与 Apple Pay；账单国家须与发卡地一致，可能有 `$1` 临时预授权）。用户建好后再回来完成绑定与勾选。
+     * 若尚无云结算账号，点击新建进入支付资料页后**立即暂停**，请用户本人填写外币实体卡信息（通常不支持单标银联卡、大多数虚拟卡/预付卡与 Apple Pay；账单国家须与发卡地一致，可能有 `$1` 临时预授权）。用户建好后再回来完成绑定与勾选。
 
 ### 5.2 云结算后台核对赠金余额
 
@@ -95,12 +96,12 @@ command -v google-chrome && google-chrome --version || true
 
 ### 5.4 最小成本真机连通性验证（花费低于 `$0.0001`）
 
-通过标准输入传递请求头（避免 Key 出现在子进程命令行参数中），使用当前在役轻量模型 `gemini-3.8-flash` 验证 Key 可用性与 HTTP 状态码（若用户改存其他路径，替换 `KEY_FILE`）：
+通过标准输入传递请求头（避免 Key 出现在子进程命令行参数中），使用当前在役超轻量稳定模型 `gemini-3.5-flash-lite`（默认 `minimal` 思考、成本最低）验证 Key 可用性与 HTTP 状态码（若用户改存其他路径，替换 `KEY_FILE`）：
 
 ```bash
 KEY_FILE="$HOME/.config/gemini/api_key"
 BASE="https://generativelanguage.googleapis.com/v1beta"
-URL="$BASE/models/gemini-3.8-flash:generateContent"
+URL="$BASE/models/gemini-3.5-flash-lite:generateContent"
 BODY='{"contents":[{"parts":[{"text":"Reply OK"}]}]}'
 OPTS=(-sS -w "\nHTTP_STATUS:%{http_code}\n" -H "Content-Type: application/json")
 printf 'x-goog-api-key: %s\n' "$(tr -d '\r\n ' < "$KEY_FILE")" |
@@ -156,19 +157,38 @@ test -s "$TMP_SKILL" && mv "$TMP_SKILL" "$SKILL_DIR/SKILL.md"
 
 ### 6.3 首次交互授权与零消耗核验算力单元余额（必做）
 
-1. 检查本地 OAuth 凭据文件是否存在（仅测存在性，**严禁**读取内容）：
+1. 检查本地 OAuth 凭据是否存在。新版 `google-colab-cli` 已将 OAuth2 令牌保存在系统 Keyring（`service_name="google-colab-cli"`、`username="oauth_token"`），并在检测到旧版明文 `~/.config/colab-cli/token.json` 时自动迁移并删除该文件；不要仅凭 `token.json` 存在与否判定授权状态。在 macOS 上通过只读元数据零联网探测钥匙串条目（**严禁**加 `-w` 参数，绝不解密或读取密码值），未命中时再检查旧版文件；在非 macOS（如 Linux）上仅检查旧版文件，否则返回 `UNKNOWN`（不调用 `keyring.get_password`，避免读取秘密或在锁定钥匙环上阻塞）：
 
 ```bash
-test -f "$HOME/.config/colab-cli/token.json" && echo "HAS_TOKEN" || echo "NO_TOKEN"
+# 仅测存在性（零联网、纯元数据只读），严禁加 -w 或读取秘密值
+if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/security ]; then
+  RC=0
+  /usr/bin/security find-generic-password -s "google-colab-cli" -a "oauth_token" >/dev/null 2>&1 || RC=$?
+  if [ "$RC" -eq 0 ]; then
+    echo "HAS_TOKEN_KEYRING"
+  elif [ -f "$HOME/.config/colab-cli/token.json" ]; then
+    echo "HAS_TOKEN_LEGACY"
+  elif [ "$RC" -eq 44 ]; then
+    echo "NO_TOKEN"
+  else
+    echo "UNKNOWN"
+  fi
+elif [ -f "$HOME/.config/colab-cli/token.json" ]; then
+  echo "HAS_TOKEN_LEGACY"
+else
+  echo "UNKNOWN"
+fi
 ```
 
-2. **关键防卡死机制**：`google-colab-cli` 当前版本默认走 `--auth oauth2` 远程粘贴授权码流程（打印授权链接并在终端 `stdin` 等待粘贴授权码，并非本地端口自动回调）。若输出 `NO_TOKEN`（或后续运行报 `401` 令牌失效），**Agent 切勿在后台直接运行阻塞等待**，而是请用户自己在系统终端窗口里按 `6.1` 探到的路径手动执行一次（如 `~/.local/bin/colab usage`），由用户在浏览器打开终端打印的 Google 授权链接、点允许后把显示的授权码直接粘贴回该终端（授权码全程不经过聊天窗口，完成后会自动生成 `~/.config/colab-cli/token.json`）。
-3. 凭据就绪后，由 Agent 运行只读核验：
+2. **关键防卡死机制**：`google-colab-cli` 当前版本默认走 `--auth oauth2` 远程粘贴授权码流程（打印授权链接并在终端 `stdin` 等待粘贴授权码，并非本地端口自动回调）。
+   - 若输出 `HAS_TOKEN_KEYRING` 或 `HAS_TOKEN_LEGACY`，直接进入第 3 步执行只读核验。
+   - 若输出 `UNKNOWN`（如 Linux 且无旧版 `token.json`、无头环境，或钥匙串元数据查询返回非预期错误码），**先询问用户**之前是否已在终端完成过 `colab` 授权，避免反复误导用户重复授权（确认已授权则直接进第 3 步；未授权再按下方引导操作）。
+   - 若输出 `NO_TOKEN`（或后续运行报 `401` 令牌失效），**Agent 切勿在后台直接运行阻塞等待**，而是请用户自己在系统终端窗口里按 `6.1` 探到的路径手动执行一次（如 `~/.local/bin/colab usage`），由用户在浏览器打开终端打印的 Google 授权链接、点允许后把显示的授权码直接粘贴回该终端（授权码全程不经过聊天窗口，授权后令牌自动保存在系统 Keyring，旧版为 `~/.config/colab-cli/token.json`）。
+3. 凭据就绪后，由 Agent 运行只读核验（后台执行应关闭 `stdin`（如 `< /dev/null`），并在调用工具时为该命令显式设置超时（如 30 秒），避免令牌失效时进程阻塞等待粘贴授权码；若触发重新授权，再转交用户在自己终端交互完成）：
 
 ```bash
 COLAB_BIN="$(command -v colab || echo "$HOME/.local/bin/colab")"
-"$COLAB_BIN" usage
-"$COLAB_BIN" sessions
+"$COLAB_BIN" usage < /dev/null && "$COLAB_BIN" sessions < /dev/null
 ```
 
 记录返回的 `Current balance`（单笔 CU 有效期 90 天，含往月结余时余额可高于当月标准发放量）、`Usage rate` 与当前已有的活跃会话列表。
@@ -207,12 +227,12 @@ COLAB_BIN="$(command -v colab || echo "$HOME/.local/bin/colab")"
 1. 福利 3：Veo 视频生成（`Google Flow`，每月 `1,000 / 10,000 / 25,000 积分`）
    - 打开以下网址查看右上角月度积分余额（暂无官方 CLI，走网页端使用）：
      `https://labs.google/fx/tools/flow`
-   - 换算与清晰度口径：按 8 秒有声视频计，`Veo 3.1 Quality` 精制档扣 `100` 积分/条，`Omni Flash 1.2` 扣 `24` 积分/条，`Veo 3.1 Fast` 在 Pro 扣 `20` 积分/条、在 Ultra 扣 `10` 积分/条，因此三档每月分别折合 `10～50` 条（Pro 最高输出 `1080p`）、`100～1,000` 条、`250～2,500` 条；`5x` 与 `20x` 支持生成 `4K` 视频（`1～10` 秒视频转 `4K` 另加扣 `50` 积分）。
+   - 换算与清晰度口径（旧版 `Veo 3.1 Quality` 与 `Veo 3.1 Fast` 将于 2026 年 12 月 5 日从 Flow 退役）：现役主力模型中，**`Omni Flash 1.2`** 按每条生成结果按秒计费，**前 10 秒**为 360p `1` 积分/秒、720p `3` 积分/秒，第 `11～15` 秒增量为 360p `2` 积分/秒、720p `6` 积分/秒（8 秒 720p 约 `24` 积分）；**`Veo 3.1 Lite`** 支持 4s/6s/8s 720p，常规优先级（普通模式）下每条生成结果为标准/Pro 档位 `10` 积分、Ultra 档位 `5` 积分（合资格 `Ultra 20x` 用户使用 Lower Priority 模式为 `0` 积分）。按**常规优先级（普通模式）、每条生成结果**从 `Omni Flash 1.2`（8 秒 720p）至 `Veo 3.1 Lite` 估算，三档每月分别折合约 `41～100` 条（Pro 最高输出 `1080p`）、`416～2,000` 条（Ultra 5x）、`1,041～5,000` 条（Ultra 20x）；`4K` 放大（Ultra 专属）10 秒内另加 `+50` 积分，超出 10 秒每秒 `+5` 积分。
 
 2. 福利 4：AI 音乐生成（`Google Flow Music`，每月 `10,000 / 30,000 / 30,000 积分`）
    - 与视频 Flow 分属两套独立服务、各自独立计分。打开以下网址核对独立音乐积分余额：
      `https://flowmusic.app`
-   - `10,000` 积分约合 `2,000` 首、`30,000` 积分约合 `6,000` 首，基于 `Lyria 3.5` 支持人声/器乐生成与分轨，含商用免版权授权（走网页端使用）。
+   - `10,000` 积分约合 `2,000` 首、`30,000` 积分约合 `6,000` 首（约 `5` 积分/首），基于 `Lyria 3.5` 支持人声/器乐生成与分轨，含商用免版权授权（走网页端使用）。
 
 3. 福利 5：`Gemini Notebook`（原 `NotebookLM`，单本 `300 / 500 / 600` 源）
    - 打开以下网址查看右上角头像旁的升级标识，或点开任一笔记本的 `Add sources` 查看单本常规来源上限：
@@ -231,7 +251,7 @@ COLAB_BIN="$(command -v colab || echo "$HOME/.local/bin/colab")"
      `https://www.youtube.com/paid_memberships`
      `https://one.google.com/benefits`
    - 分档与冲突规则：符合地区条件的付费 `Pro` 主号在无既有独立 YouTube 会员时，`YouTube Premium Lite` 个人版会**自动生效**（大多数非音乐视频免广告，不含 YouTube Music 且不可家庭共享）；`Ultra 5x / 20x` 在支持地区已由官方自动升级为 **`YouTube Premium Family` 完整家庭版**（全站免广告、后台播放、离线下载与 YouTube Music，主号作为家庭组管理员可与最多 5 位家庭成员共 6 人共享）。若检测到账号已有单独付费的 YouTube 会员导致未叠加生效，**仅向用户如实报告冲突现状，不要擅自引导取消原有订阅**。
-   - 其他限定项：Ultra 另附 `Project Genie`（Genie 3 实时 3D 世界，单次 60 秒）及美印等地区限定的 `Chrome 自动浏览` / 代打电话实验功能，`Google Home Premium`（需 Nest 设备）与 `Fitbit / Health Premium`（需 Pixel Watch / Fitbit）按硬件持有情况标注。
+   - 其他限定项：Ultra 另附 `Project Genie`（已于 2026 年 11 月向合资格 Ultra 用户开放 **`Genie 4`**，支持原生音频与实时引导；需要更长会话时长时仍可选更新后的 **`Genie 3`**）及美印等地区限定的 `Chrome 自动浏览` / 代打电话实验功能，`Google Home Premium`（需 Nest 设备）与 `Fitbit / Health Premium`（需 Pixel Watch / Fitbit）按硬件持有情况标注。
 
 ### 2026 年旧福利下线勘误
 
