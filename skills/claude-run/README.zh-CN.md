@@ -2,7 +2,7 @@
 
 # claude-run
 
-跨 Agent 的 Claude Code 执行器与 Skill，通过双向 `stream-json` 协议驱动本地 `claude -p` 执行有界任务，支持三档沙箱隔离、会话续跑（`--resume`）、运行中实时纠偏（`--steer`）、后台任务排空、声明式外置 profile 以及 `--list-models` 模型查询。纯 Python 3.8+ 标准库实现，零第三方依赖。
+跨 Agent 的 Claude Code 执行器与 Skill，通过双向 `stream-json` 协议驱动本地 `claude -p` 执行有界任务，支持三档沙箱隔离、会话续跑（`--resume`）、运行中实时纠偏（`--steer`）、后台任务排空、声明式外置 profile 以及 `--list-models` 模型查询。纯 Python 3.9+ 标准库实现，零第三方依赖。
 
 ## 核心特性
 
@@ -18,7 +18,7 @@
 ## 环境要求与平台支持
 
 - **操作系统**：仅支持 POSIX 平台（**macOS**、**Linux**、**WSL2**）。不支持原生 Windows（依赖 `AF_UNIX`、`fcntl.flock` 与 POSIX 进程组信号）。
-- **Python**：Python 3.8+（仅依赖标准库，零第三方包）。
+- **Python**：Python 3.9+（仅依赖标准库，零第三方包）。
 - **Claude Code CLI**：本地可用的 `claude` 可执行文件，已完成 OAuth 登录或配置好外置 profile。
   - 可执行文件查找顺序：`CLAUDE_BIN` → `PATH` → `~/.local/bin/claude` → `/usr/local/bin/claude` → `/opt/homebrew/bin/claude`。
   - 代理桥接：若未设置 `HTTP_PROXY` / `HTTPS_PROXY` 而设置了 `ALL_PROXY` / `all_proxy`，脚本会自动桥接。

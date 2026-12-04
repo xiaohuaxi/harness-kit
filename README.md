@@ -47,13 +47,13 @@ Weekly quota windows for Antigravity and Codex only start their 7-day countdown 
 ```bash
 mkdir -p ~/.local/bin
 
-# Antigravity (requires Python 3.8+ and logged-in agy >= 1.5.8)
+# Antigravity (requires Python 3.9+ and logged-in agy >= 1.5.8)
 cp tools/agy-quota-wakeup/agy-quota-wakeup ~/.local/bin/
 chmod +x ~/.local/bin/agy-quota-wakeup
 ~/.local/bin/agy-quota-wakeup install
 ~/.local/bin/agy-quota-wakeup status
 
-# Codex CLI (requires Python 3.8+ and logged-in codex >= 0.158.0)
+# Codex CLI (requires Python 3.9+ and logged-in codex >= 0.158.0)
 cp tools/codex-quota-wakeup/codex-quota-wakeup ~/.local/bin/
 chmod +x ~/.local/bin/codex-quota-wakeup
 ~/.local/bin/codex-quota-wakeup install
@@ -66,7 +66,7 @@ Full options, proxy inheritance, multi-machine `--minute-offset`, and Linux/WSL2
 
 ### 2. Antigravity Status Line (`tools/agy-statusline`)
 
-Copy the script (requires Bash 3.2+ and Python 3.7+; `git` is optional) and enable `statusLine` in `~/.gemini/antigravity-cli/settings.json`:
+Copy the script (requires Bash 3.2+ and Python 3.9+; `git` is optional) and enable `statusLine` in `~/.gemini/antigravity-cli/settings.json`:
 
 ```bash
 mkdir -p ~/.gemini/antigravity-cli
@@ -88,7 +88,7 @@ Path aliases (`AGY_STATUSLINE_PATH_ALIASES`), opt-in quota history logging (`AGY
 
 ### 3. Claude Code Status Line (`tools/claude-statusline`)
 
-Copy the script (requires Bash 3.2+ and Python 3.7+; `git` is optional) into `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` and enable `statusLine` in `~/.claude/settings.json` (or `${CLAUDE_CONFIG_DIR}/settings.json`):
+Copy the script (requires Bash 3.2+ and Python 3.9+; `git` is optional) into `${CLAUDE_CONFIG_DIR:-$HOME/.claude}` and enable `statusLine` in `~/.claude/settings.json` (or `${CLAUDE_CONFIG_DIR}/settings.json`):
 
 ```bash
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -110,7 +110,7 @@ Path aliases (`CLAUDE_STATUSLINE_PATH_ALIASES`), opt-in quota history logging (`
 
 ### 4. Antigravity Subagent Depth Guard Hook (`hooks/agy-agent-depth-guard`)
 
-Copy the hook script (requires Python 3.8+ and Antigravity CLI `agy` with `PreToolUse` hook support) and register it in `~/.gemini/config/hooks.json`:
+Copy the hook script (requires Python 3.9+ and Antigravity CLI `agy` with `PreToolUse` hook support) and register it in `~/.gemini/config/hooks.json`:
 
 ```bash
 mkdir -p ~/.gemini/config/hooks
@@ -140,7 +140,7 @@ Depth hierarchy (`AGY_MAX_AGENT_DEPTH`, default `2` for 3 levels total) and fail
 
 ### 5. Antigravity Post-Compaction Skill Recovery Hook (`hooks/agy-skill-recovery`)
 
-Copy the hook script (requires Python 3.8+ and Antigravity CLI `agy` with `PreInvocation` and `PreToolUse` hook support) and register both hooks in `~/.gemini/config/hooks.json`:
+Copy the hook script (requires Python 3.9+ and Antigravity CLI `agy` with `PreInvocation` and `PreToolUse` hook support) and register both hooks in `~/.gemini/config/hooks.json`:
 
 ```bash
 mkdir -p ~/.gemini/config/hooks
@@ -176,7 +176,7 @@ Optional auto-compact threshold display (`AGY_CLI_AUTO_COMPACT_OVERRIDE`), two-h
 
 ### 6. Claude Code Post-Compaction Skill Recovery Hook (`hooks/claude-skill-recovery`)
 
-Copy the hook script (requires Python 3.8+ and Claude Code with `SessionStart` hook support) and register it under `hooks.SessionStart` in `~/.claude/settings.json`:
+Copy the hook script (requires Python 3.9+ and Claude Code with `SessionStart` hook support) and register it under `hooks.SessionStart` in `~/.claude/settings.json`:
 
 ```bash
 mkdir -p ~/.claude/hooks
@@ -208,7 +208,7 @@ Two-branch state machine around native `invoked_skills`, subagent isolation, `>2
 
 ### 7. Codex Multi-Agent Depth Guard Hook (`hooks/codex-agent-depth-guard`)
 
-Copy the hook script (requires Python 3.8+ and a Codex CLI release supporting `PreToolUse` hooks) and wire it into `${CODEX_HOME:-$HOME/.codex}/config.toml` (default: `~/.codex/config.toml`):
+Copy the hook script (requires Python 3.9+ and a Codex CLI release supporting `PreToolUse` hooks) and wire it into `${CODEX_HOME:-$HOME/.codex}/config.toml` (default: `~/.codex/config.toml`):
 
 ```bash
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
@@ -236,7 +236,7 @@ Depth hierarchy (`CODEX_MAX_AGENT_DEPTH`, default `2` for 3 levels total) and fa
 
 ### 8. Codex Post-Compaction Skill Recovery Hook (`hooks/codex-skill-recovery`)
 
-Copy the hook script (requires Python 3.8+ and a Codex CLI release supporting `SessionStart` hooks) and wire it into `${CODEX_HOME:-$HOME/.codex}/config.toml` (default: `~/.codex/config.toml`; or use `hooks.json` instead—choose only one representation per config layer):
+Copy the hook script (requires Python 3.9+ and a Codex CLI release supporting `SessionStart` hooks) and wire it into `${CODEX_HOME:-$HOME/.codex}/config.toml` (default: `~/.codex/config.toml`; or use `hooks.json` instead—choose only one representation per config layer):
 
 ```bash
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
@@ -259,7 +259,7 @@ Approve Hook Trust in Codex TUI (`0.172.0+`, or pass `--dangerously-bypass-hook-
 
 ### 9. Cross-Agent Runner Skills (`skills/agy-run`, `skills/claude-run`, `skills/codex-run`)
 
-All three skills require a POSIX host (macOS, Linux, or WSL2), Python 3.8+, and the corresponding local CLI (`agy` / `claude` / `codex`). Copy or symlink each skill directory into your host agent's skill directory:
+All three skills require a POSIX host (macOS, Linux, or WSL2), Python 3.9+, and the corresponding local CLI (`agy` / `claude` / `codex`). Copy or symlink each skill directory into your host agent's skill directory:
 
 | Host | Skill directory |
 | --- | --- |

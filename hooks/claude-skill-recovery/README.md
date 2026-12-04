@@ -4,7 +4,7 @@
 
 AI-native post-compaction skill governance and recovery for **Claude Code**. Unlike CLIs that drop all loaded skill bodies on compaction, Claude Code has a built-in, non-configurable post-compaction re-injection mechanism (`invoked_skills`)—yet its fixed MRU budget and cold-resume behavior still silently drop, truncate, or mis-retain critical skills. This fail-open single `SessionStart` (`matcher: "compact"`) hook surfaces a compact, prioritized candidate list right before the first post-compaction model turn so the active model autonomously decides which skills to keep as-is, reload via `Read`, or explicitly ignore.
 
-Single-file script, Python 3.8+ standard library only, zero external dependencies, zero sidecar state files, zero sidecar LLM calls.
+Single-file script, Python 3.9+ standard library only, zero external dependencies, zero sidecar state files, zero sidecar LLM calls.
 
 ## Why It Exists
 
@@ -26,11 +26,11 @@ Claude Code natively re-injects previously invoked skills after compaction (`inv
 - **Two-branch multi-compaction state machine**: Built specifically around Claude Code's native re-injection—candidates genuinely absent from native retention are pruned after a clean decision turn without reload, while candidates retained natively (via `invoked_skills` or full-content `attachment(type="file")`) are never falsely pruned just because the model needed no `Read` call to keep following them. Interrupted, errored, unconverged, or uncertain turns conservatively stay pending.
 - **Strict subagent isolation & active-branch tree reconstruction**: Avoids Claude Code's subagent hook pitfall where `transcript_path` still points to the parent transcript even when `agent_id` is set—validates `agent_id`, `session_id`, and directory/symlink/hardlink boundaries before reading the subagent's own transcript, and never falls back to parent or sibling logs. Walks `parentUuid` / `logicalParentUuid` across multiple `compact_boundary` nodes to reconstruct the exact active branch across `/rewind` forks and `/btw` sidechains.
 - **Anti-spoofed extraction & 5-level hard budget protection**: Accepts only structured native records (manual `/skill`, successful `Skill` tool, and exact case-sensitive `Read` of `SKILL.md`), deduplicates by canonical `realpath` while preserving readable `SKILL.md` entry paths, flags `>20K` UTF-16 char skills as `likely-truncated`, and enforces `<= 8,500` UTF-16 code units across 5 degradation levels (L0–L4) to stay safely under Claude Code's 10,000-character `additionalContext` spill cap with strict 1:1 `v1` header parity.
-- **Zero dependencies & fail-open**: Single-file Python 3.8+ standard library only, no external state files, no auxiliary LLM calls; reads raw UTF-8 `stdin`, emits single-line ASCII JSON (safe under `LC_ALL=C`), and exits `0` with `{}` on any non-target event, missing file, or unexpected error.
+- **Zero dependencies & fail-open**: Single-file Python 3.9+ standard library only, no external state files, no auxiliary LLM calls; reads raw UTF-8 `stdin`, emits single-line ASCII JSON (safe under `LC_ALL=C`), and exits `0` with `{}` on any non-target event, missing file, or unexpected error.
 
 ## Quick Install
 
-Requirements: **Claude Code** with `SessionStart` hook support (verified on `2.1.331` / `2.1.335`) and **Python 3.8+** (standard library only).
+Requirements: **Claude Code** with `SessionStart` hook support (verified on `2.1.331` / `2.1.335`) and **Python 3.9+** (standard library only).
 
 ### 1. Install the script
 
@@ -110,7 +110,7 @@ Common troubleshooting checks:
 
 - **Hook never fires after compaction**:
   - Confirm you accepted the workspace trust prompt if running interactively in a newly opened directory.
-  - Verify `~/.claude/hooks/claude-skill-recovery.py` exists and is executable (`chmod +x`), and `python3 --version` is 3.8+.
+  - Verify `~/.claude/hooks/claude-skill-recovery.py` exists and is executable (`chmod +x`), and `python3 --version` is 3.9+.
   - Verify `~/.claude/settings.json` is valid JSON with `"matcher": "compact"` under `hooks.SessionStart`.
 - **A previously used skill is missing from the candidate list**: Confirm the `SKILL.md` file still exists on disk (exact case-sensitive filename `SKILL.md`), was not opened solely via `Bash` or a wrapper script instead of `Read`, was not discarded by `/rewind`, and was not already dropped in a prior clean post-compaction decision turn where it was absent from native retention.
 - **No parent skills appear when a subagent compacts**: This is intentional isolation. Parent skills are never leaked into subagents; a subagent only recovers skills from its own validated subagent transcript, or fails open with `{}` if none exist.

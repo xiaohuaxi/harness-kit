@@ -2,7 +2,7 @@
 
 # agy-quota-wakeup
 
-Automatic weekly quota reset detection and minimal chat-only wakeup daemon for **Antigravity CLI (`agy`)**. Single-file script, Python 3.8+ standard library only, supporting macOS, Linux, WSL2, and remote SSH servers.
+Automatic weekly quota reset detection and minimal chat-only wakeup daemon for **Antigravity CLI (`agy`)**. Single-file script, Python 3.9+ standard library only, supporting macOS, Linux, WSL2, and remote SSH servers.
 
 ## Why It Exists
 
@@ -25,7 +25,7 @@ Antigravity's weekly quota windows (`gemini-weekly` and `3p-weekly`, two indepen
 
 ## Quick Install
 
-Requirements: Python 3.8+ (standard library only) and a logged-in `agy` CLI (`>= 1.5.8`).
+Requirements: Python 3.9+ (standard library only) and a logged-in `agy` CLI (`>= 1.5.8`).
 
 ```bash
 chmod +x agy-quota-wakeup

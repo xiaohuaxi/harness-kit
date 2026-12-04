@@ -2,7 +2,7 @@
 
 # claude-statusline
 
-A soft 256-color, 7-segment `statusLine` command for **Claude Code**. Single-file script using Bash (3.2+) and Python 3.7+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
+A soft 256-color, 7-segment `statusLine` command for **Claude Code**. Single-file script using Bash (3.2+) and Python 3.9+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
 
 ## Output Example
 
@@ -25,7 +25,7 @@ Segments (omitted automatically when absent):
 - **Soft 256-Color Hierarchy**: Uses muted 256-color tones (gray labels, bold blue cwd, muted cyan model, sage green effort, deep amber percentages) for clear scanning without harsh ANSI brightness.
 - **Resilient Claude Code Schema Handling**: Safely validates all nested JSON fields and types, preserves `(1M context)` suffixes in model names, handles missing `current_usage` / `rate_limits` / `effort` cleanly, and escapes all values before shell evaluation to prevent injection.
 - **Opt-In Quota History Logging**: Disabled by default; when enabled via `CLAUDE_STATUSLINE_QUOTA_LOG`, appends deduplicated JSONL snapshots on quota changes without ever interrupting rendering on I/O errors.
-- **Zero External Dependencies**: Runs out of the box on stock macOS Bash 3.2, Linux/WSL2 Bash 5.x, and Python 3.7+ standard library (`git` is optional).
+- **Zero External Dependencies**: Runs out of the box on stock macOS Bash 3.2, Linux/WSL2 Bash 5.x, and Python 3.9+ standard library (`git` is optional).
 
 ## Account & Backend Support
 
@@ -35,7 +35,7 @@ Segments (omitted automatically when absent):
 
 ## Quick Install
 
-Requirements: Bash 3.2+, Python 3.7+ (standard library only), and optional `git`. Works identically on macOS, Linux, and WSL2.
+Requirements: Bash 3.2+, Python 3.9+ (standard library only), and optional `git`. Works identically on macOS, Linux, and WSL2.
 
 1. Copy the script into your Claude config directory (`${CLAUDE_CONFIG_DIR:-$HOME/.claude}`) and make it executable:
 

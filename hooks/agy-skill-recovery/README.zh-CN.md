@@ -4,7 +4,7 @@
 
 面向 **Antigravity CLI（`agy`）** 的 AI Native 压缩后 Skill 恢复钩子。当 `/compact` 或回合中途的自动压缩将已加载的 skill 正文移出上下文后，本脚本通过 fail-open 的 `PreInvocation` + `PreToolUse` 双钩子向当前执行模型呈报精简候选清单、压缩后上下文占用与各 skill 体积，由模型自主决定保留重载还是直接卸载。
 
-单文件脚本，兼容 Python 3.8+ 纯标准库，零第三方依赖、零外置状态文件。
+单文件脚本，兼容 Python 3.9+ 纯标准库，零第三方依赖、零外置状态文件。
 
 ## 为什么需要它
 
@@ -17,7 +17,7 @@
 
 ## 快速安装
 
-依赖：支持 `PreInvocation` 与 `PreToolUse` hooks 的 **Antigravity CLI（`agy`）**（已在 `agy 1.5.20` 实测验证）与 **Python 3.8+**（纯标准库）。
+依赖：支持 `PreInvocation` 与 `PreToolUse` hooks 的 **Antigravity CLI（`agy`）**（已在 `agy 1.5.20` 实测验证）与 **Python 3.9+**（纯标准库）。
 
 1. 复制脚本到 `agy` hooks 目录并赋予可执行权限：
 
@@ -107,6 +107,6 @@ printf '{"hookEventName":"PreToolUse"}' | python3 ~/.gemini/config/hooks/agy-ski
 # 预期输出：{"decision": "allow"}（退出码 0）
 ```
 
-- **压缩后钩子未触发**：检查 `~/.gemini/config/hooks/agy-skill-recovery.py` 是否存在且已赋予可执行权限（`chmod +x`），确认 `python3 --version` 为 3.8+，并核对 `~/.gemini/config/hooks.json` 为合法 JSON（注意 `PreInvocation` 是扁平数组，而 `PreToolUse` 外层需包一层 `{"matcher": "*", "hooks": [...]}`）。
+- **压缩后钩子未触发**：检查 `~/.gemini/config/hooks/agy-skill-recovery.py` 是否存在且已赋予可执行权限（`chmod +x`），确认 `python3 --version` 为 3.9+，并核对 `~/.gemini/config/hooks.json` 为合法 JSON（注意 `PreInvocation` 是扁平数组，而 `PreToolUse` 外层需包一层 `{"matcher": "*", "hooks": [...]}`）。
 - **曾用过的 skill 未出现在候选清单中**：确认该 skill 仍存在于已发现的 skill 目录（或已启用的插件目录）下、在最新 `CHECKPOINT` 之后尚未被手动重敲或 `read_file` 重新加载，且（针对 `origin: auto`）此前的 `read_file` 调用确实成功完成而非报错或被拒。
 - **自动压缩后首个工具批次被拒了一次**：这是 `PreToolUse` 一次性门禁的正常行为，用于让 `PreInvocation` 在工具落盘前先注入恢复清单；模型在紧接着的下一步就会收到候选清单，后续工具调用会正常放行。

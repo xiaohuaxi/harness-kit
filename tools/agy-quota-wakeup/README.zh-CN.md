@@ -2,7 +2,7 @@
 
 # agy-quota-wakeup
 
-AGY（Antigravity CLI）周额度重置自动检测与最小 Chat-only 唤醒工具。单文件脚本，兼容 Python 3.8+，零第三方依赖，支持 macOS 与 Linux / WSL2 / 远程 SSH 服务器。
+AGY（Antigravity CLI）周额度重置自动检测与最小 Chat-only 唤醒工具。单文件脚本，兼容 Python 3.9+，零第三方依赖，支持 macOS 与 Linux / WSL2 / 远程 SSH 服务器。
 
 ## 背景
 
@@ -25,7 +25,7 @@ AGY 的周额度窗口（`gemini-weekly` 与 `3p-weekly` 两套独立池）在�
 
 ## 快速安装
 
-依赖：Python 3.8+（纯标准库）与已登录的 `agy` CLI（`>= 1.5.8`）。
+依赖：Python 3.9+（纯标准库）与已登录的 `agy` CLI（`>= 1.5.8`）。
 
 ```bash
 chmod +x agy-quota-wakeup

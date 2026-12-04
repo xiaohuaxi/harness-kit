@@ -2,7 +2,7 @@
 
 # codex-quota-wakeup
 
-Automatic weekly quota reset detection and minimal isolated wakeup daemon for **Codex CLI** (ChatGPT subscriptions). Single-file script, Python 3.8+ standard library only, supporting macOS, Linux, WSL2, and remote SSH servers.
+Automatic weekly quota reset detection and minimal isolated wakeup daemon for **Codex CLI** (ChatGPT subscriptions). Single-file script, Python 3.9+ standard library only, supporting macOS, Linux, WSL2, and remote SSH servers.
 
 ## Why It Exists
 
@@ -27,7 +27,7 @@ For architecture decisions and non-goals, see [`DESIGN.md`](DESIGN.md) (in Chine
 
 ## Quick Install
 
-Requirements: Python 3.8+ (standard library only) and `codex` CLI (`>= 0.158.0`) logged into a ChatGPT subscription via `codex login`.
+Requirements: Python 3.9+ (standard library only) and `codex` CLI (`>= 0.158.0`) logged into a ChatGPT subscription via `codex login`.
 
 ```bash
 chmod +x codex-quota-wakeup

@@ -9,13 +9,13 @@
 - **单进程前台收敛**：脚本在前台阻塞至根线程及所有未显式 `wait_agent` 的内部子/孙 Agent 完成，供 Claude Code、Antigravity（`agy`）、Codex 等宿主直接按进程退出事件唤醒，无需轮询也无常驻孤儿进程。
 - **防早退排空与自动续跑**：在共享 `app-server` 事件流上追踪内部 `spawn_agent` 生命周期；若根线程在子任务未完时提前结束，脚本等待全部子任务排空后自动续跑汇总（最多 3 次），并在 `stdout`、`stderr` 与 `-o` 末尾附带显式提示。
 - **实时纠偏与并发互斥**：为活跃线程建立本地 Unix Socket（支持按状态根哈希隔离的 `/tmp` 回退、连接前属主与 `0700`/`S_ISSOCK` 校验及超时原子撤单防鬼影 steer）支持 `--steer`（`turn/steer` RPC），并通过独占 `flock` 防止并发 `--resume` 破坏同一线程。
-- **外置 Profile 与模型查询（`--list-models`）**：通过 JSON-RPC `thread/start` / `thread/resume` 的 `config` 与 `modelProvider` 加载 `$CODEX_HOME/<name>.config.toml`（兼容 `codex-cli 0.173+` 且配置不落入进程 `argv`）；纯标准库读取 `$CODEX_HOME/models_cache.json` 或外置 profile 清单，兼容 Python 3.8+。
+- **外置 Profile 与模型查询（`--list-models`）**：通过 JSON-RPC `thread/start` / `thread/resume` 的 `config` 与 `modelProvider` 加载 `$CODEX_HOME/<name>.config.toml`（兼容 `codex-cli 0.173+` 且配置不落入进程 `argv`）；纯标准库读取 `$CODEX_HOME/models_cache.json` 或外置 profile 清单，兼容 Python 3.9+。
 - **隔离、三家统一防嵌套与脱敏**：独立进程组、空 `ZDOTDIR`、禁用 login shell、敏感环境变量过滤、基于启动目录的绝对二进制路径解析、`LC_ALL=C PYTHONUTF8=0` 全链路 UTF-8 安全、三家统一防嵌套守卫（`CODEX_RUN_ACTIVE` / `CLAUDE_RUN_ACTIVE` / `AGY_RUN_ACTIVE`，覆盖启动、`--resume` 与 `--steer`，仅独立 `--list-models` 豁免）以及输出密钥脱敏。
 
 ## 环境要求
 
 - **操作系统**：POSIX 系统（macOS、Linux 或 WSL2）。不支持原生 Windows（依赖 `AF_UNIX`、`fcntl.flock` 与 POSIX 进程组信号）。
-- **Python**：Python 3.8+（仅依赖标准库，零第三方包）。
+- **Python**：Python 3.9+（仅依赖标准库，零第三方包）。
 - **Codex CLI**：本地 `PATH` 中可用的 `codex` 可执行文件（或通过 `CODEX_BIN` 指定），并已完成登录或配置好 `$CODEX_HOME` 下的外置 profile。
 
 ## 安装方式

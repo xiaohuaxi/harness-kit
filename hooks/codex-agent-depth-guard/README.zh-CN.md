@@ -2,7 +2,7 @@
 
 # codex-agent-depth-guard
 
-面向 **Codex CLI** 多智能体（`multi_agent_v2`）的严格 fail-closed `PreToolUse` 深度守卫钩子。单文件脚本，兼容 Python 3.8+，纯标准库实现，零第三方依赖。
+面向 **Codex CLI** 多智能体（`multi_agent_v2`）的严格 fail-closed `PreToolUse` 深度守卫钩子。单文件脚本，兼容 Python 3.9+，纯标准库实现，零第三方依赖。
 
 ## 为什么需要它
 
@@ -36,7 +36,7 @@ depth 0  (root 主会话)       ──▶ 允许 spawn_agent（创建 depth 1 <=
 
 ## 快速安装
 
-依赖：Python 3.8+（纯标准库）与支持 `PreToolUse` hooks 的 Codex CLI。
+依赖：Python 3.9+（纯标准库）与支持 `PreToolUse` hooks 的 Codex CLI。
 
 1. 复制脚本到 Codex hooks 目录（`${CODEX_HOME:-$HOME/.codex}/hooks`）并赋予可执行权限：
 

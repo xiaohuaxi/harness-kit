@@ -2,7 +2,7 @@
 
 # agy-run
 
-通过本地 **Antigravity CLI（`agy`）** 的 `agy acp` 协议执行、续跑与中途纠偏有界 Gemini agent 任务。纯 Python 3.8+ 标准库实现，零第三方依赖。
+通过本地 **Antigravity CLI（`agy`）** 的 `agy acp` 协议执行、续跑与中途纠偏有界 Gemini agent 任务。纯 Python 3.9+ 标准库实现，零第三方依赖。
 
 ## 核心能力
 
@@ -17,7 +17,7 @@
 ## 前提要求与平台支持
 
 - **操作系统**：仅支持 POSIX 平台（**macOS**、**Linux**、**WSL2**）。不支持原生 Windows（依赖 `fcntl.flock`、Unix domain socket 与 POSIX 进程组）。
-- **运行环境**：Python 3.8+（仅标准库）以及已登录的 `agy` CLI。
+- **运行环境**：Python 3.9+（仅标准库）以及已登录的 `agy` CLI。
   - 可执行文件查找顺序：`AGY_BIN` → `PATH` → `~/.local/bin/agy` → `/usr/local/bin/agy` → `/opt/homebrew/bin/agy`。
   - 代理桥接：若未设置 `HTTP_PROXY` / `HTTPS_PROXY` 而设置了 `ALL_PROXY` / `all_proxy`，脚本会自动桥接到 `HTTP_PROXY` 与 `HTTPS_PROXY`（解决 WSL2 下 Go `net/http` 忽略 `ALL_PROXY` 的问题）。
 - **沙箱实证范围说明**：

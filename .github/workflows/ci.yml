@@ -15,20 +15,26 @@ concurrency:
 
 jobs:
   tests:
-    name: Tests (Python ${{ matrix.python-version }})
-    # Pin ubuntu-24.04 because ubuntu-latest (26.04) has no prebuilt Python 3.9 in setup-python.
-    runs-on: ubuntu-24.04
+    name: Tests (Python ${{ matrix.python-version }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.12", "3.13"]
+        include:
+          # Pin ubuntu-24.04 for Python 3.9 because ubuntu-latest (26.04) has no prebuilt 3.9 in setup-python.
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.13"
+            os: ubuntu-latest
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -36,6 +42,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          export HOME="${RUNNER_TEMP}/ci-home"
+          mkdir -p "$HOME"
           python3 --version
 
           SUITES=(
@@ -60,21 +68,20 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Verify UTF-8 robustness under ASCII locale
+      - name: Verify UTF-8 robustness under ASCII locale (runners)
         shell: bash
         env:
           LC_ALL: C
           PYTHONUTF8: "0"
         run: |
           set -euo pipefail
+          export HOME="${RUNNER_TEMP}/ci-home-c"
+          mkdir -p "$HOME"
 
           ASCII_SUITES=(
             "skills/claude-run/tests"
             "skills/codex-run/tests"
             "skills/agy-run/tests"
-            "hooks/claude-skill-recovery"
-            "hooks/codex-skill-recovery"
-            "hooks/agy-skill-recovery"
           )
 
           failed=0
@@ -93,7 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 

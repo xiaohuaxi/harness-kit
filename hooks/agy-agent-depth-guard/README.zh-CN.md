@@ -2,7 +2,7 @@
 
 # agy-agent-depth-guard
 
-面向 **Antigravity CLI（`agy`）** 子代理委派（`invoke_subagent`）的严格 fail-closed `PreToolUse` 深度守卫钩子。单文件脚本，兼容 Python 3.8+，纯标准库实现，零第三方依赖。
+面向 **Antigravity CLI（`agy`）** 子代理委派（`invoke_subagent`）的严格 fail-closed `PreToolUse` 深度守卫钩子。单文件脚本，兼容 Python 3.9+，纯标准库实现，零第三方依赖。
 
 > **支持范围**：已验证支持 **Antigravity CLI（`agy`）** 的 `brain/<conversationId>/.system_generated/` 会话目录布局。不静默兼容 Antigravity IDE 或 Antigravity 2.0 等其他布局；显式传入无法识别的非 CLI 路径时直接按 fail-closed 拒绝。
 
@@ -39,7 +39,7 @@ depth 0  (root 主会话)              ──▶ 允许 invoke_subagent（创建
 
 ## 快速安装
 
-依赖：Python 3.8+（纯标准库）与支持 `PreToolUse` hooks 的 Antigravity CLI（`agy`）。
+依赖：Python 3.9+（纯标准库）与支持 `PreToolUse` hooks 的 Antigravity CLI（`agy`）。
 
 1. 复制脚本到 agy hooks 目录并赋予可执行权限：
 

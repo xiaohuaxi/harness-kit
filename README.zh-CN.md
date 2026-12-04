@@ -47,13 +47,13 @@ Antigravity 与 Codex 的周额度窗口在到期或官方重置后，需要发�
 ```bash
 mkdir -p ~/.local/bin
 
-# Antigravity（要求 Python 3.8+ 与已登录的 agy >= 1.5.8）
+# Antigravity（要求 Python 3.9+ 与已登录的 agy >= 1.5.8）
 cp tools/agy-quota-wakeup/agy-quota-wakeup ~/.local/bin/
 chmod +x ~/.local/bin/agy-quota-wakeup
 ~/.local/bin/agy-quota-wakeup install
 ~/.local/bin/agy-quota-wakeup status
 
-# Codex CLI（要求 Python 3.8+ 与已登录的 codex >= 0.158.0）
+# Codex CLI（要求 Python 3.9+ 与已登录的 codex >= 0.158.0）
 cp tools/codex-quota-wakeup/codex-quota-wakeup ~/.local/bin/
 chmod +x ~/.local/bin/codex-quota-wakeup
 ~/.local/bin/codex-quota-wakeup install
@@ -66,7 +66,7 @@ chmod +x ~/.local/bin/codex-quota-wakeup
 
 ### 2. 安装 Antigravity 状态栏（`tools/agy-statusline`）
 
-复制脚本（要求 Bash 3.2+ 与 Python 3.7+，`git` 可选），并在 `~/.gemini/antigravity-cli/settings.json` 中启用 `statusLine`：
+复制脚本（要求 Bash 3.2+ 与 Python 3.9+，`git` 可选），并在 `~/.gemini/antigravity-cli/settings.json` 中启用 `statusLine`：
 
 ```bash
 mkdir -p ~/.gemini/antigravity-cli
@@ -88,7 +88,7 @@ chmod +x ~/.gemini/antigravity-cli/agy-statusline
 
 ### 3. 安装 Claude Code 状态栏（`tools/claude-statusline`）
 
-复制脚本（要求 Bash 3.2+ 与 Python 3.7+，`git` 可选）到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`，并在 `~/.claude/settings.json`（或 `${CLAUDE_CONFIG_DIR}/settings.json`）中启用 `statusLine`：
+复制脚本（要求 Bash 3.2+ 与 Python 3.9+，`git` 可选）到 `${CLAUDE_CONFIG_DIR:-$HOME/.claude}`，并在 `~/.claude/settings.json`（或 `${CLAUDE_CONFIG_DIR}/settings.json`）中启用 `statusLine`：
 
 ```bash
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -110,7 +110,7 @@ chmod +x "$CLAUDE_DIR/claude-statusline"
 
 ### 4. 安装 Antigravity 子代理深度守卫钩子（`hooks/agy-agent-depth-guard`）
 
-复制钩子脚本（要求 Python 3.8+ 与支持 `PreToolUse` hooks 的 Antigravity CLI `agy`），并在 `~/.gemini/config/hooks.json` 中注册：
+复制钩子脚本（要求 Python 3.9+ 与支持 `PreToolUse` hooks 的 Antigravity CLI `agy`），并在 `~/.gemini/config/hooks.json` 中注册：
 
 ```bash
 mkdir -p ~/.gemini/config/hooks
@@ -140,7 +140,7 @@ chmod +x ~/.gemini/config/hooks/agy-agent-depth-guard.py
 
 ### 5. 安装 Antigravity 压缩后 Skill 恢复钩子（`hooks/agy-skill-recovery`）
 
-复制钩子脚本（要求 Python 3.8+ 与支持 `PreInvocation`、`PreToolUse` hooks 的 Antigravity CLI `agy`），并在 `~/.gemini/config/hooks.json` 中同时注册两个钩子：
+复制钩子脚本（要求 Python 3.9+ 与支持 `PreInvocation`、`PreToolUse` hooks 的 Antigravity CLI `agy`），并在 `~/.gemini/config/hooks.json` 中同时注册两个钩子：
 
 ```bash
 mkdir -p ~/.gemini/config/hooks
@@ -176,7 +176,7 @@ chmod +x ~/.gemini/config/hooks/agy-skill-recovery.py
 
 ### 6. 安装 Claude Code 压缩后 Skill 恢复钩子（`hooks/claude-skill-recovery`）
 
-复制钩子脚本（要求 Python 3.8+ 与支持 `SessionStart` hooks 的 Claude Code），并在 `~/.claude/settings.json` 的 `hooks.SessionStart` 数组中追加注册：
+复制钩子脚本（要求 Python 3.9+ 与支持 `SessionStart` hooks 的 Claude Code），并在 `~/.claude/settings.json` 的 `hooks.SessionStart` 数组中追加注册：
 
 ```bash
 mkdir -p ~/.claude/hooks
@@ -208,7 +208,7 @@ chmod +x ~/.claude/hooks/claude-skill-recovery.py
 
 ### 7. 安装 Codex 多智能体深度守卫钩子（`hooks/codex-agent-depth-guard`）
 
-复制钩子脚本（要求 Python 3.8+ 与支持 `PreToolUse` hooks 的 Codex CLI），并在 `${CODEX_HOME:-$HOME/.codex}/config.toml`（默认 `~/.codex/config.toml`）中挂载：
+复制钩子脚本（要求 Python 3.9+ 与支持 `PreToolUse` hooks 的 Codex CLI），并在 `${CODEX_HOME:-$HOME/.codex}/config.toml`（默认 `~/.codex/config.toml`）中挂载：
 
 ```bash
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
@@ -236,7 +236,7 @@ timeout = 10
 
 ### 8. 安装 Codex 压缩后 Skill 恢复钩子（`hooks/codex-skill-recovery`）
 
-复制钩子脚本（要求 Python 3.8+ 与支持 `SessionStart` hooks 的 Codex CLI），并在 `${CODEX_HOME:-$HOME/.codex}/config.toml`（默认 `~/.codex/config.toml`；或改用 `hooks.json`，同一配置层二选一）中挂载：
+复制钩子脚本（要求 Python 3.9+ 与支持 `SessionStart` hooks 的 Codex CLI），并在 `${CODEX_HOME:-$HOME/.codex}/config.toml`（默认 `~/.codex/config.toml`；或改用 `hooks.json`，同一配置层二选一）中挂载：
 
 ```bash
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
@@ -259,7 +259,7 @@ statusMessage = "codex-skill-recovery: let model recover skills after compaction
 
 ### 9. 安装跨端执行 Skill（`skills/agy-run`、`skills/claude-run`、`skills/codex-run`）
 
-三个 Skill 均要求 POSIX 平台（macOS、Linux 或 WSL2）、Python 3.8+ 及对应的本地 CLI（`agy` / `claude` / `codex`）。将各自目录复制或软链到目标宿主的 skill 目录：
+三个 Skill 均要求 POSIX 平台（macOS、Linux 或 WSL2）、Python 3.9+ 及对应的本地 CLI（`agy` / `claude` / `codex`）。将各自目录复制或软链到目标宿主的 skill 目录：
 
 | 宿主 | Skill 目录 |
 | --- | --- |

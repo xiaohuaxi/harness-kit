@@ -4,7 +4,7 @@
 
 AI-native post-compaction skill recovery for **Antigravity CLI (`agy`)**. When `/compact` or mid-turn auto-compaction evicts loaded skill bodies from context, this fail-open `PreInvocation` + `PreToolUse` hook presents a compact candidate list—along with post-compaction context usage and skill sizes—so the active model autonomously decides which skills to reload and which to drop.
 
-Single-file script, Python 3.8+ standard library only, zero external dependencies, zero sidecar state files.
+Single-file script, Python 3.9+ standard library only, zero external dependencies, zero sidecar state files.
 
 ## Why It Exists
 
@@ -17,7 +17,7 @@ Single-file script, Python 3.8+ standard library only, zero external dependencie
 
 ## Quick Install
 
-Requirements: **Antigravity CLI (`agy`)** with `PreInvocation` and `PreToolUse` hook support (verified on `agy 1.5.20`) and **Python 3.8+** (standard library only).
+Requirements: **Antigravity CLI (`agy`)** with `PreInvocation` and `PreToolUse` hook support (verified on `agy 1.5.20`) and **Python 3.9+** (standard library only).
 
 1. Copy the script into your `agy` hooks directory and make it executable:
 
@@ -107,6 +107,6 @@ printf '{"hookEventName":"PreToolUse"}' | python3 ~/.gemini/config/hooks/agy-ski
 # Expected: {"decision": "allow"} (exit 0)
 ```
 
-- **Hook never triggers after compaction**: Confirm `~/.gemini/config/hooks/agy-skill-recovery.py` exists and is executable (`chmod +x`), `python3 --version` is 3.8+, and `~/.gemini/config/hooks.json` is valid JSON with `PreInvocation` as a flat array and `PreToolUse` wrapped in `{"matcher": "*", "hooks": [...]}`.
+- **Hook never triggers after compaction**: Confirm `~/.gemini/config/hooks/agy-skill-recovery.py` exists and is executable (`chmod +x`), `python3 --version` is 3.9+, and `~/.gemini/config/hooks.json` is valid JSON with `PreInvocation` as a flat array and `PreToolUse` wrapped in `{"matcher": "*", "hooks": [...]}`.
 - **A previously used skill is missing from the candidate list**: Verify the skill still exists on disk under a discovered skill directory (or an enabled plugin), was not already re-invoked or successfully `read_file`-loaded after the latest `CHECKPOINT`, and—for `origin: auto`—that its `read_file` call completed successfully rather than failing or being denied.
 - **One tool batch was denied immediately after auto-compaction**: This is expected from the one-shot `PreToolUse` gate so `PreInvocation` can inject skill recovery before tools execute. The model immediately receives the candidate list on the next step, and subsequent tool calls proceed normally.

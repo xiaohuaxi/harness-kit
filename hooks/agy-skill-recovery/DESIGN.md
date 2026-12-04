@@ -1,6 +1,6 @@
 # agy-skill-recovery 架构与协议设计
 
-> 本文面向维护与扩展 `agy-skill-recovery` 的开发者与 Agent，完整说明 AI Native 恢复理念、双钩子生命周期、`/rewind` 活跃分支重建、多轮压缩状态机、`v1` 永久协议契约与已知边界。目标运行环境为 **Antigravity CLI（`agy`）**（基于 `agy 1.5.20` 实测验证），单文件 Python 3.8+ 纯标准库实现，无外部依赖、无外置状态文件、无旁路 LLM 调用。
+> 本文面向维护与扩展 `agy-skill-recovery` 的开发者与 Agent，完整说明 AI Native 恢复理念、双钩子生命周期、`/rewind` 活跃分支重建、多轮压缩状态机、`v1` 永久协议契约与已知边界。目标运行环境为 **Antigravity CLI（`agy`）**（基于 `agy 1.5.20` 实测验证），单文件 Python 3.9+ 纯标准库实现，无外部依赖、无外置状态文件、无旁路 LLM 调用。
 
 ---
 

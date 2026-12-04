@@ -2,7 +2,7 @@
 
 # agy-agent-depth-guard
 
-Fail-closed `PreToolUse` depth guard hook for **Antigravity CLI (`agy`)** subagent delegation (`invoke_subagent`). Single-file script, Python 3.8+ standard library only, zero external dependencies.
+Fail-closed `PreToolUse` depth guard hook for **Antigravity CLI (`agy`)** subagent delegation (`invoke_subagent`). Single-file script, Python 3.9+ standard library only, zero external dependencies.
 
 > **Supported scope**: Verified against **Antigravity CLI (`agy`)** using the `brain/<conversationId>/.system_generated/` session layout. Other layouts (such as Antigravity IDE or Antigravity 2.0) are not silently mapped to CLI defaults; unrecognized explicit paths fail closed.
 
@@ -39,7 +39,7 @@ In general, `AGY_MAX_AGENT_DEPTH = N` allows agent depths `0 .. N` (`N + 1` leve
 
 ## Quick Install
 
-Requirements: Python 3.8+ (standard library only) and Antigravity CLI (`agy`) with `PreToolUse` hook support.
+Requirements: Python 3.9+ (standard library only) and Antigravity CLI (`agy`) with `PreToolUse` hook support.
 
 1. Copy the script into your agy hooks directory and make it executable:
 

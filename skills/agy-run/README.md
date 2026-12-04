@@ -2,7 +2,7 @@
 
 # agy-run
 
-Run, resume, or live-steer bounded Gemini agent tasks through local **Antigravity CLI (`agy`)** over `agy acp`. Pure Python 3.8+ standard library with zero third-party dependencies.
+Run, resume, or live-steer bounded Gemini agent tasks through local **Antigravity CLI (`agy`)** over `agy acp`. Pure Python 3.9+ standard library with zero third-party dependencies.
 
 ## What It Does
 
@@ -17,7 +17,7 @@ Run, resume, or live-steer bounded Gemini agent tasks through local **Antigravit
 ## Prerequisites & Platform Support
 
 - **Operating System**: POSIX hosts only (**macOS**, **Linux**, and **WSL2**). Native Windows is not supported (relies on `fcntl.flock`, Unix domain sockets, and POSIX process groups).
-- **Runtime**: Python 3.8+ (standard library only) and a logged-in `agy` CLI.
+- **Runtime**: Python 3.9+ (standard library only) and a logged-in `agy` CLI.
   - Binary discovery order: `AGY_BIN` → `PATH` → `~/.local/bin/agy` → `/usr/local/bin/agy` → `/opt/homebrew/bin/agy`.
   - Proxy bridging: if `HTTP_PROXY` / `HTTPS_PROXY` are unset while `ALL_PROXY` / `all_proxy` is set, `agy-run` bridges `ALL_PROXY` to `HTTP_PROXY` and `HTTPS_PROXY` (avoiding Go `net/http` ignoring `ALL_PROXY` on WSL2).
 - **Sandbox verification scope**:

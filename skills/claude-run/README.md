@@ -2,7 +2,7 @@
 
 # claude-run
 
-A cross-agent skill and Python CLI runner that drives local `claude -p` over bidirectional `stream-json` for bounded Claude Code tasks, supporting three-tier sandbox isolation, session `--resume`, live mid-turn `--steer`, background task draining, declarative external profiles, and `--list-models` discovery. Pure Python 3.8+ standard library with zero third-party dependencies.
+A cross-agent skill and Python CLI runner that drives local `claude -p` over bidirectional `stream-json` for bounded Claude Code tasks, supporting three-tier sandbox isolation, session `--resume`, live mid-turn `--steer`, background task draining, declarative external profiles, and `--list-models` discovery. Pure Python 3.9+ standard library with zero third-party dependencies.
 
 ## Key Features
 
@@ -18,7 +18,7 @@ A cross-agent skill and Python CLI runner that drives local `claude -p` over bid
 ## Requirements & Platform Support
 
 - **Operating System**: POSIX hosts only (**macOS**, **Linux**, and **WSL2**). Native Windows is not supported (`AF_UNIX`, `fcntl.flock`, and POSIX process-group signals are required).
-- **Python**: Python 3.8+ (standard library only, zero external packages).
+- **Python**: Python 3.9+ (standard library only, zero external packages).
 - **Claude Code CLI**: Local `claude` binary authenticated via OAuth or configured with an external profile.
   - Binary discovery order: `CLAUDE_BIN` → `PATH` → `~/.local/bin/claude` → `/usr/local/bin/claude` → `/opt/homebrew/bin/claude`.
   - Proxy bridging: if `HTTP_PROXY` / `HTTPS_PROXY` are unset while `ALL_PROXY` / `all_proxy` is set, `claude-run` bridges `ALL_PROXY` automatically.

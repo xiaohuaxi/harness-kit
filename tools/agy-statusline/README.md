@@ -2,7 +2,7 @@
 
 # agy-statusline
 
-A soft 256-color, 7-segment `statusLine` command for **Antigravity CLI (`agy`)**. Single-file script using Bash (3.2+) and Python 3.7+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
+A soft 256-color, 7-segment `statusLine` command for **Antigravity CLI (`agy`)**. Single-file script using Bash (3.2+) and Python 3.9+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
 
 ## Output Example
 
@@ -25,11 +25,11 @@ Segments (omitted automatically when absent):
 - **Transcript `CHECKPOINT` Fallback**: `agy`'s status payload may provide a `transcript_path` without the `-cli` suffix (pointing to `~/.gemini/antigravity/brain/...` instead of `~/.gemini/antigravity-cli/brain/...`). When the reported path does not exist, the script falls back to `${AGY_STATUSLINE_STATE_DIR}/brain/<conversation_id>/.system_generated/logs/transcript.jsonl` to keep the `⛁` compact counter accurate.
 - **Quota Cache Persistence**: Some status ticks omit the `quota` payload. Whenever a non-empty `quota` object arrives, it is saved atomically to `quota-cache.json` (same-directory temp file + `os.replace`) and reused on subsequent quota-less ticks so the quota segment never flickers away.
 - **Soft 256-Color Hierarchy**: Uses muted 256-color tones (gray labels, bold blue cwd, muted cyan model, sage green effort, deep amber percentages) for clear visual scanning without harsh ANSI brightness.
-- **Zero External Dependencies**: Runs out of the box on stock macOS Bash 3.2, Linux/WSL2 Bash 5.x, and Python 3.7+ standard library (`git` is optional).
+- **Zero External Dependencies**: Runs out of the box on stock macOS Bash 3.2, Linux/WSL2 Bash 5.x, and Python 3.9+ standard library (`git` is optional).
 
 ## Quick Install
 
-Requirements: Bash 3.2+, Python 3.7+ (standard library only), and optional `git`. Works identically on macOS, Linux, and WSL2.
+Requirements: Bash 3.2+, Python 3.9+ (standard library only), and optional `git`. Works identically on macOS, Linux, and WSL2.
 
 1. Copy the script to `~/.gemini/antigravity-cli/agy-statusline` and make it executable:
 

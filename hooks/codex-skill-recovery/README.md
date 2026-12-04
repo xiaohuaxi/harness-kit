@@ -4,7 +4,7 @@
 
 AI-native post-compaction skill recovery for **Codex CLI**. When manual `/compact` or automatic compaction evicts loaded skill bodies from context, this fail-open single `SessionStart` hook surfaces a compact candidate list—along with optional post-compaction context usage and each skill's size—so the active model autonomously decides which skills to reload and which to drop.
 
-Single-file script, Python 3.8+ standard library only, zero external dependencies, zero sidecar state files, zero sidecar LLM calls.
+Single-file script, Python 3.9+ standard library only, zero external dependencies, zero sidecar state files, zero sidecar LLM calls.
 
 ## Why It Exists
 
@@ -23,11 +23,11 @@ Single-file script, Python 3.8+ standard library only, zero external dependencie
   - Follows `history_base` chains to stay accurate across `thread/revert` and referenced forks.
   - Checks `compacted.payload.replacement_history` to skip skills that already survived in a background compaction's live suffix.
   - Enforces a built-in **2,200-token hard output budget** (with graceful degradation) so Codex's 2,500-token `output_spill` never truncates or corrupts the protocol header.
-- **Zero dependencies & fail-open**: Python 3.8+ standard library only, no sidecar state files, no auxiliary LLM calls; reads raw UTF-8 bytes, emits strictly ASCII JSON, and always exits `0` with `{}` on any unexpected input or error.
+- **Zero dependencies & fail-open**: Python 3.9+ standard library only, no sidecar state files, no auxiliary LLM calls; reads raw UTF-8 bytes, emits strictly ASCII JSON, and always exits `0` with `{}` on any unexpected input or error.
 
 ## Quick Install
 
-Requirements: **Codex CLI** with `SessionStart` hook support (verified on `codex-cli 0.172.0`, where hooks are enabled by default) and **Python 3.8+** (standard library only).
+Requirements: **Codex CLI** with `SessionStart` hook support (verified on `codex-cli 0.172.0`, where hooks are enabled by default) and **Python 3.9+** (standard library only).
 
 ### 1. Install the script
 
@@ -120,7 +120,7 @@ Common troubleshooting checks:
 
 - **Hook never fires after compaction**:
   - Verify Hook Trust has been approved in Codex TUI's startup prompt or `/hooks` (or pass `--dangerously-bypass-hook-trust` in non-interactive runs).
-  - Verify `"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"` exists, has execute permission (`chmod +x`), and `python3 --version` is 3.8+.
+  - Verify `"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"` exists, has execute permission (`chmod +x`), and `python3 --version` is 3.9+.
   - Confirm `matcher` is `"compact|resume"` under `SessionStart`.
 - **Startup error about loading hooks from both `config.toml` and `hooks.json`**: Keep all user-level hooks in only one of `~/.codex/config.toml` or `~/.codex/hooks.json`, and remove hooks from the other file.
 - **A previously used skill is missing from the candidate list**: Check that the `SKILL.md` file still exists on disk, was not already preserved in `replacement_history` or reloaded after the latest compaction, and—for `origin: auto`—was read with a recognized read-only command that exited `0`.
@@ -128,7 +128,7 @@ Common troubleshooting checks:
 ## Known Boundaries
 
 - **Root sessions only (no subagent compaction)**: In Codex `0.172.0`, subagent compaction skips `SessionStart(compact)` and `SubagentStart`, while `PostCompact` cannot inject `additionalContext`. Covering subagents would require a global `PreToolUse` hook on every Root tool call plus role filtering for inherited skills; v1 therefore intentionally targets Root sessions only.
-- **Cold `.jsonl.zst` ancestors in `history_base`**: To stay dependency-free on Python 3.8+, `history_base` traversal reads plain `.jsonl` files only. If a referenced ancestor rollout has already been compressed to `.jsonl.zst`, traversal stops gracefully and recovers from locally readable records without error.
+- **Cold `.jsonl.zst` ancestors in `history_base`**: To stay dependency-free on Python 3.9+, `history_base` traversal reads plain `.jsonl` files only. If a referenced ancestor rollout has already been compressed to `.jsonl.zst`, traversal stops gracefully and recovers from locally readable records without error.
 - **Dynamically constructed or obfuscated shell reads**: Structured `parsed_cmd` reads and direct read-only shell commands (`cat`, `sed`, `head`, `tail`, `bat`, `nl`, `awk`, `less`, `more`) targeting `SKILL.md` are tracked accurately, but reads hidden inside wrapper scripts or dynamically computed paths cannot be statically inferred.
 - **Deleted, uninstalled, or remote/cloud-only skills**: Candidates resolve strictly against local `SKILL.md` files on disk (standard project/user/system/admin locations plus local roots listed in `world_state`). Deleted local skills are silently skipped, and remote cloud-only skills are out of discovery scope.
 - **Skills disabled in `config.toml` that remain on disk**: The hook does not parse `[[skills.config]]` disable entries in `config.toml`. If a disabled skill's `SKILL.md` was manually inspected via shell and surfaces as `origin: auto`, the recovery prompt instructs the model to drop non-active `origin: auto` candidates directly.

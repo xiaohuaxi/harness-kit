@@ -8,7 +8,7 @@ A self-contained, zero-dependency skill and Bash utility that moves a project's 
 
 - **OS**: POSIX (macOS, Linux, or WSL2).
 - **Shell**: Bash 3.2+ (tested on macOS `/bin/bash` 3.2.57 and Ubuntu `bash` 5.1.16), zero external runtime dependencies beyond standard POSIX utilities (`git`/`svn` optional).
-- **Tests**: Python 3.8+ standard library only (no third-party packages).
+- **Tests**: Python 3.9+ standard library only (no third-party packages).
 
 ## Comparing with Native `autoMemoryDirectory` and `CLAUDE_CODE_PROJECT_DIR_NAME`
 

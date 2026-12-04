@@ -2,7 +2,7 @@
 
 # claude-statusline
 
-**Claude Code** 的柔和 256 色 7 段状态栏命令脚本。单文件实现，仅依赖 Bash（3.2+）与 Python 3.7+ 标准库，零第三方依赖，支持 macOS、Linux 与 WSL2。
+**Claude Code** 的柔和 256 色 7 段状态栏命令脚本。单文件实现，仅依赖 Bash（3.2+）与 Python 3.9+ 标准库，零第三方依赖，支持 macOS、Linux 与 WSL2。
 
 ## 状态栏输出示例
 
@@ -25,7 +25,7 @@
 - **柔和 256 色层次配色**：使用低饱和 256 色（灰阶标签、粗蓝路径、雾青模型、雾绿 effort、深琥珀百分比），兼顾清晰辨识与耐看度。
 - **稳健的 Claude Code Schema 兼容与安全防护**：对顶层与所有嵌套字段做严格类型守卫，避免误删 `(1M context)`，兼容缺段与异常输入，并通过单引号转义 + `%s` 格式化杜绝 shell 注入。
 - **可选配额变更历史日志**：默认关闭不写盘；按需开启 `CLAUDE_STATUSLINE_QUOTA_LOG` 后仅在配额或重置时间变化时追加 JSONL 记录，写盘异常静默兜底不影响渲染。
-- **零第三方依赖与跨平台兼容**：开箱即用于 macOS 原生 Bash 3.2、Linux/WSL2 Bash 5.x 与 Python 3.7+ 标准库（`git` 可选）。
+- **零第三方依赖与跨平台兼容**：开箱即用于 macOS 原生 Bash 3.2、Linux/WSL2 Bash 5.x 与 Python 3.9+ 标准库（`git` 可选）。
 
 ## 账号与后端说明
 
@@ -35,7 +35,7 @@
 
 ## 快速安装
 
-依赖：Bash 3.2+、Python 3.7+（仅标准库），以及可选的 `git`。macOS、Linux 与 WSL2 通用。
+依赖：Bash 3.2+、Python 3.9+（仅标准库），以及可选的 `git`。macOS、Linux 与 WSL2 通用。
 
 1. 复制脚本到 Claude 配置目录（`${CLAUDE_CONFIG_DIR:-$HOME/.claude}`）并赋予可执行权限：
 

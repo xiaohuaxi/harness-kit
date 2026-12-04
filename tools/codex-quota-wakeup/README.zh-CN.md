@@ -2,7 +2,7 @@
 
 # codex-quota-wakeup
 
-Codex CLI（ChatGPT 订阅）周额度重置自动检测与最小 Agent 唤醒工具。单文件脚本，兼容 Python 3.8+，零第三方依赖，支持 macOS 与 Linux / WSL2 / 远程 SSH 服务器。
+Codex CLI（ChatGPT 订阅）周额度重置自动检测与最小 Agent 唤醒工具。单文件脚本，兼容 Python 3.9+，零第三方依赖，支持 macOS 与 Linux / WSL2 / 远程 SSH 服务器。
 
 ## 背景
 
@@ -27,7 +27,7 @@ Codex 订阅的周额度窗口（`~10080` 分钟 / 7 天，兼容 `plus` / `pro`
 
 ## 快速安装
 
-依赖：Python 3.8+（纯标准库）与已通过 `codex login` 登录 ChatGPT 订阅账号的 `codex` CLI（`>= 0.158.0`）。
+依赖：Python 3.9+（纯标准库）与已通过 `codex login` 登录 ChatGPT 订阅账号的 `codex` CLI（`>= 0.158.0`）。
 
 ```bash
 chmod +x codex-quota-wakeup

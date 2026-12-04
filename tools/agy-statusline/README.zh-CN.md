@@ -2,7 +2,7 @@
 
 # agy-statusline
 
-**Antigravity CLI（`agy`）** 的柔和 256 色 7 段状态栏命令脚本。单文件实现，仅依赖 Bash（3.2+）与 Python 3.7+ 标准库，零第三方依赖，支持 macOS、Linux 与 WSL2。
+**Antigravity CLI（`agy`）** 的柔和 256 色 7 段状态栏命令脚本。单文件实现，仅依赖 Bash（3.2+）与 Python 3.9+ 标准库，零第三方依赖，支持 macOS、Linux 与 WSL2。
 
 ## 状态栏输出示例
 
@@ -25,11 +25,11 @@
 - **Transcript `CHECKPOINT` 兜底统计**：`agy` 输出的状态数据里，`transcript_path` 可能漏掉 `-cli` 后缀（指向 `~/.gemini/antigravity/brain/...` 而非 `~/.gemini/antigravity-cli/brain/...`）。当该路径不存在时，脚本自动按 `conversation_id` 回退读取 `${AGY_STATUSLINE_STATE_DIR}/brain/<cid>/.system_generated/logs/transcript.jsonl`，保证 `⛁` 压缩计数准确。
 - **Quota 本地缓存保活**：部分刷新事件不携带 `quota` 字段；脚本在收到非空 `quota` 时通过同目录临时文件 + `os.replace` 原子写入 `quota-cache.json`，并在后续空 `quota` 事件中回退读取缓存，避免配额段闪烁消失。
 - **柔和 256 色层次配色**：使用低饱和 256 色（灰阶标签、粗蓝路径、雾青模型、雾绿 effort、深琥珀百分比），兼顾可读性与耐看度。
-- **零第三方依赖与跨平台兼容**：兼容 macOS 原生 Bash 3.2、Linux/WSL2 Bash 5.x 与 Python 3.7+ 标准库（`git` 可选）。
+- **零第三方依赖与跨平台兼容**：兼容 macOS 原生 Bash 3.2、Linux/WSL2 Bash 5.x 与 Python 3.9+ 标准库（`git` 可选）。
 
 ## 快速安装
 
-依赖：Bash 3.2+、Python 3.7+（仅标准库），以及可选的 `git`。macOS、Linux 与 WSL2 通用。
+依赖：Bash 3.2+、Python 3.9+（仅标准库），以及可选的 `git`。macOS、Linux 与 WSL2 通用。
 
 1. 复制脚本到 `~/.gemini/antigravity-cli/agy-statusline` 并赋予可执行权限：
 

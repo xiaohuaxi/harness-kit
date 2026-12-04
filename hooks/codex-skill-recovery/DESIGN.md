@@ -1,6 +1,6 @@
 # codex-skill-recovery 架构与协议设计
 
-> 本文面向维护与扩展 `codex-skill-recovery` 的开发者与 Agent，完整说明 AI Native 恢复理念、单钩子生命周期（`SessionStart`）、基于物理历史基底（`history_base`）的无状态 Rollout 扫描、多轮压缩状态机、`v1` 永久协议契约与已知边界。目标运行环境为 **Codex CLI**（基于 `codex-cli 0.172.0` 源码与真机实测验证），单文件 Python 3.8+ 纯标准库实现，无外部依赖、无外置状态文件、无旁路 LLM 调用。
+> 本文面向维护与扩展 `codex-skill-recovery` 的开发者与 Agent，完整说明 AI Native 恢复理念、单钩子生命周期（`SessionStart`）、基于物理历史基底（`history_base`）的无状态 Rollout 扫描、多轮压缩状态机、`v1` 永久协议契约与已知边界。目标运行环境为 **Codex CLI**（基于 `codex-cli 0.172.0` 源码与真机实测验证），单文件 Python 3.9+ 纯标准库实现，无外部依赖、无外置状态文件、无旁路 LLM 调用。
 
 ---
 
@@ -274,7 +274,7 @@ Candidate skills active before compaction:
 ### 7.2 诚实边界（已确认范围外）
 
 1. **首版仅覆盖 Root 主会话，不覆盖 Subagent 压缩**：Codex `0.172.0` 源码在 `hook_runtime.rs` 中仅于 `Startup | Fork` 触发 `SubagentStart`，压缩时跳过 `SessionStart(compact)` 与 `SubagentStart`；而 `PostCompact` 不支持 `additionalContext`。若兜底 Subagent，必须引入全局 `PreToolUse`（因 matcher 无法按 subagent 过滤，所有 Root 工具调用均需启动一次 hook 进程再按 `agent_id` 早退）并对同帧并发工具做整批 `deny`，同时还须剔除 `fork_turns="all"` 继承的父级编排 skill 防止角色污染，复杂度与收益失衡，故首版明确限定覆盖 Root 主会话。
-2. **`history_base` 指向已压缩的冷父文件 `.jsonl.zst`**：为保持 Python 3.8+ 零外部依赖，仅追溯明文 `.jsonl` 物理基底；若引用的冷基底已被后台压缩为 `.jsonl.zst`，将优雅停止向上追溯、仅基于可确认的本地记录运行（普通未归档/未压缩的历史及 `Copied` fork 不受影响）。
+2. **`history_base` 指向已压缩的冷父文件 `.jsonl.zst`**：为保持 Python 3.9+ 零外部依赖，仅追溯明文 `.jsonl` 物理基底；若引用的冷基底已被后台压缩为 `.jsonl.zst`，将优雅停止向上追溯、仅基于可确认的本地记录运行（普通未归档/未压缩的历史及 `Copied` fork 不受影响）。
 3. **动态/混淆 shell 命令读取 `SKILL.md`**：Codex 本地 CLI 隐式读取 `SKILL.md` 不在 rollout 中写专用标志，需从 `CommandExecution` / `function_call` 识别；标准直读命令（`cat`/`sed`/`head`/`tail`/`bat`/`nl`/`awk` 等直接带 `SKILL.md` 路径）均可准确识别，但经脚本间接封装或动态拼接路径的读取无法静态还原。
 4. **磁盘文件已删除、云端 skill 或自定义非标准 skill 根**：所有候选严格按本地磁盘已安装 `SKILL.md`（标准目录 + `world_state` 声明的本地根目录）解析，已卸载/删除的 skill 静默跳过；仅存在于云端执行环境的远端 `skills.read` skill 不在本地磁盘发现范围内。
 5. **在配置中禁用但仍存在于磁盘的 skill**：脚本不解析用户 `config.toml` 的 `[[skills.config]]` 禁用表；若某已禁用 skill 仅因用户手动查看其 `SKILL.md` 而作为 `origin: auto` 候选出现，由提示词规则 3 交模型结合上下文直接卸载。

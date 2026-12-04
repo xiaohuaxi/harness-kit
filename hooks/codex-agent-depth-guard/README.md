@@ -2,7 +2,7 @@
 
 # codex-agent-depth-guard
 
-Fail-closed `PreToolUse` depth guard hook for **Codex CLI** multi-agent (`multi_agent_v2`). Single-file script, Python 3.8+ standard library only, zero external dependencies.
+Fail-closed `PreToolUse` depth guard hook for **Codex CLI** multi-agent (`multi_agent_v2`). Single-file script, Python 3.9+ standard library only, zero external dependencies.
 
 ## Why It Exists
 
@@ -36,7 +36,7 @@ In general, `CODEX_MAX_AGENT_DEPTH = N` allows agent depths `0 .. N` (`N + 1` le
 
 ## Quick Install
 
-Requirements: Python 3.8+ (standard library only) and a Codex CLI release supporting `PreToolUse` hooks.
+Requirements: Python 3.9+ (standard library only) and a Codex CLI release supporting `PreToolUse` hooks.
 
 1. Copy the script into your Codex hooks directory (`${CODEX_HOME:-$HOME/.codex}/hooks`) and make it executable:
 

@@ -4,7 +4,7 @@
 
 面向 **Codex CLI** 的 AI Native 压缩后 Skill 恢复钩子。当手动 `/compact` 或自动压缩将已加载的 skill 正文移出上下文后，本脚本通过单个 fail-open 的 `SessionStart` 钩子向当前执行模型呈报精简候选清单、可选的压后上下文水位与各 skill 体积，由模型自主权衡保留重载还是直接卸载。
 
-单文件脚本，兼容 Python 3.8+ 纯标准库，零第三方依赖、零外置状态文件、零旁路 LLM 调用。
+单文件脚本，兼容 Python 3.9+ 纯标准库，零第三方依赖、零外置状态文件、零旁路 LLM 调用。
 
 ## 为什么需要它
 
@@ -23,11 +23,11 @@
   - 基于 `history_base` 链重建物理历史前缀，原生兼容 `thread/revert` 与引用式 fork。
   - 核对 `compacted.payload.replacement_history` 存活项，自动跳过后台前缀压缩中仍留在 live suffix 里的 skill，避免重复重载。
   - 内置 **2,200 tokens 硬预算防护**与分级降级，预留安全余量防止触发 Codex 2,500 tokens `output_spill` 截断而破坏首行协议头。
-- **零依赖、无状态、全链路 Fail-Open**：Python 3.8+ 纯标准库单文件实现，不写外置状态文件、不发旁路 LLM 请求；按原始 UTF-8 字节读 `stdin`、输出单行纯 ASCII JSON，任何异常或非目标事件一律返回 `{}` 并以退出码 `0` 放行。
+- **零依赖、无状态、全链路 Fail-Open**：Python 3.9+ 纯标准库单文件实现，不写外置状态文件、不发旁路 LLM 请求；按原始 UTF-8 字节读 `stdin`、输出单行纯 ASCII JSON，任何异常或非目标事件一律返回 `{}` 并以退出码 `0` 放行。
 
 ## 快速安装与配置
 
-依赖：支持 `SessionStart` hooks 的 **Codex CLI**（已在 `codex-cli 0.172.0` 实测验证，hooks 默认开启）与 **Python 3.8+**（纯标准库）。
+依赖：支持 `SessionStart` hooks 的 **Codex CLI**（已在 `codex-cli 0.172.0` 实测验证，hooks 默认开启）与 **Python 3.9+**（纯标准库）。
 
 ### 1. 安装脚本
 
@@ -120,7 +120,7 @@ printf '{}' | python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py
 
 - **压缩后钩子未触发**：
   - 确认已在 Codex TUI 启动审阅提示或 `/hooks` 面板中确认信任（非交互场景需传 `--dangerously-bypass-hook-trust`）。
-  - 检查 `"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"` 存在且有可执行权限（`chmod +x`），确认 `python3 --version` 为 3.8+。
+  - 检查 `"${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py"` 存在且有可执行权限（`chmod +x`），确认 `python3 --version` 为 3.9+。
   - 核对 `SessionStart` 下的 `matcher` 为 `"compact|resume"`。
 - **启动报错提示同时从 `config.toml` 和 `hooks.json` 加载了 hooks**：请将用户级 hooks 统一收口到 `~/.codex/config.toml` 或 `~/.codex/hooks.json` 其中之一，移除另一处定义。
 - **曾用过的 skill 未出现在候选清单中**：确认该 `SKILL.md` 仍存在于磁盘、未被后台压缩保留在 `replacement_history` 中、在最新压缩后尚未被重新加载，且（针对 `origin: auto`）此前的只读命令退出码为 `0`。
@@ -128,7 +128,7 @@ printf '{}' | python3 "${CODEX_HOME:-$HOME/.codex}/hooks/codex-skill-recovery.py
 ## 已知边界
 
 - **首版仅覆盖 Root 主会话，不含 Subagent 压缩**：Codex `0.172.0` 中 Subagent 压缩会跳过 `SessionStart(compact)` 与 `SubagentStart`，而 `PostCompact` 不支持注入 `additionalContext`。若强行兜底 Subagent，需引入拦截所有 Root 工具调用的全局 `PreToolUse` 并额外过滤父级继承 skill，开销与收益失衡，因此首版明确限定覆盖 Root 主会话。
-- **`history_base` 指向已压缩的冷父文件 `.jsonl.zst`**：为保持 Python 3.8+ 零外部依赖，`history_base` 仅追溯明文 `.jsonl` 基底；若引用的冷父文件已被压缩为 `.jsonl.zst`，脚本会优雅停止继续向上追溯、仅基于当前可读记录运行而不报错。
+- **`history_base` 指向已压缩的冷父文件 `.jsonl.zst`**：为保持 Python 3.9+ 零外部依赖，`history_base` 仅追溯明文 `.jsonl` 基底；若引用的冷父文件已被压缩为 `.jsonl.zst`，脚本会优雅停止继续向上追溯、仅基于当前可读记录运行而不报错。
 - **动态拼接或混淆的 shell 读取命令**：结构化 `parsed_cmd` 读取与常见直接只读命令（`cat`/`sed`/`head`/`tail`/`bat`/`nl`/`awk`/`less`/`more`）均可准确识别，但经包装脚本间接读取或动态拼出路径的命令无法静态还原。
 - **已删除、卸载或云端远端 skill**：候选严格按本地磁盘已安装 `SKILL.md`（标准项目/用户/系统/管理员目录 + `world_state` 声明的本地根目录）解析；本地已删除的 skill 会被静默跳过，仅存在于云端环境的远端 skill 不在本地发现范围内。
 - **在 `config.toml` 中禁用但仍留在磁盘上的 skill**：脚本不解析 `config.toml` 的 `[[skills.config]]` 禁用表；若已禁用 skill 仅因用户通过命令查看过其 `SKILL.md` 而作为 `origin: auto` 出现，恢复提示词会引导模型结合在途任务将其直接卸载。

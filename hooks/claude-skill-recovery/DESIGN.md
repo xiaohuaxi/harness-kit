@@ -1,6 +1,6 @@
 # claude-skill-recovery 架构与协议设计
 
-> 本文面向维护与扩展 `claude-skill-recovery` 的开发者与 Agent，完整说明在 Claude Code 原生重注入机制基础上的 AI Native 压缩后 Skill 治理理念、单钩子生命周期（`SessionStart(compact)`）、Subagent 隔离、树形活跃主链回溯、防伪造提取、Claude Code 独有的双分支多轮压缩状态机、`v1` 永久协议契约、硬字符预算降级、测试矩阵与能力边界。目标运行环境为 **Claude Code**（基于 `2.1.331` / `2.1.335` 实测验证），单文件 Python 3.8+ 纯标准库实现（`+x` 可执行），无外部依赖、无外置状态文件、无旁路 LLM 调用。
+> 本文面向维护与扩展 `claude-skill-recovery` 的开发者与 Agent，完整说明在 Claude Code 原生重注入机制基础上的 AI Native 压缩后 Skill 治理理念、单钩子生命周期（`SessionStart(compact)`）、Subagent 隔离、树形活跃主链回溯、防伪造提取、Claude Code 独有的双分支多轮压缩状态机、`v1` 永久协议契约、硬字符预算降级、测试矩阵与能力边界。目标运行环境为 **Claude Code**（基于 `2.1.331` / `2.1.335` 实测验证），单文件 Python 3.9+ 纯标准库实现（`+x` 可执行），无外部依赖、无外置状态文件、无旁路 LLM 调用。
 
 ---
 
@@ -77,7 +77,7 @@ flowchart TD
 
 ### 2.3 协议契约、编码安全、硬字符预算与 Fail-Open 准则
 
-- **单文件、零依赖、无外置状态**：Python 3.8+ 纯标准库实现，脚本具备可执行权限（`+x`），不读写外部缓存/状态文件，不调用旁路 LLM。
+- **单文件、零依赖、无外置状态**：Python 3.9+ 纯标准库实现，脚本具备可执行权限（`+x`），不读写外部缓存/状态文件，不调用旁路 LLM。
 - **二进制读取 `stdin` 与纯 ASCII JSON 输出**：
   - 入口强制使用 `sys.stdin.buffer.read().decode("utf-8", errors="replace")` 解码，免疫 `LC_ALL=C` 等非 UTF-8 locale 下含中文路径或非 ASCII 文本引起的 `UnicodeDecodeError`；
   - `stdout` 统一使用 `json.dumps(obj, ensure_ascii=True, separators=(",", ":"))` 输出单行合法 ASCII JSON，避免任何 locale 下触发 `UnicodeEncodeError`。

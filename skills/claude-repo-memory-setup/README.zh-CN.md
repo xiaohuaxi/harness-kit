@@ -8,7 +8,7 @@
 
 - **操作系统**：POSIX 系统（macOS、Linux 或 WSL2）。
 - **Shell**：Bash 3.2+（已在 macOS `/bin/bash` 3.2.57 与 Ubuntu `bash` 5.1.16 实测通过），零外部运行时依赖，仅使用标准 POSIX 工具（`git`/`svn` 按需使用）。
-- **测试**：Python 3.8+ 标准库（零第三方包）。
+- **测试**：Python 3.9+ 标准库（零第三方包）。
 
 ## 与 Claude Code 原生 `autoMemoryDirectory` / `CLAUDE_CODE_PROJECT_DIR_NAME` 的对比
 

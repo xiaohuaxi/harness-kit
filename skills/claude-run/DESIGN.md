@@ -16,7 +16,7 @@
 
 ### 1.2 技术基线与开源红线
 
-- **零第三方依赖与严格 Python 3.8+ 兼容**：纯 Python 3.8+ 标准库实现。除通过 `ast.parse(..., feature_version=(3, 8))` 外，源码还必须通过静态检查，**禁止**未延迟求值的 PEP 585 内置泛型下标（如用内置容器类型直接下标注解）、PEP 604 联合类型（`X | Y`）及 Python 3.9+ 新增标准库 API（`Path.is_relative_to`、`str.removeprefix`/`removesuffix`、字典并集运算符等），统一使用 `typing` 模块（如 `Set[Tuple[str, str]]`、`Optional[str]`）与 3.8 兼容标准库；在具备真实 Python 3.8 环境时需通过导入、`--help` 与 Fake 往返冒烟。
+- **零第三方依赖与严格 Python 3.9+ 兼容**：纯 Python 3.9+ 标准库实现（内部静态门禁沿用更保守的 `ast.parse(..., feature_version=(3, 8))` 语法下限）。除通过 `ast.parse(..., feature_version=(3, 8))` 外，源码还必须通过静态检查，**禁止**未延迟求值的 PEP 585 内置泛型下标（如用内置容器类型直接下标注解）、PEP 604 联合类型（`X | Y`）及 Python 3.9+ 新增标准库 API（`Path.is_relative_to`、`str.removeprefix`/`removesuffix`、字典并集运算符等），统一使用 `typing` 模块（如 `Set[Tuple[str, str]]`、`Optional[str]`）与 3.8 兼容标准库；在具备真实 Python 3.8 环境时需通过导入、`--help` 与 Fake 往返冒烟。
 - **全链路 UTF-8 编码边界（`LC_ALL=C PYTHONUTF8=0` 兼容）**：显式规定 `--prompt-file`、`-o`、状态/元数据 JSON、Unix Socket 消息、以及 `sys.stdin`/`sys.stdout`/`sys.stderr` 与子进程管道全部按显式 UTF-8 处理（CLI I/O 使用二进制 `.buffer` 或显式 UTF-8 编解码）；在 Linux `LC_ALL=C` 场景下正确处理 `argv` 与文件系统路径的 `surrogateescape` 字节往返（如 `os.fsencode()` 计算真实字节长度与打开原始路径）。
 - **跨平台版本兼容**：覆盖 macOS（实测基线 Claude Code `2.1.335`，Seatbelt 沙箱）与 Linux / WSL2（实测基线 `2.1.330`，Bubblewrap + `socat` 沙箱），显式兼容两版协议差异：
   - `2.1.335` 在 `initialize` 响应中提供 `sandbox_enabled`（`bool`）、`current_permission_mode`（`str`）、`fast_mode_state`（`str`）、`account`（`tokenSource` / `apiProvider`）与 `capabilities.mcp_call_soft_error_result_v1`，在流帧中提供 `written_at` 与 `system/thinking_tokens`，`modelUsage.*.canonicalModel` 可能剥离 `[1m]` 后缀；

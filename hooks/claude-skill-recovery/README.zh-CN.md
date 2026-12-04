@@ -4,7 +4,7 @@
 
 面向 **Claude Code** 的 AI Native 压缩后 Skill 治理与恢复钩子。与压缩时直接清空已加载 skill 正文的 CLI 不同，Claude Code 自带一套不可关闭的原生压缩后重注入机制（`invoked_skills`），但其固定 MRU 预算与冷恢复逻辑仍会导致关键 skill 被静默淘汰、冷失忆、截尾或误留。本脚本通过单个 fail-open 的 `SessionStart`（`matcher: "compact"`）钩子，在压缩后第一帧模型推理前向当前工作模型呈报精简且按优先级排序的候选清单、体积与截断预警，由模型自主裁决直接沿用、按路径 `Read` 救回/补尾，还是明确忽略。
 
-单文件脚本，兼容 Python 3.8+ 纯标准库，零第三方依赖、零外置状态文件、零旁路 LLM 调用。
+单文件脚本，兼容 Python 3.9+ 纯标准库，零第三方依赖、零外置状态文件、零旁路 LLM 调用。
 
 ## 为什么需要它
 
@@ -26,11 +26,11 @@ Claude Code 会在压缩后原生重注入此前调用过的 skill（`invoked_sk
 - **双分支多轮压缩状态机**：专为 Claude Code 原生重注入设计——上轮原生确实缺失的候选，若模型在干净决策回合未重载则安全裁剪；上轮原生保留的候选（含 `invoked_skills` 及携带完整正文的 `attachment(type="file")`）绝不因未调 `Read`/`Skill` 而误裁；遇到中断、报错、未收敛或原生清单解析不确定时保守保持待决。
 - **原生 Subagent 隔离与树形活跃主链回溯**：规避 Claude Code 子代理 Hook 仍将 `transcript_path` 指向父会话日志的坑——严格校验 `agent_id`、`session_id` 及逐级目录/软链/硬链边界后才读取子代理专属日志，绝不回退读父会话或兄弟子代理日志；沿 `parentUuid` / `logicalParentUuid` 穿越多轮 `compact_boundary` 还原唯一线性活跃主链，原生兼容 `/rewind` 分叉与 `/btw` 侧链隔离。
 - **防伪造结构化提取与五级硬预算防护**：仅采信经结构化字段背书的原生记录（手动 `/skill`、成功 `Skill` 工具、精确区分大小写的 `Read(SKILL.md)`），按规范 `realpath` 去重同时保留可闭环的 `SKILL.md` 展示路径，对超 20,000 字符的 skill 标注 `likely-truncated` 截断预警；内置 `<= 8,500` UTF-16 字符五级降级（L0→L4），严格守在 Claude Code 单条 `additionalContext` 10,000 字符硬上限之内，并保证 `v1` 协议头 `offered` 与正文严格 1:1 一致。
-- **零依赖、无状态、全链路 Fail-Open**：Python 3.8+ 纯标准库单文件实现，零外置状态文件、零旁路 LLM 调用；二进制 UTF-8 读取 `stdin`、输出单行纯 ASCII JSON（免疫 `LC_ALL=C` 等非 UTF-8 locale），任何非目标事件、缺失文件或未预期异常一律返回 `{}` 并以退出码 `0` 放行。
+- **零依赖、无状态、全链路 Fail-Open**：Python 3.9+ 纯标准库单文件实现，零外置状态文件、零旁路 LLM 调用；二进制 UTF-8 读取 `stdin`、输出单行纯 ASCII JSON（免疫 `LC_ALL=C` 等非 UTF-8 locale），任何非目标事件、缺失文件或未预期异常一律返回 `{}` 并以退出码 `0` 放行。
 
 ## 快速安装与配置
 
-依赖：支持 `SessionStart` hooks 的 **Claude Code**（基于 `2.1.331` / `2.1.335` 实测验证）与 **Python 3.8+**（纯标准库）。
+依赖：支持 `SessionStart` hooks 的 **Claude Code**（基于 `2.1.331` / `2.1.335` 实测验证）与 **Python 3.9+**（纯标准库）。
 
 ### 1. 安装脚本
 
@@ -110,7 +110,7 @@ printf '{}' | "$HOME/.claude/hooks/claude-skill-recovery.py"
 
 - **压缩后钩子未触发**：
   - 若在首次打开的新工作区中交互运行，确认已接受 Claude Code 的 workspace trust 提示。
-  - 检查 `~/.claude/hooks/claude-skill-recovery.py` 存在且具备可执行权限（`chmod +x`），确认 `python3 --version` 为 3.8+。
+  - 检查 `~/.claude/hooks/claude-skill-recovery.py` 存在且具备可执行权限（`chmod +x`），确认 `python3 --version` 为 3.9+。
   - 核对 `~/.claude/settings.json` 为合法 JSON，且 `hooks.SessionStart` 中该条目的 `matcher` 为 `"compact"`。
 - **曾用过的 skill 未出现在候选清单中**：确认磁盘上 `SKILL.md` 仍存在（精确区分大小写的文件名 `SKILL.md`）、不是仅通过 `Bash` 或自定义脚本间接读取、未被 `/rewind` 回退到废弃分叉外，且未在上轮原生缺失的干净决策回合中被模型放弃。
 - **Subagent 压缩时未收到父会话 skill**：这是预期的严格隔离行为——父会话 skill 绝不会泄漏到子代理；子代理仅在其自身专属日志通过全部边界校验且存在自身加载过的 skill 时才会恢复，否则 fail-open 返回 `{}`。
