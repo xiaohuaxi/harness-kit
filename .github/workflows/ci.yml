@@ -16,7 +16,8 @@ concurrency:
 jobs:
   tests:
     name: Tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    # Pin ubuntu-24.04 because ubuntu-latest (26.04) has no prebuilt Python 3.9 in setup-python.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -76,11 +77,16 @@ jobs:
             "hooks/agy-skill-recovery"
           )
 
+          failed=0
           for dir in "${ASCII_SUITES[@]}"; do
             echo "::group::ASCII locale unittest $dir"
-            python3 -m unittest discover -s "$dir" -p "test_*.py" -v
+            if ! python3 -m unittest discover -s "$dir" -p "test_*.py" -v; then
+              echo "::error::ASCII locale suite failed: $dir"
+              failed=1
+            fi
             echo "::endgroup::"
           done
+          exit "$failed"
 
   gitleaks:
     name: Gitleaks Secret Scan
