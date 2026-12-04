@@ -12,8 +12,9 @@
 `run_codex_app_server()` 通过单线程队列 `event_q` 汇聚 `stdout`、`stderr`、超时与本地 socket `steer` 事件：
 
 1. `initialize`（`id=1`）：通过 `optOutNotificationMethods` 屏蔽 `agentMessage/delta` 与 reasoning delta 等高频流式通知，仅收结构化生命周期与完整 `item/completed` 事件。
-2. `initialized` -> `thread/start` 或 `thread/resume`（`id=2`）：拿到响应后校验 `root_tid`、记录有效 `model`/`reasoningEffort`、启动 `SteerServer` 并落盘元数据，再发首轮 `turn/start`。
-3. 双重非交互防挂死：
+2. `initialized` -> `thread/start` 或 `thread/resume`（`id=2`）：拿到响应后强校验 `root_tid`（`--resume` 要求返回 UUID 严格等于请求 UUID）、记录有效 `model`/`reasoningEffort` 并启动 `SteerServer`（构造成功后才交接 `pre_lock_fd`），再发首轮 `turn/start`。新会话就绪时写入初始 `threads/<tid>.json`；`--resume` 推迟至主流程收敛且回复非空后走两阶段提交点：先将 `-o` 落盘到同目录临时文件并 `fsync`（不替换既有 `-o`），再调用不吞异常的 `save_thread_meta()` 原子写入权威 `threads/<tid>.json`，随后原子 `os.replace` 发布 `-o`，最后才输出 `CODEX_RUN_META` 与 `stdout` 并返回 `0`。任一写盘失败均抛出 `CodexRunError` 返回 `1` 且不破坏既有 `-o`（避免降权续跑写元数据失败却报 `0` 或升权续跑写 `-o` 失败却污染元数据）；一旦两阶段提交点完成，会话状态即已落盘生效。
+3. 外置 `--profile <name>` 加载机制：因 `codex-cli 0.173+` 的 `codex app-server` 拒绝顶层 `--profile` CLI 标志，`codex_run.py` 在启动与 `--list-models --profile` 共用同一解析路径读取 `$CODEX_HOME/<name>.config.toml`（Python 3.11+ 用标准库 `tomllib`，Python 3.8–3.10 用纯标准库 `_SimpleTomlParser`，与 `tomllib` 一致拒绝重复键、重复 `[table]` 及非法修改内联表），在 `thread/start` 与 `thread/resume` 的 JSON-RPC 参数中注入 `config`（展开相对/`~` `model_catalog_json`、叠加显式 `-m`/`-e` 与安全不变量）与 `modelProvider`，同时在 CLI 保留 `--strict-config` 校验未知键。注入前拒绝与强制安全配置冲突的带点顶层字面键（如 `"shell_environment_policy.*"`、`"tools.*"`、`"allow_login_shell.*"` 等，防 Codex RPC 按 `.` 拆路径覆盖），并对 `shell_environment_policy` 折叠 `filters`、强制 `ignore_default_excludes=false` / `experimental_use_profile=false`、清理 `set` 中的敏感变量与启动劫持变量并强制注入 `CODEX_RUN_ACTIVE="1"`、在非空 `include_only` 中保留 `CODEX_RUN_ACTIVE`，确保任意 `inherit`/`set`/`include_only` 组合下宿主最终交给子 shell 的环境均保持防嵌套与敏感变量隔离。
+4. 双重非交互防挂死：
    - CLI 固定传 `-a never` 与 `-c tools.experimental_request_user_input.enabled=false`；
    - 若服务端仍发来任何 `ServerRequest`（同时含 `id` 与 `method`），立即回 JSON-RPC `-32601` 错误，防 `app-server` 阻塞等待。
 
@@ -26,22 +27,22 @@
 1. 仍有活跃子/孙且 `auto_continues < MAX_AUTO_CONTINUES (3)`：置 `waiting_for_sub_drain = True`，静默等 `active_subagent_threads` 全部归零后，合并期间排队的 `queued_steer_texts`，向根线程发 1 次带 `AUTO_CONTINUE_PROMPT` 的 `turn/start`（`auto_continues += 1`）。
 2. 无活跃子/孙，但 `queued_steer_texts` 非空且未达上限：处理 `--steer` 与 `turn/completed` 撞车的边界竞态，立即触发一次自动续跑送达调用方补充指令，防丢消息。
 3. 仍有活跃子/孙但已达 `MAX_AUTO_CONTINUES (3)`：终止进程组并以退出码 `1` 报错，兼顾防死循环与防半截结果误判成功。
-4. 无活跃子/孙且无排队 steer：置 `completed_cleanly = True` 正常退出（`0`）；若 `auto_continues > 0`，在 `stdout`/`stderr`/`-o` 末尾附早退提示供调用方向用户披露。
+4. 无活跃子/孙且无排队 steer：置 `completed_cleanly = True` 正常退出（`0`）；仅发布最后一轮 `current_turn_messages`（自动续跑空回复时绝不回吐被取代的旧轮草稿，也不覆写既有 `-o` 文件）；若 `auto_continues > 0`，在 `stdout`/`stderr`/`-o` 末尾附早退提示供调用方向用户披露。
 
 ## 4. 实时纠偏（`--steer`）与并发互斥锁
 
-- 本地 Unix Socket 与路径回退：`SteerServer` 默认监听 `<state_dir>/active/<thread_id>.sock` 并在同名 `.json` 记录实际 `socket_path`。因 macOS `SUN_LEN` 限 104B（Linux 108B），路径超 95 字节时自动回退至 `/tmp/codex-run-<uid>/<thread_id>.sock`（强校验属主 UID、非软链与 `0700` 权限）。
-- 三态投递：首轮 `turn/started` 前到达的请求暂存 `pending_live_steers`，启动即冲刷；活跃 turn 期间发 `turn/steer` RPC（若恰逢转入 `waiting_for_sub_drain` 导致 RPC 报错则自动降级入 `queued_steer_texts`）；排空等待期间直接入 `queued_steer_texts` 随自动续跑一并注入。
-- 独占文件锁（防并发 `--resume`）：`<state_dir>/active/<thread_id>.lock` 用 `flock(LOCK_EX | LOCK_NB)` 互斥。`--resume` 在读线程元数据和拉起子进程前先拿锁；`finally` 严格保证先停进程组（`stop_process_group`），再关 socket、删 `.sock`/`.json` 并解锁，且永不 `unlink` `.lock` 文件以规避 POSIX `flock + unlink` 换 inode 竞态。
+- 本地 Unix Socket 与路径回退：`SteerServer` 默认监听 `<state_dir>/active/<thread_id>.sock` 并在同名 `.json` 记录实际 `socket_path`。服务端绑定前先经 `os.lstat()` 核验 `active` 及回退目录为当前 UID 拥有的真实非软链目录后再收紧 `0700`，清理旧路径前仅删除当前 UID 属主的 `S_ISSOCK`（遇普通文件、软链或异属主路径直接报错拒绝 `unlink`）。因 macOS `SUN_LEN` 限 104B（Linux 108B），当路径按 `os.fsencode()` 超过 95 字节或 `bind()` 返回 `EOPNOTSUPP`/`EINVAL` 等文件系统不支持错误时，自动回退至 `/tmp/codex-run-<uid>/<state_hash8>-<thread_id>.sock`（按规范状态根 SHA-256 前 8 位隔离不同状态根的同 UUID 并发）。`--steer` 客户端在 `connect()` 前核验元数据 `socket_path` 精确匹配当前 `state_root` 与 `thread_id` 允许的首选或回退端点（防同目录另一会话串线）、父目录非软链/属主匹配/`0700`、目标文件为当前 UID 拥有的 `S_ISSOCK` 且非软链。
+- 三态投递、延迟认领与超时语义：首轮 `turn/started` 前到达的请求暂存 `pending_live_steers` 且保持未认领（`claimed=False`），仅在真正发出 `turn/steer` RPC（或记入 `queued_steer_texts`）那一刻原子执行 `try_claim()`；排空等待期间直接入 `queued_steer_texts` 随自动续跑一并注入。客户端随请求传递剩余 `timeout`，服务端按 `min(4.5s, 客户端预算)` 协同等待：若超时时尚未认领则原子置 `abandoned=True` 并返回明确取消响应（杜绝鬼影执行）；若已认领发往上游后仍超时（或客户端在发包后 `recv` 超时），显式标注投递状态未知（`status: "unknown"`），提示调用方核实活跃会话后再决定是否重试。
+- 独占文件锁（防并发 `--resume`）：`<state_dir>/active/<thread_id>.lock` 用 `flock(LOCK_EX | LOCK_NB)` 互斥。`--resume` 获取 `pre_lock_fd` 后与临时 `ZDOTDIR` 同处单一外层 `try/finally` 保护，`SteerServer` 构造完成后才交接释放外层 fd 引用；`finally` 严格保证先停进程组（`stop_process_group`），再关 socket、安全清理本次绑定的 `.sock`/`.json` 并解锁，且永不 `unlink` `.lock` 文件以规避 POSIX `flock + unlink` 换 inode 竞态。
 
 ## 5. 进程组回收、隔离与脱敏
 
-- 会话组与 Watchdog：`Popen(..., start_new_session=True)` 使 `pgid == proc.pid`；`stop_process_group()` 对整个进程组发 `SIGTERM`（2s）-> `SIGKILL`（2s），主进程提前退出仍能清干净孙进程；独立 `threading.Timer` 超时主动杀组返回 `124`。
+- 会话组与 Watchdog：`Popen(..., start_new_session=True)` 使 `pgid == proc.pid`；`stop_process_group()` 对整个进程组发 `SIGTERM`（2s）-> `SIGKILL`（2s），主进程提前退出仍能清干净孙进程；独立 `threading.Timer` 超时主动杀组返回 `124`；`finally` 清理阶段临时屏蔽二次 `SIGINT`/`SIGTERM`，防止清理中途被打断导致子进程组、socket 或 `ZDOTDIR` 泄漏。
 - 异常退出防误报：仅根线程完成且无悬空子任务才置 `completed_cleanly = True`；中途崩溃（EOF）即使已有中间消息也必返退出码 `1`。
-- 环境隔离、防递归与 Provider 守卫：使用一次性空 `ZDOTDIR`、禁 login shell、通过 `shell_environment_policy.exclude` 过滤敏感变量，输出经 `sanitize()` 脱敏；注入 `CODEX_RUN_ACTIVE=1` 拦截嵌套调用；`--profile deepseek` 额外注入 `DEEPSEEK_GUARD` 禁用内置 `spawn_agent`（规避外置 provider 子消息丢明文及全历史 fork 递归重放缺陷）。
+- 环境隔离、二进制定位、UTF-8 与三家统一防嵌套：使用一次性空 `ZDOTDIR`、禁 login shell、通过 `shell_environment_policy` 过滤敏感变量并强制注入 `CODEX_RUN_ACTIVE="1"`，输出经 `sanitize()` 脱敏；`normalize_path_env()` 在启动前基于 `startup_cwd` 将 `PATH` 中的相对项与空项全部展开为规范绝对路径并同时用于 `find_codex_binary()` 与子进程环境，确保 `#!/usr/bin/env python3` 类入口在切换 `-C` 后也不会解析到目标仓库内的诱饵解释器；子进程管道与 CLI I/O 显式使用 UTF-8，确保 `LC_ALL=C PYTHONUTF8=0` 下中文全链路安全；统一检测 `CLAUDE_RUN_ACTIVE`、`CODEX_RUN_ACTIVE`、`AGY_RUN_ACTIVE` 任一真值（排除空串/`0`/`false`/`no`/`off`）并覆盖启动、`--resume` 与 `--steer`；`--profile deepseek` 额外注入 `DEEPSEEK_GUARD` 禁用内置 `spawn_agent`（规避外置 provider 子消息丢明文及全历史 fork 递归重放缺陷）。
 
-## 6. 模型查询（`--list-models`）
+## 6. CLI 互斥校验与模型查询（`--list-models`）
 
-- 独立信息查询路径：`main()` 在读取任务文本与运行 `validate_not_nested()` 之前直接处理 `--list-models`，不拉起 `codex app-server`。
+- 校验顺序：`main()` 先执行全部静态互斥与范围校验（违规统一返回退出码 `2`）：禁止位置参数 `task` 与 `--prompt-file` 混用、禁止 `--resume` 与 `--steer` 混用、禁止 `-s`/`--write`/`--yolo` 混用、校验 `--timeout` 有限且为正、`--list-models` 仅允许配合 `--profile`、`--steer` 拒绝会话配置参数；静态校验通过后，仅合法独立的 `--list-models` 豁免三家防嵌套并直接返回，其余路径（含 `--steer`）立即运行 `validate_not_nested()`；无 `task` 且无 `--prompt-file` 且 `stdin` 为 TTY 时快速失败（退出码 `1`）。
 - 无 `--profile` 时：复用 `load_model_catalog()` 读取 `$CODEX_HOME/models_cache.json` 中 `visibility == "list"` 的条目，仅输出 `<slug>` 与支持的 `effort`，过滤 `instructions_template` 等长字段；缺失或无可见条目时返回非零并提示刷新缓存或省略 `-m` / 传全名。
-- 带 `--profile` 时：复用 `validate_profile()` 校验 `$CODEX_HOME/<name>.config.toml`，优先使用 `tomllib`（Python 3.11+），在 Python 3.8–3.10 回退到首个 `[table]` 之前的顶层字符串键正则解析，读取 `model`、`model_reasoning_effort` 与 `model_catalog_json`（支持基于 `env["HOME"]` 的 `~` 展开与相对 profile 目录解析）。若配置了 `model_catalog_json` 但文件缺失、损坏或无有效条目，直接报错返回非零，不回退到普通 GPT 缓存。
+- 带 `--profile` 时：复用 `validate_profile()` 与 `parse_profile_config()` 校验并完整解析 `$CODEX_HOME/<name>.config.toml`（与实际启动路径共用同一 `tomllib` / `_SimpleTomlParser` 解析器，重复键或重复表均报错），读取 `model`、`model_reasoning_effort` 与 `model_catalog_json`（支持基于 `env["HOME"]` 的 `~` 展开与相对 profile 目录解析）。若配置了 `model_catalog_json` 但文件缺失、损坏或无有效条目，直接报错返回非零，不回退到普通 GPT 缓存。

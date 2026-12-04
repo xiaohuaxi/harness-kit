@@ -25,6 +25,7 @@
 | **Hooks** | `codex-skill-recovery` | Codex CLI 的 fail-open `SessionStart`（`compact|resume`）压缩后 Skill 恢复钩子，在硬 token 预算内呈报候选清单与上下文占用，由模型自主决定保留重载或卸载。 | [`hooks/codex-skill-recovery/README.zh-CN.md`](hooks/codex-skill-recovery/README.zh-CN.md) |
 | **Skills** | `agy-run` | 通过 `agy acp` 执行有界 Antigravity（Gemini）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、三档沙箱核验与 `--list-models`。 | [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md) |
 | **Skills** | `claude-repo-memory-setup` | 零第三方依赖的跨端 Skill 与 Bash 工具，将 Claude Code 默认项目记忆安全迁入 `<repo>/.agents/memory/` 并原位建链回指，附严格 fail-closed Git/SVN 边界防护。 | [`skills/claude-repo-memory-setup/README.zh-CN.md`](skills/claude-repo-memory-setup/README.zh-CN.md) |
+| **Skills** | `claude-run` | 通过双向 `stream-json` 执行有界 Claude Code（`claude -p`）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、后台任务排空、三档沙箱、外置 profile 与 `--list-models`。 | [`skills/claude-run/README.zh-CN.md`](skills/claude-run/README.zh-CN.md) |
 | **Skills** | `codex-run` | 通过 `codex app-server` 执行有界 Codex 任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、防早退子 Agent 排空、外置 profile 与 `--list-models`。 | [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md) |
 | **Guides** | `google-ai-perks` | 给 AI Agent 直接读取执行的 Google AI Pro / Ultra 订阅福利全量核查、领取、配置与验收指南（Cloud 赠金、Colab GPU 算力、Flow、云盘、YouTube 等）。 | [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md) |
 
@@ -256,9 +257,9 @@ statusMessage = "codex-skill-recovery: let model recover skills after compaction
 
 首次启用需在 Codex TUI 中确认 Hook Trust（`0.172.0+`，非交互场景传 `--dangerously-bypass-hook-trust`）。`hooks.json` 备选写法、可选 `additionalContextLimit` 与已知边界见 [`hooks/codex-skill-recovery/README.zh-CN.md`](hooks/codex-skill-recovery/README.zh-CN.md)。
 
-### 9. 安装跨端执行 Skill（`skills/agy-run`、`skills/codex-run`）
+### 9. 安装跨端执行 Skill（`skills/agy-run`、`skills/claude-run`、`skills/codex-run`）
 
-两个 Skill 均要求 POSIX 平台（macOS、Linux 或 WSL2）、Python 3.8+ 及对应的本地 CLI（`agy` / `codex`）。将各自目录复制或软链到目标宿主的 skill 目录：
+三个 Skill 均要求 POSIX 平台（macOS、Linux 或 WSL2）、Python 3.8+ 及对应的本地 CLI（`agy` / `claude` / `codex`）。将各自目录复制或软链到目标宿主的 skill 目录：
 
 | 宿主 | Skill 目录 |
 | --- | --- |
@@ -270,11 +271,15 @@ statusMessage = "codex-skill-recovery: let model recover skills after compaction
 # 示例：安装到 Claude Code 的 skill 目录（Codex 或 agy 请替换为对应目录）
 mkdir -p ~/.claude/skills
 cp -R skills/agy-run ~/.claude/skills/agy-run
+cp -R skills/claude-run ~/.claude/skills/claude-run
 cp -R skills/codex-run ~/.claude/skills/codex-run
 
 # agy-run（首次运行前必做：在 ~/.gemini/config/agents 初始化 6 份托管 agent 定义）
 python3 ~/.claude/skills/agy-run/scripts/agy_run.py --install-agents
 python3 ~/.claude/skills/agy-run/scripts/agy_run.py --list-models
+
+# claude-run（通过官方 OAuth 或 --profile <name> 查询可用模型；Linux/WSL2 下 --write 需安装 bubblewrap 与 socat）
+python3 ~/.claude/skills/claude-run/scripts/claude_run.py --list-models
 
 # codex-run（查看本地 models_cache.json 可用模型，外置配置可加 --profile <name>）
 python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
@@ -282,6 +287,7 @@ python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
 
 完整参数（`--write`、`--yolo`、`--resume`、`--steer`、`--profile`）、沙箱实证范围与架构说明见各自 README：
 - [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md)
+- [`skills/claude-run/README.zh-CN.md`](skills/claude-run/README.zh-CN.md)
 - [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md)
 
 ### 10. 安装 Claude Code 仓库记忆迁移工具（`skills/claude-repo-memory-setup`）
@@ -322,6 +328,7 @@ python3 hooks/codex-agent-depth-guard/test_codex_agent_depth_guard.py -v
 python3 hooks/codex-skill-recovery/test_codex_skill_recovery.py -v
 python3 skills/agy-run/tests/test_agy_run.py -v
 python3 skills/claude-repo-memory-setup/tests/test_claude_repo_memory_setup.py -v
+python3 skills/claude-run/tests/test_claude_run.py -v
 python3 skills/codex-run/tests/test_codex_run.py -v
 ```
 

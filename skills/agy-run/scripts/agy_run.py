@@ -15,6 +15,7 @@ Standard library only.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -233,11 +234,10 @@ def install_agents(stdout, stderr, environment=None):
         physical_target = os.path.realpath(str(agents_dir))
         refresh_cmd = f"{cmd} --write-agent-files {shlex.quote(physical_target)}"
         if not agents_dir.is_dir():
-            print(
+            core.write_stderr_utf8(
+                stderr,
                 f"agy-run: error: {agents_dir} is a symlink to {physical_target}, which is not an "
-                f"existing directory (refusing to write through symlink). Refresh target with: {refresh_cmd}",
-                file=stderr,
-                flush=True,
+                f"existing directory (refusing to write through symlink). Refresh target with: {refresh_cmd}\n",
             )
             return 1
 
@@ -259,11 +259,11 @@ def install_agents(stdout, stderr, environment=None):
                 conflicting.append(fname)
 
         if not missing and not conflicting:
-            stdout.write(
+            core.write_stdout_utf8(
+                stdout,
                 f"All {len(expected)} agy-run agent definitions are already up to date in "
-                f"{agents_dir} (-> {physical_target}).\n"
+                f"{agents_dir} (-> {physical_target}).\n",
             )
-            stdout.flush()
             return 0
 
         details = []
@@ -271,19 +271,17 @@ def install_agents(stdout, stderr, environment=None):
             details.append("missing: " + ", ".join(missing))
         if conflicting:
             details.append("outdated/conflicting: " + ", ".join(conflicting))
-        print(
+        core.write_stderr_utf8(
+            stderr,
             f"agy-run: error: {agents_dir} is a symlink to {physical_target} and will not be written "
-            f"through ({'; '.join(details)}). Refresh target with: {refresh_cmd}",
-            file=stderr,
-            flush=True,
+            f"through ({'; '.join(details)}). Refresh target with: {refresh_cmd}\n",
         )
         return 1
 
     if agents_dir.exists() and not agents_dir.is_dir():
-        print(
-            f"agy-run: error: {agents_dir} exists and is not a directory.",
-            file=stderr,
-            flush=True,
+        core.write_stderr_utf8(
+            stderr,
+            f"agy-run: error: {agents_dir} exists and is not a directory.\n",
         )
         return 1
 
@@ -311,36 +309,48 @@ def install_agents(stdout, stderr, environment=None):
 
     if conflicting:
         refresh_cmd = f"{cmd} --write-agent-files {shlex.quote(str(agents_dir))}"
-        print(
+        core.write_stderr_utf8(
+            stderr,
             f"agy-run: error: refusing to overwrite conflicting agent file(s) in {agents_dir}: "
             f"{', '.join(conflicting)}. No files were modified. "
-            f"To overwrite all 6 definitions, run: {refresh_cmd}",
-            file=stderr,
-            flush=True,
+            f"To overwrite all 6 definitions, run: {refresh_cmd}\n",
         )
         return 1
 
     if missing:
-        agents_dir.mkdir(parents=True, exist_ok=True)
-        for fname in missing:
-            core.atomic_write(agents_dir / fname, expected[fname])
-        stdout.write(
+        try:
+            agents_dir.mkdir(parents=True, exist_ok=True)
+            for fname in missing:
+                core.atomic_write(agents_dir / fname, expected[fname])
+        except OSError as exc:
+            core.write_stderr_utf8(
+                stderr,
+                f"agy-run: error: failed to install agent definitions into {agents_dir}: {exc}\n",
+            )
+            return 1
+        core.write_stdout_utf8(
+            stdout,
             f"Installed {len(missing)} agy-run agent definition(s) into {agents_dir} "
-            f"({len(up_to_date)} already up to date).\n"
+            f"({len(up_to_date)} already up to date).\n",
         )
-        stdout.flush()
         return 0
 
-    stdout.write(f"All {len(expected)} agy-run agent definitions are already up to date in {agents_dir}.\n")
-    stdout.flush()
+    core.write_stdout_utf8(
+        stdout,
+        f"All {len(expected)} agy-run agent definitions are already up to date in {agents_dir}.\n",
+    )
     return 0
 
 
-def list_models(stdout, stderr, environment=None, timeout=None):
+def list_models(stdout, stderr, environment=None, timeout=None, startup_cwd=None):
     """Run ``agy models`` and emit only stdout on success (filtering stderr noise)."""
     effective_timeout = LIST_MODELS_TIMEOUT if timeout is None else float(timeout)
-    cmd = [core.agy_bin(environment), "models"]
-    child_env = core.agy_env(environment=environment)
+    if not math.isfinite(effective_timeout) or effective_timeout <= 0:
+        raise RunError("--timeout must be a finite positive number.", kind="usage")
+    secrets = core.collect_secret_values(environment)
+    binary = core.find_agy_binary(environment=environment, startup_cwd=startup_cwd)
+    cmd = [binary, "models"]
+    child_env = core.agy_env(environment=environment, startup_cwd=startup_cwd)
     proc = None
     launch_err = None
     held = core.signals_held()
@@ -355,22 +365,25 @@ def list_models(stdout, stderr, environment=None, timeout=None):
                     env=child_env,
                     start_new_session=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
             except (FileNotFoundError, OSError) as exc:
                 launch_err = exc
         held.release()
         if launch_err is not None:
             if isinstance(launch_err, FileNotFoundError):
-                print(
-                    f"agy-run: error: {cmd[0]} not found on PATH (Antigravity CLI)",
-                    file=stderr,
-                    flush=True,
+                core.write_stderr_utf8(
+                    stderr,
+                    f"agy-run: error: {cmd[0]} not found on PATH (Antigravity CLI)\n",
                 )
             else:
-                print(
-                    f"agy-run: error: failed to launch `{cmd[0]} models`: {launch_err}",
-                    file=stderr,
-                    flush=True,
+                core.write_stderr_utf8(
+                    stderr,
+                    core.sanitize(
+                        f"agy-run: error: failed to launch `{cmd[0]} models`: {launch_err}\n",
+                        secrets,
+                    ),
                 )
             return 1
 
@@ -381,10 +394,9 @@ def list_models(stdout, stderr, environment=None, timeout=None):
                 core.stop_group(proc, grace=0.5)
             except core.AgyError:
                 pass
-        print(
-            f"agy-run: error: `{cmd[0]} models` timed out after {effective_timeout:g}s",
-            file=stderr,
-            flush=True,
+        core.write_stderr_utf8(
+            stderr,
+            f"agy-run: error: `{cmd[0]} models` timed out after {effective_timeout:g}s\n",
         )
         return EXIT_CODES["timeout"]
     except core.Cancelled:
@@ -405,69 +417,82 @@ def list_models(stdout, stderr, environment=None, timeout=None):
         raise
 
     if proc.returncode == 0:
-        stdout.write(out)
-        stdout.flush()
+        core.write_stdout_utf8(stdout, core.sanitize(out, secrets))
         return 0
 
-    detail = (err or out or "").strip()
-    print(
+    detail = core.sanitize((err or out or "").strip(), secrets)
+    core.write_stderr_utf8(
+        stderr,
         f"agy-run: error: `{cmd[0]} models` failed with exit code {proc.returncode}"
-        + (f": {core.clip(detail)}" if detail else ""),
-        file=stderr,
-        flush=True,
+        + (f": {core.clip(detail)}" if detail else "")
+        + "\n",
     )
     return proc.returncode if proc.returncode > 0 else 1
 
 
-def state_dir(environment=None):
+def state_dir(environment=None, startup_cwd=None):
     env = os.environ if environment is None else environment
+    custom = (env.get("AGY_RUN_STATE_DIR") or "").strip()
+    if custom:
+        return Path(core.expand_path_with_env(custom, env, base_dir=startup_cwd))
     base = env.get("XDG_STATE_HOME", "")
     home = core.home_dir(env)
     root = Path(base) if base and os.path.isabs(base) else home / ".local" / "state"
     return root / "agy-run"
 
 
-def ensure_state(environment=None):
-    root = state_dir(environment)
+def ensure_state_root(root):
+    root = Path(root)
+    core._ensure_private_dir(root, label="state directory")
     for sub in ("conversations", "runs", "active"):
-        (root / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
+        core._ensure_private_dir(root / sub, label=f"state subdirectory ({sub})")
     return root
+
+
+def ensure_state(environment=None, startup_cwd=None):
+    return ensure_state_root(state_dir(environment, startup_cwd=startup_cwd))
 
 
 def validate_not_nested(environment=None):
     env = os.environ if environment is None else environment
-    if env.get(core.DELEGATE_MARKER) == "1":
-        raise RunError(
-            f"Refusing nested agy_run.py invocation ({core.DELEGATE_MARKER}=1): "
-            "delegated agy sessions must not spawn agy-run recursively."
-        )
+    for marker in core.ACTIVE_MARKERS:
+        if core.is_truthy_env(env.get(marker)):
+            raise RunError(
+                f"Refusing nested agy_run.py invocation ({marker} is active): "
+                "delegated runner sessions must not spawn agy-run recursively."
+            )
 
 
-def resolve_dir(value, what):
-    expanded = os.path.abspath(os.path.expanduser(str(value)))
+def resolve_dir(value, what, environment=None, startup_cwd=None):
+    expanded = core.expand_path_with_env(str(value), environment, base_dir=startup_cwd)
     if not Path(expanded).is_dir():
-        raise RunError(f"{what} is not an existing directory: {value}")
+        raise RunError(f"{what} is not an existing directory: {core.fs_to_utf8_text(value)}")
     return expanded
 
 
-def read_task_input(task_arg, prompt_file, stdin):
+def read_task_input(task_arg, prompt_file, stdin, environment=None, startup_cwd=None):
     if task_arg is not None and prompt_file is not None:
         raise RunError("Cannot combine positional task and --prompt-file.", kind="usage")
     if prompt_file is not None:
-        pf = Path(prompt_file).expanduser()
+        pf = Path(core.expand_path_with_env(prompt_file, environment, base_dir=startup_cwd))
+        pf_disp = core.fs_to_utf8_text(prompt_file)
         if not pf.is_file():
-            raise RunError(f"--prompt-file does not exist: {prompt_file}")
-        text = pf.read_text(encoding="utf-8")
+            raise RunError(f"--prompt-file does not exist: {pf_disp}")
+        try:
+            text = pf.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise RunError(f"failed to read --prompt-file {pf_disp}: {exc}") from exc
         if not text.strip():
-            raise RunError(f"--prompt-file is empty: {prompt_file}")
+            raise RunError(f"--prompt-file is empty: {pf_disp}")
         return text
     if task_arg is not None:
-        if not task_arg.strip():
+        text = core.decode_cli_text(task_arg)
+        if not text.strip():
             raise RunError("Task argument cannot be empty.")
-        return task_arg
-    if stdin is None or stdin.isatty():
+        return text
+    if stdin is None or (hasattr(stdin, "isatty") and stdin.isatty()):
         raise RunError("Provide a task argument, --prompt-file, or pipe prompt text via stdin.")
-    text = stdin.read()
+    text = core.read_stdin_utf8(stdin)
     if not text.strip():
         raise RunError("Task on stdin is empty.")
     return text
@@ -482,18 +507,19 @@ def memory_plan(cwd, add_dirs, sandbox_mode, run_dir, environment=None):
         return [], "", None
     real = os.path.realpath(str(memory))
     inside = any(core.is_within(real, d) for d in [cwd, *add_dirs])
+    mem_disp = core.fs_to_utf8_text(memory)
     if sandbox_mode not in WRITABLE_MODES:
         extra = [] if inside else [real]
         return (
             extra,
-            f"Claude project memory index for this directory (read-only): {memory}/MEMORY.md",
+            f"Claude project memory index for this directory (read-only): {mem_disp}/MEMORY.md",
             real,
         )
     if inside:
         return (
             [],
             (
-                f"Claude project memory index for this directory: {memory}/MEMORY.md. "
+                f"Claude project memory index for this directory: {mem_disp}/MEMORY.md. "
                 "Read it if useful; never edit anything in that directory."
             ),
             real,
@@ -503,11 +529,12 @@ def memory_plan(cwd, add_dirs, sandbox_mode, run_dir, environment=None):
     for item in Path(real).iterdir():
         if item.suffix == ".md" and item.is_file():
             shutil.copy2(item, copy / item.name)
+    copy_disp = core.fs_to_utf8_text(copy)
     return (
         [str(copy)],
         (
-            f"Claude project memory for this directory is copied to {copy}/MEMORY.md "
-            f"(the original {memory} is outside your workspace). Read the copy; do not edit it."
+            f"Claude project memory for this directory is copied to {copy_disp}/MEMORY.md "
+            f"(the original {mem_disp} is outside your workspace). Read the copy; do not edit it."
         ),
         real,
     )
@@ -517,7 +544,7 @@ def check_memory_untouched(tool_calls, protected):
     hits = [
         c for c in tool_calls
         if c.get("name") in core.ACTION_TOOLS["write_file"]
-        and any(core.is_within(core.tool_target(c), p) for p in protected if p)
+        and any(core.is_within(core.utf8_text_to_fs(core.tool_target(c)), p) for p in protected if p)
     ]
     if hits:
         raise RunError(
@@ -583,7 +610,7 @@ def workspace_snapshot(dirs):
         snap[root] = entry_state(root)
 
         def unreadable(exc):
-            snap[exc.filename] = ("unreadable",)
+            raise RunError(f"cannot scan read-only workspace {root} completely: {exc}")
 
         for base, subdirs, files in os.walk(root, onerror=unreadable):
             for name in subdirs + files:
@@ -676,7 +703,8 @@ def writes_outside(tool_calls, cwd, roots):
         if call.get("name") not in core.ACTION_TOOLS["write_file"]:
             continue
         target = core.tool_target(call)
-        path = target if os.path.isabs(target) else os.path.join(cwd, target)
+        target_fs = core.utf8_text_to_fs(target)
+        path = target_fs if os.path.isabs(target_fs) else os.path.join(cwd, target_fs)
         if not any(core.is_within(path, r) for r in roots):
             out.append(target)
     return out
@@ -692,6 +720,25 @@ def _conversations_db_dir(environment=None):
         return Path(env["AGY_CONVERSATIONS_DIR"]).expanduser()
     home = core.home_dir(env)
     return home / ".gemini" / "antigravity-cli" / "conversations"
+
+
+def _agy_runtime_data_dirs(environment=None, startup_cwd=None):
+    """Directories that real ``agy`` unconditionally writes during any ACP turn."""
+    env = os.environ if environment is None else environment
+    home = core.home_dir(env)
+    base_dir = home / ".gemini" / "antigravity-cli"
+    dirs = [
+        base_dir / "conversations",
+        base_dir / "brain",
+        base_dir,
+    ]
+    for env_key in ("AGY_BRAIN_DIR", "AGY_CONVERSATIONS_DIR"):
+        raw = (env.get(env_key) or "").strip()
+        if raw:
+            p = Path(core.expand_path_with_env(raw, env, base_dir=startup_cwd))
+            if p not in dirs:
+                dirs.append(p)
+    return dirs
 
 
 def stored_commands(session_id, environment=None):
@@ -804,17 +851,52 @@ def validate_opts(opts):
         raise RunError(f"invalid --effort {opts.effort!r}")
     if opts.model and not MODEL_PATTERN.match(opts.model):
         raise RunError(f"invalid --model {opts.model!r}")
-    if opts.timeout <= 0:
-        raise RunError("--timeout must be positive")
+    timeout_val = DEFAULT_TIMEOUT if opts.timeout is None else opts.timeout
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise RunError("--timeout must be a finite positive number", kind="usage")
 
 
-def resolve_turn_config(opts, root, resume_id):
-    add_dirs = [resolve_dir(d, "--add-dir") for d in opts.add_dir]
+def load_session_meta(root, resume_id, require_exists=True):
+    state_path = Path(root) / "conversations" / f"{resume_id}.json"
+    if not state_path.exists():
+        if require_exists:
+            raise RunError(f"session {resume_id} was not started by agy-run (no {state_path})")
+        return None
+    if not state_path.is_file():
+        raise RunError(f"session metadata path is not a regular file: {state_path}")
+    try:
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise RunError(f"corrupt session metadata in {state_path}: {exc}") from exc
+    if not isinstance(saved, dict):
+        raise RunError(f"corrupt session metadata in {state_path}: expected JSON object")
+    saved_cwd = saved.get("cwd")
+    if not isinstance(saved_cwd, str) or not saved_cwd.strip():
+        raise RunError(f"corrupt session metadata in {state_path}: missing valid 'cwd'")
+    saved_sandbox = saved.get("sandbox")
+    if saved_sandbox is not None and saved_sandbox not in SANDBOX_CHOICES:
+        raise RunError(
+            f"corrupt session metadata in {state_path}: invalid 'sandbox' {saved_sandbox!r}"
+        )
+    saved_add_dirs = saved.get("add_dirs")
+    if saved_add_dirs is not None and (
+        not isinstance(saved_add_dirs, list)
+        or not all(isinstance(d, str) and d.strip() for d in saved_add_dirs)
+    ):
+        raise RunError(f"corrupt session metadata in {state_path}: invalid 'add_dirs'")
+    return saved
+
+
+def resolve_turn_config(opts, root, resume_id, environment=None, startup_cwd=None):
+    add_dirs = [
+        resolve_dir(d, "--add-dir", environment=environment, startup_cwd=startup_cwd)
+        for d in opts.add_dir
+    ]
     req_sandbox = requested_sandbox_from_opts(opts)
 
     if not resume_id:
-        raw_cwd = opts.cwd if opts.cwd is not None else os.getcwd()
-        cwd = resolve_dir(raw_cwd, "--cwd")
+        raw_cwd = opts.cwd if opts.cwd is not None else (startup_cwd or os.getcwd())
+        cwd = resolve_dir(raw_cwd, "--cwd", environment=environment, startup_cwd=startup_cwd)
         sandbox = req_sandbox or "read-only"
         rules = not opts.no_rules
         return {
@@ -827,16 +909,15 @@ def resolve_turn_config(opts, root, resume_id):
             "add_dirs": add_dirs,
         }
 
-    state_path = root / "conversations" / f"{resume_id}.json"
-    if not state_path.is_file():
-        raise RunError(f"session {resume_id} was not started by agy-run (no {state_path})")
-    saved = json.loads(state_path.read_text(encoding="utf-8"))
-    saved_cwd = saved["cwd"]
+    saved = load_session_meta(root, resume_id, require_exists=True)
+    saved_cwd = core.utf8_text_to_fs(saved["cwd"])
     if opts.cwd is not None:
-        given_cwd = resolve_dir(opts.cwd, "--cwd")
+        given_cwd = resolve_dir(opts.cwd, "--cwd", environment=environment, startup_cwd=startup_cwd)
         if os.path.realpath(given_cwd) != os.path.realpath(saved_cwd):
-            raise RunError(f"--cwd {given_cwd} differs from session's {saved_cwd}")
-    cwd = resolve_dir(saved_cwd, "saved cwd")
+            raise RunError(
+                f"--cwd {core.fs_to_utf8_text(given_cwd)} differs from session's {core.fs_to_utf8_text(saved_cwd)}"
+            )
+    cwd = resolve_dir(saved_cwd, "saved cwd", environment=environment, startup_cwd=startup_cwd)
 
     saved_rules = saved.get("rules")
     if isinstance(saved_rules, str):
@@ -848,7 +929,8 @@ def resolve_turn_config(opts, root, resume_id):
 
     saved_sandbox = saved.get("sandbox") or "read-only"
     sandbox = req_sandbox or saved_sandbox
-    merged_add_dirs = sorted(set(saved.get("add_dirs", [])) | set(add_dirs))
+    saved_add_dirs = [core.utf8_text_to_fs(d) for d in (saved.get("add_dirs") or [])]
+    merged_add_dirs = sorted(set(saved_add_dirs) | set(add_dirs))
     return {
         "cwd": cwd,
         "sandbox": sandbox,
@@ -860,112 +942,257 @@ def resolve_turn_config(opts, root, resume_id):
     }
 
 
-def _lexical_within(resolved_path, resolved_root):
-    try:
-        Path(resolved_path).relative_to(Path(resolved_root))
-        return True
-    except ValueError:
-        return False
+def precheck_output_and_state_paths(
+    state_root,
+    sandbox,
+    protected_dirs,
+    sid_file=None,
+    out_file=None,
+    using_default_state=False,
+    environment=None,
+    startup_cwd=None,
+):
+    """Zero-write path isolation precheck run BEFORE creating state_dir or taking flock."""
+    if sid_file and out_file and core.paths_alias(sid_file, out_file):
+        raise RunError("--session-id-file and -o/--output must not point to the same path.")
 
-
-def _check_launcher_output_paths(opts, sandbox, cwd, add_dirs, protected_dirs):
-    ro_roots = workspace_roots([cwd, *add_dirs]) if sandbox == "read-only" else []
-    mem_roots = [os.path.realpath(d) for d in protected_dirs if d]
-    for flag_name, raw_val in (
-        ("--session-id-file", opts.session_id_file),
-        ("-o/--output", opts.output),
-    ):
-        if not raw_val:
+    state_root_path = Path(state_root)
+    fb_dir = core.fallback_socket_dir()
+    file_targets = (
+        ("--session-id-file", sid_file),
+        ("-o/--output", out_file),
+    )
+    for flag_name, target in file_targets:
+        if not target:
             continue
-        abs_p = os.path.abspath(os.path.expanduser(str(raw_val)))
-        # atomic_write creates its temp file and calls os.replace in dirname(abs_p)
-        # (replacing a trailing symlink in-place). Check both the parent-resolved
-        # lexical target (without following a trailing symlink) and realpath(abs_p).
-        replace_loc = os.path.join(os.path.realpath(os.path.dirname(abs_p)), os.path.basename(abs_p))
-        target_real = os.path.realpath(abs_p)
-        for candidate in (replace_loc, target_real):
-            if any(_lexical_within(candidate, r) for r in ro_roots):
+        if core.path_is_within_root(target, state_root_path) or core.path_is_within_root(target, fb_dir):
+            raise RunError(
+                f"{flag_name} ({core.fs_to_utf8_text(target)}) must not point inside "
+                "the runner state/socket directory"
+            )
+
+    if sandbox != "read-only":
+        return
+
+    ro_roots = workspace_roots([d for d in protected_dirs if d])
+    for flag_name, target in file_targets:
+        if not target:
+            continue
+        if any(core.path_is_within_root(target, r) for r in ro_roots):
+            raise RunError(
+                f"{flag_name} ({core.fs_to_utf8_text(target)}) points inside the read-only workspace; "
+                "place launcher output files outside the workspace (e.g. under /tmp)"
+            )
+
+    # Check agy's own unconditional runtime data dirs FIRST (bidirectional overlap):
+    # if -C covers $HOME/.gemini/antigravity-cli (e.g. -C "$HOME") OR points directly
+    # at/inside antigravity-cli/conversations or brain, moving AGY_RUN_STATE_DIR alone
+    # cannot keep the workspace unchanged because real agy still writes there.
+    agy_data_dirs = _agy_runtime_data_dirs(environment=environment, startup_cwd=startup_cwd)
+    for root in ro_roots:
+        for agy_dir in agy_data_dirs:
+            if core.path_is_within_root(agy_dir, root) or core.path_is_within_root(root, agy_dir):
                 raise RunError(
-                    f"{flag_name} ({raw_val}) points inside the read-only workspace; "
-                    "place launcher output files outside the workspace (e.g. under /tmp)"
-                )
-            if any(_lexical_within(candidate, r) for r in mem_roots):
-                raise RunError(
-                    f"{flag_name} ({raw_val}) points inside Claude's read-only project memory"
+                    f"In read-only mode, agy's own runtime data directory ({core.fs_to_utf8_text(agy_dir)}) "
+                    f"overlaps with the read-only workspace ({core.fs_to_utf8_text(root)}). "
+                    "Real agy always writes session databases and transcripts there, so read-only snapshot "
+                    "verification cannot run on a directory overlapping agy's data directory; "
+                    "point -C/--cwd at a specific project subdirectory instead."
                 )
 
+    needs_fb = (
+        len(os.fsencode(str(core.preferred_socket_path(state_root_path, "0" * 36))))
+        > core.SOCKET_PATH_MAX_BYTES
+    )
+    state_targets = [
+        state_root_path,
+        state_root_path / "active",
+        state_root_path / "conversations",
+        state_root_path / "runs",
+    ]
+    for root in ro_roots:
+        if any(core.path_is_within_root(st_target, root) for st_target in state_targets):
+            conflict_disp = core.fs_to_utf8_text(state_root_path)
+            hint = (
+                " Set AGY_RUN_STATE_DIR=/tmp/agy-run-state (outside the read-only workspace) "
+                "to run read-only here."
+                if using_default_state
+                else " Point AGY_RUN_STATE_DIR outside the read-only workspace."
+            )
+            raise RunError(
+                f"In read-only mode, runner state directory ({conflict_disp}) falls inside "
+                f"the read-only workspace ({core.fs_to_utf8_text(root)}).{hint}"
+            )
+        if needs_fb and core.path_is_within_root(fb_dir, root):
+            raise RunError(
+                f"In read-only mode, fallback socket directory ({core.fs_to_utf8_text(fb_dir)}) falls inside "
+                f"the read-only workspace ({core.fs_to_utf8_text(root)}). "
+                "Set AGY_RUN_STATE_DIR to a shorter directory outside the read-only workspace "
+                "(or point -C/--cwd at a subdirectory)."
+            )
 
-def run_turn(opts, task, root, stderr, environment=None):
+
+def _check_memory_output_paths(sid_file, out_file, protected_mem_dirs):
+    mem_roots = [os.path.realpath(d) for d in protected_mem_dirs if d]
+    for flag_name, target in (
+        ("--session-id-file", sid_file),
+        ("-o/--output", out_file),
+    ):
+        if not target:
+            continue
+        if any(core.path_is_within_root(target, r) for r in mem_roots):
+            raise RunError(
+                f"{flag_name} ({core.fs_to_utf8_text(target)}) points inside Claude's read-only project memory"
+            )
+
+
+def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
     validate_not_nested(environment)
     validate_opts(opts)
+    effective_timeout = DEFAULT_TIMEOUT if opts.timeout is None else float(opts.timeout)
+    env = os.environ if environment is None else environment
+    secrets = core.collect_secret_values(env)
+    using_default_state = not bool((env.get("AGY_RUN_STATE_DIR") or "").strip())
 
-    resume_id = core.resolve_session_id_arg(opts.resume) if opts.resume else None
-    held_lock_fd = core.acquire_session_lock(root, resume_id) if resume_id else None
+    sid_file = (
+        core.expand_path_with_env(opts.session_id_file, env, base_dir=startup_cwd)
+        if opts.session_id_file
+        else None
+    )
+    out_file = (
+        core.expand_path_with_env(opts.output, env, base_dir=startup_cwd)
+        if opts.output
+        else None
+    )
+
+    resume_id = (
+        core.resolve_session_id_arg(opts.resume, environment=env, startup_cwd=startup_cwd)
+        if opts.resume is not None
+        else None
+    )
+
+    # Zero-write path isolation precheck BEFORE creating state_dir, .lock, or runs/
+    cli_add_dirs = [
+        resolve_dir(d, "--add-dir", environment=env, startup_cwd=startup_cwd)
+        for d in opts.add_dir
+    ]
+    req_sandbox = requested_sandbox_from_opts(opts)
+    if resume_id:
+        pre_meta = load_session_meta(root, resume_id, require_exists=False)
+        pre_sandbox = req_sandbox or ((pre_meta.get("sandbox") or "read-only") if pre_meta else "read-only")
+        pre_roots = []
+        if opts.cwd is not None:
+            pre_roots.append(resolve_dir(opts.cwd, "--cwd", environment=env, startup_cwd=startup_cwd))
+        if pre_meta is not None:
+            pre_roots.append(core.utf8_text_to_fs(pre_meta["cwd"]))
+            pre_roots.extend(core.utf8_text_to_fs(d) for d in (pre_meta.get("add_dirs") or []))
+        if not pre_roots:
+            pre_roots.append(
+                resolve_dir(startup_cwd or os.getcwd(), "--cwd", environment=env, startup_cwd=startup_cwd)
+            )
+        pre_roots.extend(cli_add_dirs)
+        precheck_output_and_state_paths(
+            root,
+            pre_sandbox,
+            pre_roots,
+            sid_file=sid_file,
+            out_file=out_file,
+            using_default_state=using_default_state,
+            environment=env,
+            startup_cwd=startup_cwd,
+        )
+        held_lock_fd = core.acquire_session_lock(root, resume_id)
+    else:
+        held_lock_fd = None
+
     try:
-        cfg = resolve_turn_config(opts, root, resume_id)
+        cfg = resolve_turn_config(opts, root, resume_id, environment=env, startup_cwd=startup_cwd)
         cwd = cfg["cwd"]
         sandbox = cfg["sandbox"]
         rules = cfg["rules"]
         add_dirs = cfg["add_dirs"]
 
+        precheck_output_and_state_paths(
+            root,
+            sandbox,
+            [cwd, *add_dirs],
+            sid_file=sid_file,
+            out_file=out_file,
+            using_default_state=using_default_state,
+            environment=env,
+            startup_cwd=startup_cwd,
+        )
+
         selected_agent = agent_name(sandbox, rules)
-        ensure_agent_installed(selected_agent, environment=environment)
+        ensure_agent_installed(selected_agent, environment=env)
 
         shadows = shadowing_agents(cwd)
         if shadows:
             raise RunError(
                 "project agents named agy-* would shadow agy-run's custom agents: "
-                + ", ".join(shadows)
+                + ", ".join(core.fs_to_utf8_text(s) for s in shadows)
             )
 
+        ensure_state_root(root)
         spec = MODES[sandbox]
-        run_dir = root / "runs" / str(uuid.uuid4())
+        run_dir = Path(root) / "runs" / str(uuid.uuid4())
         run_dir.mkdir(parents=True, mode=0o700)
         try:
             mem_dirs, note, protected = ([], "", None)
             if rules:
                 mem_dirs, note, protected = memory_plan(
-                    cwd, add_dirs, sandbox, run_dir, environment=environment
+                    cwd, add_dirs, sandbox, run_dir, environment=env
                 )
-            _check_launcher_output_paths(opts, sandbox, cwd, add_dirs, [protected, *mem_dirs])
+            _check_memory_output_paths(sid_file, out_file, [protected, *mem_dirs])
             workspace = [cwd, *add_dirs, *mem_dirs]
             watched = [protected, *mem_dirs] if (protected and sandbox in WRITABLE_MODES) else []
             before_mem = {d: memory_digest(d) for d in watched}
             ws_before = workspace_snapshot(workspace) if sandbox == "read-only" else None
 
-            stub_path = install_agent_stubs(run_dir) + os.pathsep + (
-                (environment or os.environ).get("PATH", "")
-            )
+            stub_dir = install_agent_stubs(run_dir)
+            if "PATH" in env and env["PATH"] is not None:
+                stub_path = stub_dir + os.pathsep + env["PATH"]
+            else:
+                stub_path = stub_dir
             child_env = core.agy_env(
                 {**spec.get("env", {}), "PATH": stub_path},
-                environment=environment,
+                environment=env,
+                startup_cwd=startup_cwd,
             )
 
-            lead = ["[agy-run] Workspace: " + ", ".join([cwd, *add_dirs])]
+            lead = [
+                "[agy-run] Workspace: "
+                + ", ".join(core.fs_to_utf8_text(d) for d in [cwd, *add_dirs])
+            ]
             if note:
                 lead.append(f"[agy-run] {note}")
             full_prompt = "".join(line + "\n\n" for line in lead) + task
 
             sandboxed = "--sandbox" in spec["flags"]
             calls_before = (
-                (stored_commands(resume_id, environment=environment) or {})
+                (stored_commands(resume_id, environment=env) or {})
                 if (sandboxed and resume_id)
                 else {}
             )
 
             def on_session_ready(session_id, _eff_model, _eff_effort):
-                if opts.session_id_file:
-                    core.atomic_write(opts.session_id_file, session_id + "\n")
+                if sid_file:
+                    try:
+                        core.atomic_write(sid_file, session_id + "\n")
+                    except OSError as exc:
+                        raise RunError(
+                            f"failed to write --session-id-file {core.fs_to_utf8_text(sid_file)}: {exc}"
+                        ) from exc
                 if stderr is not None:
-                    print(f"{SESSION_ID_PREFIX}{session_id}", file=stderr, flush=True)
+                    core.write_stderr_utf8(stderr, f"{SESSION_ID_PREFIX}{session_id}\n")
 
             def changes():
                 found = []
-                mem = memory_changes(before_mem)
+                mem = [core.fs_to_utf8_text(p) for p in memory_changes(before_mem)]
                 if mem:
                     found.append("Claude's project memory: " + ", ".join(mem))
                 if ws_before is not None:
-                    ws = snapshot_changes(ws_before, workspace)
+                    ws = [core.fs_to_utf8_text(p) for p in snapshot_changes(ws_before, workspace)]
                     if ws:
                         found.append(
                             "the workspace (read-only mode): "
@@ -999,9 +1226,15 @@ def run_turn(opts, task, root, stderr, environment=None):
                     on_lock_acquired=on_lock_acquired,
                     add_dirs=add_dirs + mem_dirs,
                     extra_flags=spec["flags"],
-                    timeout=opts.timeout,
+                    timeout=effective_timeout,
                     env=child_env,
-                    environment=environment,
+                    environment=env,
+                    startup_cwd=startup_cwd,
+                    sandbox=sandbox,
+                    protected_roots=workspace_roots(workspace),
+                    sid_file=sid_file,
+                    out_file=out_file,
+                    secrets=secrets,
                     on_session_ready=on_session_ready,
                     stderr=stderr,
                 )
@@ -1019,11 +1252,14 @@ def run_turn(opts, task, root, stderr, environment=None):
                         else []
                     )
                 if changed and stderr is not None:
-                    print(
-                        "agy-run: error: before the cancel, the agent changed "
-                        + "; ".join(changed),
-                        file=stderr,
-                        flush=True,
+                    core.write_stderr_utf8(
+                        stderr,
+                        core.sanitize(
+                            "agy-run: error: before the cancel, the agent changed "
+                            + "; ".join(changed)
+                            + "\n",
+                            secrets,
+                        ),
                     )
                 raise
 
@@ -1034,7 +1270,7 @@ def run_turn(opts, task, root, stderr, environment=None):
                         session_id,
                         result["tool_calls"],
                         calls_before,
-                        environment=environment,
+                        environment=env,
                     )
                     if sandboxed
                     else None
@@ -1077,24 +1313,27 @@ def run_turn(opts, task, root, stderr, environment=None):
             state = {
                 "sandbox": sandbox,
                 "rules": rules,
-                "cwd": cwd,
-                "add_dirs": add_dirs,
+                "cwd": core.fs_to_utf8_text(cwd),
+                "add_dirs": [core.fs_to_utf8_text(d) for d in add_dirs],
                 "model": result["model"],
                 "effort": result["effort"],
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
-            core.atomic_write(
-                root / "conversations" / f"{session_id}.json",
-                json.dumps(state, ensure_ascii=False, indent=2) + "\n",
-            )
-            if opts.session_id_file:
-                core.atomic_write(opts.session_id_file, session_id + "\n")
-            resp_text = result["response"]
-            if opts.output:
+            try:
                 core.atomic_write(
-                    opts.output,
-                    resp_text if resp_text.endswith("\n") else resp_text + "\n",
+                    Path(root) / "conversations" / f"{session_id}.json",
+                    json.dumps(state, ensure_ascii=False, indent=2) + "\n",
                 )
+                if sid_file:
+                    core.atomic_write(sid_file, session_id + "\n")
+                resp_text = core.sanitize(result["response"], secrets)
+                if out_file:
+                    core.atomic_write(
+                        out_file,
+                        resp_text if resp_text.endswith("\n") else resp_text + "\n",
+                    )
+            except OSError as exc:
+                raise RunError(f"failed to persist session output/state: {exc}") from exc
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
 
@@ -1104,7 +1343,7 @@ def run_turn(opts, task, root, stderr, environment=None):
             "effort": result["effort"],
             "sandbox": sandbox,
             "rules": rules,
-            "add_dirs": add_dirs + mem_dirs,
+            "add_dirs": [core.fs_to_utf8_text(d) for d in (add_dirs + mem_dirs)],
             "tool_calls": len(result["tool_calls"]),
             "bg_tasks_drained": result["bg_tasks_drained"],
             "tokens": result["turn_usage"],
@@ -1112,7 +1351,7 @@ def run_turn(opts, task, root, stderr, environment=None):
         }
         if sandboxed:
             meta["sandbox_check"] = "unverified" if unsandboxed is None else "ok"
-        return resp_text, meta
+        return resp_text, core.sanitize_json_value(meta, secrets)
     finally:
         if held_lock_fd is not None:
             core.release_session_lock(held_lock_fd)
@@ -1125,10 +1364,16 @@ EXIT_CODES = {"timeout": 124, "usage": 2}
 
 def write_agent_files(directory):
     """Write all 6 custom agent definitions (``agy-*.md``) to ``directory``."""
-    target_dir = Path(directory)
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for name, text in agent_definitions().items():
-        core.atomic_write(target_dir / name, text)
+    raw = str(directory or "").strip()
+    if not raw:
+        raise RunError("--write-agent-files requires a non-empty directory path.")
+    target_dir = Path(raw).expanduser()
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for name, text in agent_definitions().items():
+            core.atomic_write(target_dir / name, text)
+    except OSError as exc:
+        raise RunError(f"failed to write agent files into {target_dir}: {exc}") from exc
 
 
 def build_parser():
@@ -1232,10 +1477,68 @@ def build_parser():
     parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_TIMEOUT,
-        help=f"Timeout in seconds (default: {DEFAULT_TIMEOUT:g}).",
+        default=None,
+        help=f"Timeout in seconds (default: {DEFAULT_TIMEOUT:g}; --list-models default: {LIST_MODELS_TIMEOUT:g}).",
     )
     return parser
+
+
+def validate_cli_args(opts):
+    """Static mutual-exclusion and range checks (return error message for exit 2, or None)."""
+    standalone_modes = sum(
+        bool(x) for x in (opts.list_models, opts.install_agents, opts.write_agent_files is not None)
+    )
+    if standalone_modes > 1:
+        return "Cannot combine --list-models, --install-agents, and --write-agent-files."
+    if opts.task is not None and opts.prompt_file is not None:
+        return "Cannot combine positional task and --prompt-file."
+    if opts.resume is not None and opts.steer is not None:
+        return "Cannot use --resume and --steer together."
+    if sum(bool(x) for x in (opts.sandbox is not None, opts.write, opts.yolo)) > 1:
+        return "Cannot combine --sandbox, --write, and --yolo."
+    if opts.timeout is not None and (not math.isfinite(opts.timeout) or opts.timeout <= 0):
+        return "--timeout must be a finite positive number."
+
+    has_exec_args = any((
+        opts.task is not None,
+        opts.prompt_file is not None,
+        opts.model is not None,
+        opts.effort is not None,
+        opts.cwd is not None,
+        bool(opts.add_dir),
+        opts.sandbox is not None,
+        opts.write,
+        opts.yolo,
+        opts.no_rules,
+        opts.resume is not None,
+        opts.steer is not None,
+        opts.session_id_file is not None,
+        opts.output is not None,
+    ))
+    if opts.list_models and has_exec_args:
+        return "--list-models only accepts --timeout; cannot combine with execution options."
+    if (opts.install_agents or opts.write_agent_files is not None) and (
+        has_exec_args or opts.timeout is not None
+    ):
+        return "--install-agents and --write-agent-files cannot be combined with execution or timeout options."
+
+    if opts.steer is not None and any((
+        opts.model is not None,
+        opts.effort is not None,
+        opts.cwd is not None,
+        bool(opts.add_dir),
+        opts.sandbox is not None,
+        opts.write,
+        opts.yolo,
+        opts.no_rules,
+        opts.session_id_file is not None,
+        opts.output is not None,
+    )):
+        return (
+            "--steer cannot be combined with session configuration options "
+            "(-m, -e, -C, --add-dir, -s/--write/--yolo, --no-rules, --session-id-file, -o)."
+        )
+    return None
 
 
 def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
@@ -1244,39 +1547,13 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
     stderr = stderr if stderr is not None else sys.stderr
     env = os.environ if environment is None else environment
     argv = sys.argv[1:] if argv is None else list(argv)
+    startup_cwd = os.getcwd()
+    secrets = core.collect_secret_values(env)
 
     opts = build_parser().parse_args(argv)
-    standalone_modes = sum(
-        bool(x) for x in (opts.list_models, opts.install_agents, opts.write_agent_files)
-    )
-    if standalone_modes > 1:
-        print(
-            "agy-run: error: Cannot combine --list-models, --install-agents, and --write-agent-files.",
-            file=stderr,
-            flush=True,
-        )
-        return 2
-    if standalone_modes and (opts.resume or opts.steer):
-        print(
-            "agy-run: error: Cannot combine --resume or --steer with info/setup flags.",
-            file=stderr,
-            flush=True,
-        )
-        return 2
-    if opts.write_agent_files:
-        write_agent_files(opts.write_agent_files)
-        return 0
-    if opts.install_agents:
-        return install_agents(stdout=stdout, stderr=stderr, environment=env)
-
-    if opts.resume and opts.steer:
-        print("agy-run: error: Cannot use --resume and --steer together.", file=stderr, flush=True)
-        return 2
-    if sum(bool(x) for x in (opts.sandbox, opts.write, opts.yolo)) > 1:
-        print("agy-run: error: Cannot combine --sandbox, --write, and --yolo.", file=stderr, flush=True)
-        return 2
-    if opts.timeout <= 0:
-        print("agy-run: error: --timeout must be positive.", file=stderr, flush=True)
+    cli_err = validate_cli_args(opts)
+    if cli_err is not None:
+        core.write_stderr_utf8(stderr, f"agy-run: error: {cli_err}\n")
         return 2
 
     previous = {}
@@ -1286,38 +1563,63 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
         except ValueError:
             pass
     try:
+        if opts.write_agent_files is not None:
+            write_agent_files(opts.write_agent_files)
+            return 0
+        if opts.install_agents:
+            return install_agents(stdout=stdout, stderr=stderr, environment=env)
         if opts.list_models:
-            return list_models(stdout=stdout, stderr=stderr, environment=env)
-        validate_not_nested(env)
-        message = read_task_input(opts.task, opts.prompt_file, stdin)
-        root = ensure_state(env)
+            return list_models(
+                stdout=stdout,
+                stderr=stderr,
+                environment=env,
+                timeout=opts.timeout,
+                startup_cwd=startup_cwd,
+            )
 
-        if opts.steer:
-            sid = core.resolve_session_id_arg(opts.steer)
+        validate_not_nested(env)
+        message = read_task_input(
+            opts.task,
+            opts.prompt_file,
+            stdin,
+            environment=env,
+            startup_cwd=startup_cwd,
+        )
+        root = state_dir(env, startup_cwd=startup_cwd)
+
+        if opts.steer is not None:
+            sid = core.resolve_session_id_arg(opts.steer, environment=env, startup_cwd=startup_cwd)
+            steer_timeout = min(opts.timeout, 15.0) if opts.timeout is not None else 15.0
             resp = core.steer_active_session(
                 root,
                 sid,
                 message,
-                timeout=min(opts.timeout, 15.0),
+                timeout=steer_timeout,
             )
-            stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            stdout.flush()
+            safe_resp = core.sanitize_json_value(resp, secrets)
+            core.write_stdout_utf8(stdout, json.dumps(safe_resp, ensure_ascii=False) + "\n")
             return 0
 
-        text, meta = run_turn(opts, message, root, stderr=stderr, environment=env)
+        text, meta = run_turn(
+            opts,
+            message,
+            root,
+            stderr=stderr,
+            environment=env,
+            startup_cwd=startup_cwd,
+        )
     except core.AgyError as exc:
-        print("agy-run: error: " + str(exc), file=stderr, flush=True)
+        core.write_stderr_utf8(stderr, "agy-run: error: " + core.sanitize(str(exc), secrets) + "\n")
         return EXIT_CODES.get(exc.kind, 1)
     except core.Cancelled as exc:
-        print(f"agy-run: error: cancelled by signal {exc.signum}", file=stderr, flush=True)
-        return 130
+        core.write_stderr_utf8(stderr, f"agy-run: error: cancelled by signal {exc.signum}\n")
+        return 128 + int(exc.signum)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
 
-    stdout.write(text if text.endswith("\n") else text + "\n")
-    stdout.flush()
-    print(META_PREFIX + json.dumps(meta, ensure_ascii=False), file=stderr, flush=True)
+    core.write_stdout_utf8(stdout, text if text.endswith("\n") else text + "\n")
+    core.write_stderr_utf8(stderr, META_PREFIX + json.dumps(meta, ensure_ascii=False) + "\n")
     return 0
 
 

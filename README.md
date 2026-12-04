@@ -25,6 +25,7 @@ Standalone CLI tools, skills, hooks, agent-executable guides, and reusable build
 | **Hooks** | `codex-skill-recovery` | Fail-open `SessionStart` (`compact|resume`) post-compaction skill recovery hook for Codex CLI, surfacing candidate skills and context usage under a hard token budget so the model decides what to reload or drop. | [`hooks/codex-skill-recovery/README.md`](hooks/codex-skill-recovery/README.md) |
 | **Skills** | `agy-run` | Cross-agent skill and pure-stdlib Python runner for bounded Antigravity (`agy acp`) tasks with `--resume`, live `--steer`, three-tier sandbox checks, and `--list-models`. | [`skills/agy-run/README.md`](skills/agy-run/README.md) |
 | **Skills** | `claude-repo-memory-setup` | Zero-dependency skill and Bash utility to safely move Claude Code's project auto-memory into `<repo>/.agents/memory/` and symlink it back with fail-closed Git/SVN boundary guards. | [`skills/claude-repo-memory-setup/README.md`](skills/claude-repo-memory-setup/README.md) |
+| **Skills** | `claude-run` | Cross-agent skill and pure-stdlib Python runner for bounded `claude -p` (`stream-json`) tasks with `--resume`, live `--steer`, background task draining, three-tier sandboxing, external profiles, and `--list-models`. | [`skills/claude-run/README.md`](skills/claude-run/README.md) |
 | **Skills** | `codex-run` | Cross-agent skill and pure-stdlib Python runner for bounded `codex app-server` tasks with `--resume`, live `--steer`, anti-early-exit subagent draining, external profiles, and `--list-models`. | [`skills/codex-run/README.md`](skills/codex-run/README.md) |
 | **Guides** | `google-ai-perks` | Agent-executable guide to inspect, claim, configure, and verify Google AI Pro / Ultra subscription perks (Cloud credits, Colab GPU CU, Flow, Drive, YouTube, etc.). | [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) |
 
@@ -256,9 +257,9 @@ statusMessage = "codex-skill-recovery: let model recover skills after compaction
 
 Approve Hook Trust in Codex TUI (`0.172.0+`, or pass `--dangerously-bypass-hook-trust` in non-interactive runs). Alternative `hooks.json` syntax, optional `additionalContextLimit`, and known boundaries are documented in [`hooks/codex-skill-recovery/README.md`](hooks/codex-skill-recovery/README.md).
 
-### 9. Cross-Agent Runner Skills (`skills/agy-run`, `skills/codex-run`)
+### 9. Cross-Agent Runner Skills (`skills/agy-run`, `skills/claude-run`, `skills/codex-run`)
 
-Both skills require a POSIX host (macOS, Linux, or WSL2), Python 3.8+, and the corresponding local CLI (`agy` / `codex`). Copy or symlink each skill directory into your host agent's skill directory:
+All three skills require a POSIX host (macOS, Linux, or WSL2), Python 3.8+, and the corresponding local CLI (`agy` / `claude` / `codex`). Copy or symlink each skill directory into your host agent's skill directory:
 
 | Host | Skill directory |
 | --- | --- |
@@ -270,11 +271,15 @@ Both skills require a POSIX host (macOS, Linux, or WSL2), Python 3.8+, and the c
 # Example: install into Claude Code's skill directory (adjust target for Codex or agy)
 mkdir -p ~/.claude/skills
 cp -R skills/agy-run ~/.claude/skills/agy-run
+cp -R skills/claude-run ~/.claude/skills/claude-run
 cp -R skills/codex-run ~/.claude/skills/codex-run
 
 # agy-run (required one-time setup: installs 6 managed agent definitions under ~/.gemini/config/agents)
 python3 ~/.claude/skills/agy-run/scripts/agy_run.py --install-agents
 python3 ~/.claude/skills/agy-run/scripts/agy_run.py --list-models
+
+# claude-run (list models via official OAuth or --profile <name>; --write on Linux/WSL2 requires bubblewrap + socat)
+python3 ~/.claude/skills/claude-run/scripts/claude_run.py --list-models
 
 # codex-run (list models from local models_cache.json, or pass --profile <name>)
 python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
@@ -282,6 +287,7 @@ python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
 
 Full flags (`--write`, `--yolo`, `--resume`, `--steer`, `--profile`), sandbox scope, and architecture notes are in each skill's README:
 - [`skills/agy-run/README.md`](skills/agy-run/README.md)
+- [`skills/claude-run/README.md`](skills/claude-run/README.md)
 - [`skills/codex-run/README.md`](skills/codex-run/README.md)
 
 ### 10. Claude Code Repository Memory Setup (`skills/claude-repo-memory-setup`)
@@ -322,6 +328,7 @@ python3 hooks/codex-agent-depth-guard/test_codex_agent_depth_guard.py -v
 python3 hooks/codex-skill-recovery/test_codex_skill_recovery.py -v
 python3 skills/agy-run/tests/test_agy_run.py -v
 python3 skills/claude-repo-memory-setup/tests/test_claude_repo_memory_setup.py -v
+python3 skills/claude-run/tests/test_claude_run.py -v
 python3 skills/codex-run/tests/test_codex_run.py -v
 ```
 

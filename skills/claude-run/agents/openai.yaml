@@ -1,0 +1,7 @@
+interface:
+  display_name: "Claude Run"
+  short_description: "Run, resume, or live-steer a bounded Claude Code agent task"
+  default_prompt: "Use $claude-run to run, resume, or steer a bounded local Claude Code task with the appropriate model, effort, and sandbox mode."
+
+policy:
+  allow_implicit_invocation: true

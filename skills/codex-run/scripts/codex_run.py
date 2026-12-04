@@ -6,8 +6,12 @@ bounded auto-continue, live turn/steer socket), and concurrency lock invariants.
 """
 
 import argparse
+import datetime
+import errno
 import fcntl
+import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -28,20 +32,24 @@ DEFAULT_SANDBOX = "read-only"
 SANDBOX_CHOICES = ("read-only", "workspace-write", "danger-full-access")
 PROCESS_KILL_GRACE_SECONDS = 2.0
 MAX_AUTO_CONTINUES = 3
+STEER_WAIT_TIMEOUT = 4.5
+SOCKET_PATH_MAX_BYTES = 95
 
+ACTIVE_MARKERS = ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE")
 DELEGATE_MARKER = "CODEX_RUN_ACTIVE"
+FALSY_STRINGS = frozenset({"", "0", "false", "no", "off"})
 
 PROFILE_PATTERN = re.compile(r"[A-Za-z0-9_-]+\Z")
 EFFORT_PATTERN = re.compile(r"[a-z]+\Z")
-_TOML_TOP_LEVEL_STR_RE = re.compile(
-    r"""^\s*(model|model_reasoning_effort|model_catalog_json)\s*=\s*(?:"((?:\\.|[^"\\])*)"|'([^']*)')\s*(?:#.*)?$"""
-)
-_TOML_MULTILINE_START_RE = re.compile(r"""^\s*[^=#\s][^=]*=\s*(\"\"\"|''')(.*)$""")
-_TOML_UNESCAPED_TRIPLE_DQUOTE_RE = re.compile(r'(?<!\\)(?:\\\\)*"""')
 SECRET_NAME_PATTERN = re.compile(
     r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|"
     r"COOKIE|AUTH|BEARER|DATABASE_URL|DSN|SESSION)(?:_|$)",
     re.IGNORECASE,
+)
+DEFAULT_SHELL_ENV_EXCLUDES = (
+    "*KEY*",
+    "*SECRET*",
+    "*TOKEN*",
 )
 SHELL_ENV_EXCLUDES = (
     "*PASSWORD*",
@@ -55,6 +63,23 @@ SHELL_ENV_EXCLUDES = (
     "*PRIVATE*",
     "*SESSION*",
 )
+STRIPPED_SHELL_STARTUP_VARS = frozenset(
+    {"BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP", "ZDOTDIR"}
+)
+PROTECTED_PROFILE_CONFIG_ROOTS = frozenset(
+    {
+        "allow_login_shell",
+        "shell_environment_policy",
+        "tools",
+        "approval_policy",
+        "sandbox_mode",
+        "bypass_hook_trust",
+        "model",
+        "model_reasoning_effort",
+        "model_catalog_json",
+        "model_provider",
+    }
+)
 
 DELEGATE_GUARD = (
     "You are running inside a non-interactive codex-run session. "
@@ -64,7 +89,7 @@ DELEGATE_GUARD = (
     "if you start background commands or built-in subagents, wait for them "
     "(via write_stdin or wait_agent) and integrate their results in this turn. "
     "Only end your turn early if you are genuinely blocked on a decision that "
-    "requires the caller's input. Do not invoke codex-run again."
+    "requires the caller's input. Do not invoke codex-run, claude-run, or agy-run again."
 )
 
 DEEPSEEK_GUARD = (
@@ -108,6 +133,58 @@ class Cancelled(BaseException):
 def _raise_cancelled(signum, _frame):
     signal.signal(signum, signal.SIG_IGN)
     raise Cancelled(signum)
+
+
+def fs_to_utf8_text(path):
+    return os.fsencode(str(path)).decode("utf-8", errors="replace")
+
+
+def utf8_text_to_fs(text):
+    try:
+        return os.fsdecode(str(text).encode("utf-8"))
+    except UnicodeEncodeError:
+        return str(text)
+
+
+def decode_cli_text(value):
+    try:
+        return os.fsencode(value).decode("utf-8")
+    except UnicodeEncodeError:
+        return value
+    except UnicodeDecodeError as exc:
+        raise CodexRunError(
+            "Invalid UTF-8 byte sequence in command-line text argument: %s" % exc
+        ) from exc
+
+
+def write_utf8(text, stream):
+    target = sys.stdout if stream is None else stream
+    buf = getattr(target, "buffer", None)
+    if buf is not None:
+        buf.write(str(text).encode("utf-8", errors="replace"))
+        buf.flush()
+    else:
+        target.write(str(text))
+        target.flush()
+
+
+def write_line_utf8(text, stream):
+    write_utf8(str(text) + "\n", stream)
+
+
+def read_stdin_utf8(stdin):
+    buf = getattr(stdin, "buffer", None)
+    if buf is not None:
+        raw = buf.read()
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CodexRunError("Invalid UTF-8 input on stdin: %s" % exc) from exc
+    return stdin.read()
+
+
+def is_truthy_env(value):
+    return value is not None and str(value).strip().lower() not in FALSY_STRINGS
 
 
 def known_secret_values(environment=None):
@@ -176,22 +253,62 @@ def resolve_codex_home(environment=None):
     return resolve_home_dir(env) / ".codex"
 
 
-def state_root(environment=None):
+def _resolve_state_root_path(environment=None):
     env = os.environ if environment is None else environment
     custom = env.get("CODEX_RUN_STATE_DIR")
     if custom:
-        out = expand_path_with_env(custom, env)
-    else:
-        base = env.get("XDG_STATE_HOME", "")
-        root = (
-            Path(base)
-            if base and os.path.isabs(base)
-            else resolve_home_dir(env) / ".local" / "state"
-        )
-        out = root / "codex-run"
+        return expand_path_with_env(custom, env)
+    base = env.get("XDG_STATE_HOME", "")
+    root = (
+        Path(base)
+        if base and os.path.isabs(base)
+        else resolve_home_dir(env) / ".local" / "state"
+    )
+    return root / "codex-run"
+
+
+def state_root(environment=None):
+    out = _resolve_state_root_path(environment)
     for sub in ("threads", "active"):
-        (out / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
+        sub_dir = out / sub
+        if not os.path.lexists(str(sub_dir)):
+            sub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(str(sub_dir), 0o700)
+            except OSError:
+                pass
     return out
+
+
+def _ensure_private_dir(path, label="directory"):
+    p = str(path)
+    try:
+        if not os.path.lexists(p):
+            os.makedirs(p, mode=0o700, exist_ok=True)
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise CodexRunError(
+                "Unsafe %s (symlink or not a directory): %s" % (label, fs_to_utf8_text(p))
+            )
+        if st.st_uid != os.getuid():
+            raise CodexRunError(
+                "Unsafe %s ownership (not owned by current user): %s"
+                % (label, fs_to_utf8_text(p))
+            )
+        if (st.st_mode & 0o077) != 0 or (st.st_mode & 0o700) != 0o700:
+            os.chmod(p, 0o700)
+            st = os.lstat(p)
+            if (st.st_mode & 0o077) != 0 or (st.st_mode & 0o700) != 0o700:
+                raise CodexRunError(
+                    "%s permissions are too permissive at %s" % (label, fs_to_utf8_text(p))
+                )
+    except CodexRunError:
+        raise
+    except OSError as exc:
+        raise CodexRunError(
+            "Failed to prepare %s %s: %s" % (label, fs_to_utf8_text(p), exc)
+        ) from exc
+    return Path(p)
 
 
 def active_meta_path(thread_id, environment=None):
@@ -206,7 +323,7 @@ def thread_meta_path(thread_id, environment=None):
     return state_root(environment) / "threads" / ("%s.json" % thread_id)
 
 
-def atomic_write_text(target_path, content):
+def _stage_atomic_text(target_path, content):
     target = Path(target_path).expanduser()
     try:
         parent = target.parent.resolve(strict=True)
@@ -225,13 +342,26 @@ def atomic_write_text(target_path, content):
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        return temp_path, target
+    except OSError as exc:
+        if temp_fd is not None:
+            os.close(temp_fd)
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        raise CodexRunError("Could not write file: %s" % target) from exc
+
+
+def atomic_write_text(target_path, content):
+    temp_path, target = _stage_atomic_text(target_path, content)
+    try:
         os.replace(temp_path, target)
         temp_path = None
     except OSError as exc:
         raise CodexRunError("Could not write file: %s" % target) from exc
     finally:
-        if temp_fd is not None:
-            os.close(temp_fd)
         if temp_path is not None:
             try:
                 os.unlink(temp_path)
@@ -241,8 +371,12 @@ def atomic_write_text(target_path, content):
 
 def validate_not_nested(environment=None):
     env = os.environ if environment is None else environment
-    if env.get(DELEGATE_MARKER) == "1":
-        raise CodexRunError("Nested codex-run invocation is not allowed inside a delegated session.")
+    for marker in ACTIVE_MARKERS:
+        if is_truthy_env(env.get(marker)):
+            raise CodexRunError(
+                "Nested codex-run invocation is not allowed: delegated runner marker %s is active."
+                % marker
+            )
 
 
 def validate_profile(profile, environment=None):
@@ -290,12 +424,59 @@ def validate_cwd(value):
     return resolved
 
 
-def find_codex_binary(environment=None):
+def _is_executable_file(path):
+    try:
+        st = os.stat(str(path))
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(str(path), os.X_OK)
+
+
+def normalize_path_env(path_value, startup_cwd, environment=None):
+    if path_value is None:
+        return None
+    base = str(startup_cwd)
+    entries = []
+    for raw_entry in path_value.split(os.pathsep):
+        if not raw_entry:
+            entry_dir = os.path.abspath(base)
+        else:
+            entry_dir = os.path.abspath(
+                str(expand_path_with_env(raw_entry, environment, base_dir=base))
+            )
+        entries.append(entry_dir)
+    return os.pathsep.join(entries)
+
+
+def _search_path_for_binary(binary_name, path_env, startup_cwd, environment):
+    if path_env is None:
+        return None
+    normalized = normalize_path_env(path_env, startup_cwd, environment=environment)
+    for entry_dir in normalized.split(os.pathsep):
+        candidate = os.path.abspath(os.path.join(entry_dir, binary_name))
+        if _is_executable_file(candidate):
+            return candidate
+    return None
+
+
+def find_codex_binary(environment=None, startup_cwd=None):
     env = os.environ if environment is None else environment
+    base_cwd = os.getcwd() if startup_cwd is None else str(startup_cwd)
     custom = env.get("CODEX_BIN")
     if custom:
-        return custom
-    found = shutil.which("codex", path=env.get("PATH"))
+        has_sep = os.sep in custom or (os.altsep is not None and os.altsep in custom)
+        if has_sep or custom.startswith("~"):
+            candidate = os.path.abspath(
+                str(expand_path_with_env(custom, env, base_dir=base_cwd))
+            )
+            if not _is_executable_file(candidate):
+                raise CodexRunError("CODEX_BIN is not an executable file: %s" % custom)
+            return candidate
+        found_custom = _search_path_for_binary(custom, env.get("PATH"), base_cwd, env)
+        if found_custom:
+            return found_custom
+        raise CodexRunError("Could not find CODEX_BIN '%s' on PATH." % custom)
+    found = _search_path_for_binary("codex", env.get("PATH"), base_cwd, env)
     if found:
         return found
     for candidate in (
@@ -303,15 +484,21 @@ def find_codex_binary(environment=None):
         Path("/usr/local/bin/codex"),
         Path("/opt/homebrew/bin/codex"),
     ):
-        if candidate.is_file() and os.access(str(candidate), os.X_OK):
-            return str(candidate)
+        abs_candidate = os.path.abspath(str(candidate))
+        if _is_executable_file(abs_candidate):
+            return abs_candidate
     raise CodexRunError("Could not find 'codex' binary on PATH.")
 
 
-def build_child_env(environment, zdotdir):
+def build_child_env(environment, zdotdir, startup_cwd=None):
     child_env = dict(environment)
     for var in ("BASH_ENV", "ENV", "PROMPT_COMMAND", "PYTHONSTARTUP"):
         child_env.pop(var, None)
+    if "PATH" in child_env:
+        base = os.getcwd() if startup_cwd is None else str(startup_cwd)
+        child_env["PATH"] = normalize_path_env(
+            child_env["PATH"], base, environment=child_env
+        )
     child_env["ZDOTDIR"] = str(zdotdir)
     child_env[DELEGATE_MARKER] = "1"
     return child_env
@@ -353,59 +540,607 @@ def _format_model_line(slug, efforts=(), is_default=False, default_effort=None):
     return "\t".join(parts)
 
 
-def _parse_top_level_toml_strings_fallback(text):
-    result = {}
-    in_multiline = None
-    for line in text.splitlines():
-        if in_multiline is not None:
-            if in_multiline == "'''":
-                if "'''" in line:
-                    in_multiline = None
-            elif _TOML_UNESCAPED_TRIPLE_DQUOTE_RE.search(line):
-                in_multiline = None
-            continue
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("["):
-            break
-        ml_match = _TOML_MULTILINE_START_RE.match(line)
-        if ml_match:
-            delim, rest = ml_match.groups()
-            closed = (
-                "'''" in rest
-                if delim == "'''"
-                else bool(_TOML_UNESCAPED_TRIPLE_DQUOTE_RE.search(rest))
-            )
-            if not closed:
-                in_multiline = delim
-            continue
-        match = _TOML_TOP_LEVEL_STR_RE.match(line)
-        if match:
-            key, double_val, single_val = match.groups()
-            if double_val is not None:
-                try:
-                    result[key] = json.loads('"%s"' % double_val)
-                except ValueError:
-                    result[key] = double_val
+class _SimpleTomlParser:
+    """Minimal Python 3.8-compatible TOML parser fallback when stdlib tomllib is absent."""
+
+    _BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+    def __init__(self, text):
+        self.text = text
+        self.n = len(text)
+        self.pos = 0
+        self._explicit_tables = set()
+        self._dotted_tables = set()
+        self._frozen_tables = set()
+        self._array_tables = set()
+
+    def _eof(self):
+        return self.pos >= self.n
+
+    def _peek(self, count=1):
+        return self.text[self.pos : self.pos + count]
+
+    def _skip_hws(self):
+        while self.pos < self.n and self.text[self.pos] in (" ", "\t"):
+            self.pos += 1
+
+    def _skip_ws_and_comments(self):
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            if ch in (" ", "\t", "\r", "\n"):
+                self.pos += 1
+            elif ch == "#":
+                while self.pos < self.n and self.text[self.pos] != "\n":
+                    self.pos += 1
             else:
-                result[key] = single_val
-    return result
+                break
+
+    def _expect_line_end(self):
+        self._skip_hws()
+        if self.pos < self.n and self.text[self.pos] == "#":
+            while self.pos < self.n and self.text[self.pos] != "\n":
+                self.pos += 1
+        if self.pos < self.n:
+            if self.text[self.pos] == "\r":
+                self.pos += 1
+            if self.pos < self.n and self.text[self.pos] == "\n":
+                self.pos += 1
+            elif self.pos < self.n:
+                raise ValueError("Unexpected trailing token at offset %d" % self.pos)
+
+    def _unescape_basic(self, ch):
+        simple = {
+            '"': '"',
+            "\\": "\\",
+            "b": "\b",
+            "t": "\t",
+            "n": "\n",
+            "f": "\f",
+            "r": "\r",
+        }
+        if ch in simple:
+            return simple[ch]
+        if ch in ("u", "U"):
+            width = 4 if ch == "u" else 8
+            hex_digits = self.text[self.pos : self.pos + width]
+            if len(hex_digits) != width:
+                raise ValueError("Truncated unicode escape at offset %d" % self.pos)
+            self.pos += width
+            return chr(int(hex_digits, 16))
+        raise ValueError("Unsupported TOML escape '\\%s' at offset %d" % (ch, self.pos))
+
+    def _parse_basic_string(self):
+        self.pos += 1  # consume opening "
+        out = []
+        while self.pos < self.n:
+            ch = self.text[self.pos]
+            self.pos += 1
+            if ch == '"':
+                return "".join(out)
+            if ch == "\\":
+                if self.pos >= self.n:
+                    raise ValueError("Unterminated escape in string")
+                esc = self.text[self.pos]
+                self.pos += 1
+                out.append(self._unescape_basic(esc))
+            elif ch in ("\r", "\n"):
+                raise ValueError("Newline inside single-line basic string")
+            else:
+                out.append(ch)
+        raise ValueError("Unterminated basic string")
+
+    def _parse_multiline_basic_string(self):
+        self.pos += 3  # consume """
+        if self._peek(2) == "\r\n":
+            self.pos += 2
+        elif self._peek(1) == "\n":
+            self.pos += 1
+        out = []
+        while self.pos < self.n:
+            if self._peek(3) == '"""':
+                self.pos += 3
+                extra = 0
+                while extra < 2 and self._peek(1) == '"':
+                    out.append('"')
+                    self.pos += 1
+                    extra += 1
+                return "".join(out)
+            ch = self.text[self.pos]
+            self.pos += 1
+            if ch == "\\":
+                # Line-ending backslash trims whitespace and newlines.
+                save = self.pos
+                while self.pos < self.n and self.text[self.pos] in (" ", "\t"):
+                    self.pos += 1
+                if self.pos < self.n and self.text[self.pos] in ("\r", "\n"):
+                    while self.pos < self.n and self.text[self.pos] in (" ", "\t", "\r", "\n"):
+                        self.pos += 1
+                    continue
+                self.pos = save
+                if self.pos >= self.n:
+                    raise ValueError("Unterminated escape in multiline string")
+                esc = self.text[self.pos]
+                self.pos += 1
+                out.append(self._unescape_basic(esc))
+            else:
+                out.append(ch)
+        raise ValueError("Unterminated multiline basic string")
+
+    def _parse_literal_string(self):
+        self.pos += 1  # consume '
+        end = self.text.find("'", self.pos)
+        if end < 0 or "\n" in self.text[self.pos : end]:
+            raise ValueError("Unterminated literal string")
+        val = self.text[self.pos : end]
+        self.pos = end + 1
+        return val
+
+    def _parse_multiline_literal_string(self):
+        self.pos += 3  # consume '''
+        if self._peek(2) == "\r\n":
+            self.pos += 2
+        elif self._peek(1) == "\n":
+            self.pos += 1
+        end = self.text.find("'''", self.pos)
+        if end < 0:
+            raise ValueError("Unterminated multiline literal string")
+        val = self.text[self.pos : end]
+        self.pos = end + 3
+        extra = 0
+        while extra < 2 and self._peek(1) == "'":
+            val += "'"
+            self.pos += 1
+            extra += 1
+        return val
+
+    def _parse_key_segment(self):
+        self._skip_hws()
+        if self._eof():
+            raise ValueError("Expected TOML key at EOF")
+        ch = self.text[self.pos]
+        if ch == '"':
+            return self._parse_basic_string()
+        if ch == "'":
+            return self._parse_literal_string()
+        m = self._BARE_KEY_RE.match(self.text, self.pos)
+        if not m:
+            raise ValueError("Invalid TOML key at offset %d" % self.pos)
+        self.pos = m.end()
+        return m.group(0)
+
+    def _parse_dotted_key(self):
+        parts = [self._parse_key_segment()]
+        while True:
+            self._skip_hws()
+            if self._peek(1) == ".":
+                self.pos += 1
+                parts.append(self._parse_key_segment())
+            else:
+                break
+        return parts
+
+    def _parse_array(self):
+        self.pos += 1  # consume [
+        items = []
+        while True:
+            self._skip_ws_and_comments()
+            if self._eof():
+                raise ValueError("Unterminated TOML array")
+            if self.text[self.pos] == "]":
+                self.pos += 1
+                return items
+            items.append(self._parse_value())
+            self._skip_ws_and_comments()
+            if self._peek(1) == ",":
+                self.pos += 1
+                continue
+            if self._peek(1) == "]":
+                self.pos += 1
+                return items
+            raise ValueError("Expected ',' or ']' in TOML array at offset %d" % self.pos)
+
+    def _freeze_inline_tree(self, obj):
+        if isinstance(obj, dict):
+            self._frozen_tables.add(id(obj))
+            for val in obj.values():
+                self._freeze_inline_tree(val)
+        elif isinstance(obj, list):
+            for item in obj:
+                self._freeze_inline_tree(item)
+
+    def _parse_inline_table(self):
+        self.pos += 1  # consume {
+        table = {}
+        self._skip_hws()
+        if self._peek(1) == "}":
+            self.pos += 1
+            self._freeze_inline_tree(table)
+            return table
+        while True:
+            self._skip_hws()
+            key_parts = self._parse_dotted_key()
+            self._skip_hws()
+            if self._peek(1) != "=":
+                raise ValueError("Expected '=' in inline table at offset %d" % self.pos)
+            self.pos += 1
+            val = self._parse_value()
+            self._assign_nested(table, key_parts, val)
+            self._skip_hws()
+            if self._peek(1) == ",":
+                self.pos += 1
+                continue
+            if self._peek(1) == "}":
+                self.pos += 1
+                self._freeze_inline_tree(table)
+                return table
+            raise ValueError("Expected ',' or '}' in inline table at offset %d" % self.pos)
+
+    def _parse_value(self):
+        self._skip_hws()
+        if self._eof():
+            raise ValueError("Expected TOML value at EOF")
+        if self._peek(3) == '"""':
+            return self._parse_multiline_basic_string()
+        if self._peek(3) == "'''":
+            return self._parse_multiline_literal_string()
+        ch = self.text[self.pos]
+        if ch == '"':
+            return self._parse_basic_string()
+        if ch == "'":
+            return self._parse_literal_string()
+        if ch == "[":
+            return self._parse_array()
+        if ch == "{":
+            return self._parse_inline_table()
+        # Scalar token (bool or number)
+        start = self.pos
+        while self.pos < self.n and self.text[self.pos] not in (
+            " ",
+            "\t",
+            "\r",
+            "\n",
+            "#",
+            ",",
+            "]",
+            "}",
+        ):
+            self.pos += 1
+        token = self.text[start : self.pos]
+        if token == "true":
+            return True
+        if token == "false":
+            return False
+        cleaned = token.replace("_", "")
+        try:
+            if cleaned.startswith(("0x", "0o", "0b")):
+                return int(cleaned, 0)
+            if any(c in cleaned for c in (".", "e", "E")):
+                return float(cleaned)
+            return int(cleaned, 10)
+        except ValueError as exc:
+            raise ValueError(
+                "Unsupported TOML value %r at offset %d (Python 3.11+ tomllib required for dates/times)"
+                % (token, start)
+            ) from exc
+
+    def _assign_nested(self, target, parts, value):
+        cur = target
+        for seg in parts[:-1]:
+            if id(cur) in self._frozen_tables:
+                raise ValueError("Cannot modify inline TOML table on %r" % seg)
+            existing = cur.get(seg)
+            if existing is None:
+                existing = {}
+                cur[seg] = existing
+                self._dotted_tables.add(id(existing))
+            elif isinstance(existing, dict):
+                if id(existing) in self._frozen_tables:
+                    raise ValueError("Cannot modify inline TOML table on %r" % seg)
+                if id(existing) in self._explicit_tables:
+                    raise ValueError(
+                        "Cannot extend explicitly defined TOML table %r via dotted key" % seg
+                    )
+            else:
+                raise ValueError("TOML key conflict on %r" % seg)
+            cur = existing
+        leaf = parts[-1]
+        if id(cur) in self._frozen_tables:
+            raise ValueError("Cannot modify inline TOML table on %r" % leaf)
+        if leaf in cur:
+            raise ValueError("Duplicate TOML key %r" % leaf)
+        cur[leaf] = value
+
+    def _ensure_table(self, root, parts, is_array=False):
+        cur = root
+        for seg in parts[:-1]:
+            existing = cur.get(seg)
+            if existing is None:
+                existing = {}
+                cur[seg] = existing
+            elif (
+                isinstance(existing, list)
+                and id(existing) in self._array_tables
+                and existing
+                and isinstance(existing[-1], dict)
+            ):
+                existing = existing[-1]
+            elif isinstance(existing, dict):
+                if id(existing) in self._frozen_tables:
+                    raise ValueError("Cannot reopen inline TOML table %r" % seg)
+            else:
+                raise ValueError("TOML table conflict on %r" % seg)
+            cur = existing
+        leaf = parts[-1]
+        if is_array:
+            arr = cur.get(leaf)
+            if arr is None:
+                arr = []
+                cur[leaf] = arr
+                self._array_tables.add(id(arr))
+            elif not isinstance(arr, list) or id(arr) not in self._array_tables:
+                raise ValueError("TOML array-of-tables conflict on %r" % leaf)
+            item = {}
+            arr.append(item)
+            self._explicit_tables.add(id(item))
+            return item
+        existing = cur.get(leaf)
+        if existing is None:
+            existing = {}
+            cur[leaf] = existing
+            self._explicit_tables.add(id(existing))
+            return existing
+        if isinstance(existing, dict):
+            if (
+                id(existing) in self._explicit_tables
+                or id(existing) in self._dotted_tables
+                or id(existing) in self._frozen_tables
+            ):
+                raise ValueError("Duplicate TOML table %r" % ".".join(parts))
+            self._explicit_tables.add(id(existing))
+            return existing
+        raise ValueError("TOML table conflict on %r" % leaf)
+
+    def parse(self):
+        root = {}
+        current = root
+        while True:
+            self._skip_ws_and_comments()
+            if self._eof():
+                return root
+            if self._peek(2) == "[[":
+                self.pos += 2
+                parts = self._parse_dotted_key()
+                self._skip_hws()
+                if self._peek(2) != "]]":
+                    raise ValueError("Expected ']]' at offset %d" % self.pos)
+                self.pos += 2
+                self._expect_line_end()
+                current = self._ensure_table(root, parts, is_array=True)
+            elif self._peek(1) == "[":
+                self.pos += 1
+                parts = self._parse_dotted_key()
+                self._skip_hws()
+                if self._peek(1) != "]":
+                    raise ValueError("Expected ']' at offset %d" % self.pos)
+                self.pos += 1
+                self._expect_line_end()
+                current = self._ensure_table(root, parts, is_array=False)
+            else:
+                key_parts = self._parse_dotted_key()
+                self._skip_hws()
+                if self._peek(1) != "=":
+                    raise ValueError("Expected '=' at offset %d" % self.pos)
+                self.pos += 1
+                val = self._parse_value()
+                self._expect_line_end()
+                self._assign_nested(current, key_parts, val)
 
 
-def parse_profile_top_level_config(profile_path):
+def _parse_toml_fallback(text):
+    return _SimpleTomlParser(text).parse()
+
+
+def _parse_top_level_toml_strings_fallback(text):
+    data = _parse_toml_fallback(text)
+    return {
+        key: data[key]
+        for key in ("model", "model_reasoning_effort", "model_catalog_json")
+        if isinstance(data.get(key), str)
+    }
+
+
+def _wildmatch_ci(name, pattern):
+    regex = "^" + re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".") + r"\Z"
+    return bool(re.match(regex, name, re.IGNORECASE))
+
+
+def _is_enforced_excluded_env_var(name):
+    if any(_wildmatch_ci(name, pat) for pat in DEFAULT_SHELL_ENV_EXCLUDES):
+        return True
+    if any(_wildmatch_ci(name, pat) for pat in SHELL_ENV_EXCLUDES):
+        return True
+    return bool(SECRET_NAME_PATTERN.search(name))
+
+
+def parse_profile_config(profile_path):
     try:
-        text = profile_path.read_text(encoding="utf-8")
+        text = Path(profile_path).read_text(encoding="utf-8")
     except OSError as exc:
         raise CodexRunError("Failed to read profile config %s: %s" % (profile_path, exc)) from exc
     try:
         import tomllib
     except ImportError:
-        return _parse_top_level_toml_strings_fallback(text)
+        tomllib = None
     try:
-        data = tomllib.loads(text)
+        if tomllib is not None:
+            data = tomllib.loads(text)
+        else:
+            data = _parse_toml_fallback(text)
     except Exception as exc:
         raise CodexRunError("Failed to parse profile config %s: %s" % (profile_path, exc)) from exc
+    if not isinstance(data, dict):
+        raise CodexRunError("Profile config %s must define a TOML table." % profile_path)
+    return data
+
+
+def _to_json_safe(value):
+    if isinstance(value, dict):
+        return {str(k): _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_json_safe(item) for item in value]
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
+    return value
+
+
+def build_profile_thread_config(profile_path, environment=None, model=None, effort=None):
+    """Build JSON-RPC thread `config` dict and `modelProvider` from `<profile>.config.toml`.
+
+    Codex CLI 0.173+ rejects `--profile` on `app-server`; passing the layered profile
+    settings via `thread/start` and `thread/resume` `config` keeps them off process
+    `argv`, preserves `--strict-config` validation, and enforces codex-run's security
+    invariants on top.
+    """
+    env = os.environ if environment is None else environment
+    raw = _to_json_safe(parse_profile_config(profile_path))
+
+    # Codex app-server splits top-level `config` override keys on '.' and applies them
+    # in HashMap order. Reject literal dotted top-level keys targeting protected roots
+    # so a profile cannot bypass enforced security invariants via quoted dotted keys.
+    for key in raw:
+        if "." in key:
+            root_seg = key.split(".", 1)[0]
+            if root_seg in PROTECTED_PROFILE_CONFIG_ROOTS:
+                raise CodexRunError(
+                    "Profile config %s contains disallowed dotted key %r conflicting with enforced settings."
+                    % (profile_path, key)
+                )
+
+    cfg = dict(raw)
+
+    catalog_raw = cfg.get("model_catalog_json")
+    if isinstance(catalog_raw, str) and catalog_raw.strip():
+        expanded_catalog = expand_path_with_env(
+            catalog_raw.strip(), env, base_dir=Path(profile_path).parent
+        )
+        cfg["model_catalog_json"] = fs_to_utf8_text(expanded_catalog)
+
+    if model is not None:
+        cfg["model"] = model
+    if effort is not None:
+        cfg["model_reasoning_effort"] = effort
+
+    # Enforce codex-run non-interactive and secret-exclusion invariants on top of profile.
+    cfg["allow_login_shell"] = False
+
+    raw_shell_env = cfg.get("shell_environment_policy")
+    if raw_shell_env is not None and not isinstance(raw_shell_env, dict):
+        raise CodexRunError(
+            "Profile config %s has non-table 'shell_environment_policy'." % profile_path
+        )
+    shell_env = dict(raw_shell_env) if isinstance(raw_shell_env, dict) else {}
+
+    # Fold table-form `filters` into `exclude` / `include_only` because Codex rejects
+    # mixing `filters` with `exclude` (which codex-run enforces on CLI and thread config).
+    raw_filters = shell_env.pop("filters", None)
+    filter_excludes = []
+    filter_includes = []
+    if raw_filters is not None:
+        if shell_env.get("exclude") is not None or shell_env.get("include_only") is not None:
+            raise CodexRunError(
+                "Profile config %s cannot mix shell_environment_policy.filters with exclude or include_only."
+                % profile_path
+            )
+        if not isinstance(raw_filters, dict):
+            raise CodexRunError(
+                "Profile config %s has non-table 'shell_environment_policy.filters'." % profile_path
+            )
+        for pat, action in raw_filters.items():
+            if not isinstance(pat, str) or action not in ("include", "exclude"):
+                raise CodexRunError(
+                    "Profile config %s has invalid shell_environment_policy.filters entry %r=%r."
+                    % (profile_path, pat, action)
+                )
+            if action == "exclude":
+                filter_excludes.append(pat)
+            else:
+                filter_includes.append(pat)
+
+    shell_env["ignore_default_excludes"] = False
+    shell_env["experimental_use_profile"] = False
+
+    existing_excludes = shell_env.get("exclude")
+    if existing_excludes is not None and not isinstance(existing_excludes, list):
+        raise CodexRunError(
+            "Profile config %s has non-list 'shell_environment_policy.exclude'." % profile_path
+        )
+    merged_excludes = list(SHELL_ENV_EXCLUDES)
+    for item in (existing_excludes or []) + filter_excludes:
+        if isinstance(item, str) and item not in merged_excludes:
+            merged_excludes.append(item)
+    shell_env["exclude"] = merged_excludes
+
+    # Codex applies `set` AFTER default/custom excludes. Strip excluded sensitive keys,
+    # shell startup hijack vars, and anti-nesting overrides from `set`, then force
+    # CODEX_RUN_ACTIVE="1" so `inherit = "core"|"none"` or broad `exclude` cannot strip it.
+    raw_set = shell_env.get("set")
+    if raw_set is not None and not isinstance(raw_set, dict):
+        raise CodexRunError(
+            "Profile config %s has non-table 'shell_environment_policy.set'." % profile_path
+        )
+    sanitized_set = {}
+    if isinstance(raw_set, dict):
+        for k, v in raw_set.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            upper_k = k.upper()
+            if upper_k in STRIPPED_SHELL_STARTUP_VARS:
+                continue
+            if upper_k in ACTIVE_MARKERS:
+                continue
+            if _is_enforced_excluded_env_var(k):
+                continue
+            sanitized_set[k] = v
+    sanitized_set[DELEGATE_MARKER] = "1"
+    shell_env["set"] = sanitized_set
+
+    # Codex applies `include_only` LAST (after `set`). Ensure CODEX_RUN_ACTIVE is retained
+    # whenever a non-empty `include_only` whitelist is configured.
+    raw_include_only = shell_env.get("include_only")
+    if raw_include_only is not None and not isinstance(raw_include_only, list):
+        raise CodexRunError(
+            "Profile config %s has non-list 'shell_environment_policy.include_only'."
+            % profile_path
+        )
+    combined_includes = [
+        item for item in ((raw_include_only or []) + filter_includes) if isinstance(item, str)
+    ]
+    if combined_includes:
+        if not any(_wildmatch_ci(DELEGATE_MARKER, pat) for pat in combined_includes):
+            combined_includes.append(DELEGATE_MARKER)
+        shell_env["include_only"] = combined_includes
+    elif "include_only" in shell_env:
+        shell_env["include_only"] = []
+
+    cfg["shell_environment_policy"] = shell_env
+
+    tools_cfg = dict(cfg["tools"]) if isinstance(cfg.get("tools"), dict) else {}
+    rui_cfg = (
+        dict(tools_cfg["experimental_request_user_input"])
+        if isinstance(tools_cfg.get("experimental_request_user_input"), dict)
+        else {}
+    )
+    rui_cfg["enabled"] = False
+    tools_cfg["experimental_request_user_input"] = rui_cfg
+    cfg["tools"] = tools_cfg
+
+    provider = cfg.get("model_provider")
+    model_provider = provider.strip() if isinstance(provider, str) and provider.strip() else None
+    return cfg, model_provider
+
+
+def parse_profile_top_level_config(profile_path):
+    data = parse_profile_config(profile_path)
     return {
         key: data[key]
         for key in ("model", "model_reasoning_effort", "model_catalog_json")
@@ -567,11 +1302,16 @@ def read_task(stdin, stderr, prompt_file=None):
         p = Path(prompt_file).expanduser()
         if not p.is_file():
             raise CodexRunError("Prompt file does not exist: %s" % prompt_file)
-        task = p.read_text(encoding="utf-8")
+        try:
+            task = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise CodexRunError("Failed to read prompt file %s: %s" % (prompt_file, exc)) from exc
     else:
-        if stdin.isatty():
-            print("Enter the bounded task, then send EOF:", file=stderr)
-        task = stdin.read()
+        if hasattr(stdin, "isatty") and stdin.isatty():
+            raise CodexRunError(
+                "No task was provided and stdin is a TTY; pass a positional prompt, --prompt-file, or pipe UTF-8 input on stdin."
+            )
+        task = read_stdin_utf8(stdin)
     if not task.strip():
         raise CodexRunError("No task was provided.")
     return task
@@ -594,7 +1334,10 @@ def build_app_server_command(
     exclude_toml = "[" + ", ".join(json.dumps(item) for item in SHELL_ENV_EXCLUDES) + "]"
     command = [codex_bin]
     if profile:
-        command.extend(["--profile", profile, "--strict-config"])
+        # Codex CLI 0.173+ rejects `--profile` on `app-server`; profile layers are
+        # passed via `thread/start` / `thread/resume` `config`, while `--strict-config`
+        # still validates those overrides.
+        command.append("--strict-config")
     command.extend(
         [
             "-c",
@@ -602,7 +1345,11 @@ def build_app_server_command(
             "-c",
             "shell_environment_policy.ignore_default_excludes=false",
             "-c",
+            "shell_environment_policy.experimental_use_profile=false",
+            "-c",
             "shell_environment_policy.exclude=%s" % exclude_toml,
+            "-c",
+            'shell_environment_policy.set.%s="1"' % DELEGATE_MARKER,
             "-c",
             "tools.experimental_request_user_input.enabled=false",
             "--sandbox",
@@ -625,8 +1372,12 @@ def save_thread_meta(thread_id, meta, environment=None):
     try:
         path = thread_meta_path(thread_id, environment)
         atomic_write_text(path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
-    except Exception:
-        pass
+    except CodexRunError:
+        raise
+    except Exception as exc:
+        raise CodexRunError(
+            "Failed to save thread metadata for %s: %s" % (thread_id, exc)
+        ) from exc
 
 
 def load_thread_meta(thread_id, environment=None):
@@ -679,9 +1430,17 @@ def acquire_thread_lock(thread_id, environment=None):
     The `.lock` file is intentionally kept on disk after unlock to avoid the
     classic POSIX `flock + unlink` inode replacement race.
     """
-    lock_path = state_root(environment) / "active" / ("%s.lock" % thread_id)
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    active_dir = _ensure_private_dir(
+        _resolve_state_root_path(environment) / "active",
+        label="active state directory",
+    )
+    lock_path = active_dir / ("%s.lock" % thread_id)
+    try:
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise CodexRunError(
+            "Failed to open thread lock %s: %s" % (fs_to_utf8_text(lock_path), exc)
+        ) from exc
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
@@ -706,15 +1465,92 @@ def release_thread_lock(lock_fd):
         pass
 
 
+def _short_sock_dir_path():
+    return Path("/tmp") / ("codex-run-%d" % os.getuid())
+
+
 def _ensure_private_short_sock_dir():
     """Return a private `/tmp/codex-run-<uid>` directory safe on multi-user Linux/macOS."""
-    short_dir = Path("/tmp") / ("codex-run-%d" % os.getuid())
-    short_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    st = os.lstat(str(short_dir))
-    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-        raise CodexRunError("Unsafe socket directory ownership or symlink at %s" % short_dir)
-    os.chmod(str(short_dir), 0o700)
-    return short_dir
+    return _ensure_private_dir(_short_sock_dir_path(), label="fallback socket directory")
+
+
+def _state_root_hash8(environment=None):
+    root = _resolve_state_root_path(environment)
+    try:
+        canon = os.path.realpath(str(root))
+    except OSError:
+        canon = os.path.abspath(str(root))
+    return hashlib.sha256(os.fsencode(canon)).hexdigest()[:8]
+
+
+def _fallback_socket_path(thread_id, environment=None, ensure_dir=False):
+    base_dir = _ensure_private_short_sock_dir() if ensure_dir else _short_sock_dir_path()
+    return base_dir / ("%s-%s.sock" % (_state_root_hash8(environment), thread_id))
+
+
+_SOCK_FALLBACK_ERRNOS = frozenset(
+    e
+    for e in (
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "ENAMETOOLONG", None),
+        getattr(errno, "EAFNOSUPPORT", None),
+    )
+    if e is not None
+)
+
+
+class _SteerRequest:
+    """Thread-safe steer request with atomic claim/abandon state to prevent ghost execution."""
+
+    __slots__ = ("req", "deadline", "lock", "claimed", "abandoned", "replied", "reply_q")
+
+    def __init__(self, req, deadline=None):
+        self.req = req
+        self.deadline = deadline
+        self.lock = threading.Lock()
+        self.claimed = False
+        self.abandoned = False
+        self.replied = False
+        self.reply_q = queue.Queue(maxsize=1)
+
+    def is_abandoned(self):
+        with self.lock:
+            if (
+                not self.abandoned
+                and not self.claimed
+                and self.deadline is not None
+                and time.monotonic() >= self.deadline
+            ):
+                self.abandoned = True
+            return self.abandoned
+
+    def try_claim(self):
+        with self.lock:
+            if self.abandoned or self.claimed:
+                return False
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                self.abandoned = True
+                return False
+            self.claimed = True
+            return True
+
+    def try_abandon(self):
+        with self.lock:
+            if self.claimed:
+                return False
+            self.abandoned = True
+            return True
+
+    def reply(self, payload):
+        with self.lock:
+            if self.replied:
+                return
+            self.replied = True
+            try:
+                self.reply_q.put_nowait(payload)
+            except queue.Full:
+                pass
 
 
 class SteerServer:
@@ -724,47 +1560,94 @@ class SteerServer:
         self.thread_id = thread_id
         self.handler = handler
         self.environment = environment
-        self.meta_path = active_meta_path(thread_id, environment)
-        preferred_sock = active_socket_path(thread_id, environment)
+        active_dir = _resolve_state_root_path(environment) / "active"
+        self.meta_path = active_dir / ("%s.json" % thread_id)
+        preferred_sock = active_dir / ("%s.sock" % thread_id)
         # Keep AF_UNIX path well below macOS (104B) and Linux (108B) sun_path limits.
-        if len(str(preferred_sock).encode("utf-8")) <= 95:
+        if len(os.fsencode(str(preferred_sock))) <= SOCKET_PATH_MAX_BYTES:
             self.sock_path = preferred_sock
+            self._used_fallback = False
         else:
-            self.sock_path = _ensure_private_short_sock_dir() / ("%s.sock" % thread_id)
+            self.sock_path = _fallback_socket_path(thread_id, environment, ensure_dir=False)
+            self._used_fallback = True
         self._lock_fd = lock_fd
+        self._bound_sock_path = None
+        self._meta_written = False
         self._server = None
         self._thread = None
         self._closed = False
 
+    def _bind_unix_socket(self, sock_path):
+        _ensure_private_dir(sock_path.parent, label="steer socket directory")
+        sp = str(sock_path)
+        if os.path.lexists(sp):
+            try:
+                st = os.lstat(sp)
+            except OSError as exc:
+                raise CodexRunError(
+                    "Cannot inspect existing steer socket path %s: %s"
+                    % (fs_to_utf8_text(sp), exc)
+                ) from exc
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISSOCK(st.st_mode)
+                or st.st_uid != os.getuid()
+            ):
+                raise CodexRunError(
+                    "Refusing to replace non-socket, symlink, or foreign path at %s"
+                    % fs_to_utf8_text(sp)
+                )
+            try:
+                os.unlink(sp)
+            except OSError as exc:
+                raise CodexRunError(
+                    "Failed to remove stale steer socket %s: %s" % (fs_to_utf8_text(sp), exc)
+                ) from exc
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(sp)
+            try:
+                os.chmod(sp, 0o600)
+            except OSError:
+                pass
+            srv.listen(4)
+            srv.settimeout(0.2)
+            return srv
+        except BaseException:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            raise
+
     def start(self, initial_meta=None):
-        self.sock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.meta_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _ensure_private_dir(self.meta_path.parent, label="active state directory")
         if self._lock_fd is None:
             self._lock_fd = acquire_thread_lock(self.thread_id, self.environment)
         try:
-            if self.sock_path.exists() or self.sock_path.is_symlink():
-                self.sock_path.unlink()
-        except OSError:
-            pass
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.sock_path))
-        try:
-            os.chmod(self.sock_path, 0o600)
-        except OSError:
-            pass
-        srv.listen(4)
-        srv.settimeout(0.2)
+            srv = self._bind_unix_socket(self.sock_path)
+        except OSError as exc:
+            if not self._used_fallback and exc.errno in _SOCK_FALLBACK_ERRNOS:
+                self.sock_path = _fallback_socket_path(
+                    self.thread_id, self.environment, ensure_dir=True
+                )
+                self._used_fallback = True
+                srv = self._bind_unix_socket(self.sock_path)
+            else:
+                raise
         self._server = srv
+        self._bound_sock_path = self.sock_path
         meta = dict(initial_meta or {})
         meta.update(
             {
                 "thread_id": self.thread_id,
                 "pid": os.getpid(),
-                "socket_path": str(self.sock_path),
+                "socket_path": fs_to_utf8_text(self.sock_path),
                 "started_at": time.time(),
             }
         )
         atomic_write_text(self.meta_path, json.dumps(meta, ensure_ascii=False) + "\n")
+        self._meta_written = True
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
 
@@ -808,60 +1691,224 @@ class SteerServer:
             self._thread.join(timeout=1.0)
             self._thread = None
         if self._lock_fd is not None:
-            for p in (self.sock_path, self.meta_path):
+            uid = os.getuid()
+            if self._bound_sock_path is not None:
+                sp = str(self._bound_sock_path)
                 try:
-                    if p.exists() or p.is_symlink():
-                        p.unlink()
+                    if os.path.lexists(sp):
+                        st = os.lstat(sp)
+                        if (
+                            not stat.S_ISLNK(st.st_mode)
+                            and stat.S_ISSOCK(st.st_mode)
+                            and st.st_uid == uid
+                        ):
+                            os.unlink(sp)
                 except OSError:
                     pass
+                self._bound_sock_path = None
+            if self._meta_written:
+                mp = str(self.meta_path)
+                try:
+                    if os.path.lexists(mp):
+                        st = os.lstat(mp)
+                        if (
+                            not stat.S_ISLNK(st.st_mode)
+                            and stat.S_ISREG(st.st_mode)
+                            and st.st_uid == uid
+                        ):
+                            os.unlink(mp)
+                except OSError:
+                    pass
+                self._meta_written = False
             release_thread_lock(self._lock_fd)
             self._lock_fd = None
 
 
-def steer_active_run(thread_id, message, timeout=10.0, environment=None):
-    """Send a mid-turn steer message to a currently running codex_run.py process."""
-    validate_thread_id(thread_id)
-    if not message or not message.strip():
-        raise CodexRunError("Steer message cannot be empty.")
-    meta_file = active_meta_path(thread_id, environment)
-    sock_file = active_socket_path(thread_id, environment)
-    if meta_file.is_file():
-        try:
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            if meta.get("socket_path"):
-                sock_file = Path(meta["socket_path"])
-        except Exception:
-            pass
-    if not sock_file.exists():
+def _validate_steer_socket_path(sock_file, thread_id, environment=None):
+    sock_path = Path(sock_file)
+    if not sock_path.is_absolute():
+        raise CodexRunError(
+            "Refusing to connect to relative steer socket path for thread %s." % thread_id
+        )
+    parent = sock_path.parent
+    try:
+        parent_st = os.lstat(str(parent))
+    except FileNotFoundError as exc:
+        raise CodexRunError(
+            "No active codex-run turn found for thread %s (socket directory not present); use --resume instead."
+            % thread_id
+        ) from exc
+    except OSError as exc:
+        raise CodexRunError(
+            "Unsafe steer socket directory for thread %s: %s" % (thread_id, exc)
+        ) from exc
+
+    uid = os.getuid()
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        raise CodexRunError(
+            "Refusing to connect via symlinked or non-directory steer socket parent: %s"
+            % fs_to_utf8_text(parent)
+        )
+    if parent_st.st_uid != uid:
+        raise CodexRunError(
+            "Refusing to connect to steer socket directory owned by another user: %s"
+            % fs_to_utf8_text(parent)
+        )
+    if (parent_st.st_mode & 0o077) != 0:
+        raise CodexRunError(
+            "Refusing to connect to steer socket in non-0700 directory: %s"
+            % fs_to_utf8_text(parent)
+        )
+
+    active_dir = _resolve_state_root_path(environment) / "active"
+    short_dir = _short_sock_dir_path()
+    trusted_parents = set()
+    exact_allowed = set()
+    if not os.path.islink(str(active_dir)):
+        active_real = os.path.realpath(str(active_dir))
+        trusted_parents.add(active_real)
+        exact_allowed.add(os.path.join(active_real, "%s.sock" % thread_id))
+    if not os.path.islink(str(short_dir)):
+        short_real = os.path.realpath(str(short_dir))
+        trusted_parents.add(short_real)
+        exact_allowed.add(
+            os.path.join(short_real, "%s-%s.sock" % (_state_root_hash8(environment), thread_id))
+        )
+
+    parent_real = os.path.realpath(str(parent))
+    if parent_real not in trusted_parents:
+        raise CodexRunError(
+            "Refusing to connect to steer socket outside trusted state directories: %s"
+            % fs_to_utf8_text(sock_path)
+        )
+
+    candidate_canon = os.path.join(parent_real, sock_path.name)
+    if candidate_canon not in exact_allowed:
+        raise CodexRunError(
+            "Refusing to connect to steer socket that does not match expected endpoint for thread %s: %s"
+            % (thread_id, fs_to_utf8_text(sock_path))
+        )
+
+    try:
+        sock_st = os.lstat(str(sock_path))
+    except FileNotFoundError as exc:
         raise CodexRunError(
             "No active codex-run turn found for thread %s (socket not present); use --resume instead."
             % thread_id
+        ) from exc
+    except OSError as exc:
+        raise CodexRunError(
+            "Cannot inspect steer socket for thread %s: %s" % (thread_id, exc)
+        ) from exc
+
+    if stat.S_ISLNK(sock_st.st_mode) or not stat.S_ISSOCK(sock_st.st_mode):
+        raise CodexRunError(
+            "Refusing to connect to unsafe non-socket or symlink path: %s"
+            % fs_to_utf8_text(sock_path)
         )
+    if sock_st.st_uid != uid:
+        raise CodexRunError(
+            "Refusing to connect to steer socket owned by another user: %s"
+            % fs_to_utf8_text(sock_path)
+        )
+
+
+def steer_active_run(thread_id, message, timeout=10.0, environment=None):
+    """Send a mid-turn steer message to a currently running codex_run.py process."""
+    env = os.environ if environment is None else environment
+    validate_not_nested(env)
+    validate_thread_id(thread_id)
+    if not message or not message.strip():
+        raise CodexRunError("Steer message cannot be empty.")
+    try:
+        timeout_val = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise CodexRunError("Steer timeout must be a finite positive number.") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise CodexRunError("Steer timeout must be a finite positive number.")
+
+    meta_file = _resolve_state_root_path(env) / "active" / ("%s.json" % thread_id)
+    sock_file = _resolve_state_root_path(env) / "active" / ("%s.sock" % thread_id)
+    if len(os.fsencode(str(sock_file))) > SOCKET_PATH_MAX_BYTES:
+        sock_file = _fallback_socket_path(thread_id, env, ensure_dir=False)
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and isinstance(meta.get("socket_path"), str) and meta["socket_path"]:
+                sock_file = Path(utf8_text_to_fs(meta["socket_path"]))
+        except Exception:
+            pass
+    _validate_steer_socket_path(sock_file, thread_id, env)
+    deadline = time.monotonic() + timeout_val
+    sent_payload = False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out before connecting to active turn socket")
+            sock.settimeout(rem)
             sock.connect(str(sock_file))
-            payload = json.dumps({"action": "steer", "text": message}, ensure_ascii=False) + "\n"
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out before sending steer request")
+            margin = min(0.5, rem * 0.35) if rem > 0.04 else rem * 0.5
+            server_budget = max(0.005, rem - margin)
+            deadline_epoch = time.time() + server_budget
+            payload = (
+                json.dumps(
+                    {
+                        "action": "steer",
+                        "text": message,
+                        "timeout": round(server_budget, 4),
+                        "deadline_epoch": deadline_epoch,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            sock.settimeout(rem)
             sock.sendall(payload.encode("utf-8"))
+            sent_payload = True
             raw = b""
             while len(raw) < 1024 * 1024:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("timed out waiting for steer response")
+                sock.settimeout(rem)
                 chunk = sock.recv(65536)
                 if not chunk:
                     break
                 raw += chunk
                 if b"\n" in raw:
                     break
+    except socket.timeout as exc:
+        if sent_payload:
+            raise CodexRunError(
+                "Timed out waiting for steer response for thread %s; delivery status is unknown "
+                "(the steer may have already been dispatched -- check the active run before retrying)."
+                % thread_id
+            ) from exc
+        raise CodexRunError(
+            "Timed out connecting to active turn socket for thread %s: %s (use --resume if the turn already finished)."
+            % (thread_id, exc)
+        ) from exc
     except OSError as exc:
         raise CodexRunError(
             "Failed to connect to active turn socket for thread %s: %s (use --resume if the turn already finished)."
             % (thread_id, exc)
-        )
+        ) from exc
     if not raw.strip():
         raise CodexRunError("Empty response from active turn socket for thread %s." % thread_id)
-    resp = json.loads(raw.decode("utf-8", errors="replace").strip())
-    if not resp.get("ok"):
+    try:
+        resp = json.loads(raw.decode("utf-8", errors="replace").strip())
+    except ValueError as exc:
         raise CodexRunError(
-            "Steer rejected for thread %s: %s" % (thread_id, resp.get("error") or "unknown error")
+            "Invalid response from active turn socket for thread %s: %s" % (thread_id, exc)
+        ) from exc
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        err_msg = resp.get("error") if isinstance(resp, dict) else "invalid response"
+        raise CodexRunError(
+            "Steer rejected for thread %s: %s" % (thread_id, err_msg or "unknown error")
         )
     return resp
 
@@ -881,6 +1928,15 @@ def _start_stream_reader(stream, tag, out_queue):
     return t
 
 
+def _canonical_target_path(raw_path):
+    target = Path(raw_path).expanduser()
+    try:
+        parent = target.parent.resolve(strict=True)
+    except OSError:
+        parent = Path(os.path.abspath(str(target.parent)))
+    return parent / target.name
+
+
 def run_codex_app_server(
     task,
     cwd,
@@ -894,11 +1950,136 @@ def run_codex_app_server(
     output_file=None,
     stderr=sys.stderr,
     environment=None,
+    startup_cwd=None,
 ):
     environment = os.environ if environment is None else environment
     validate_not_nested(environment)
 
+    try:
+        timeout_val = float(timeout_seconds)
+    except (TypeError, ValueError) as exc:
+        raise CodexRunError("--timeout must be a finite positive number.") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise CodexRunError("--timeout must be a finite positive number.")
+
+    if thread_id_file and output_file:
+        if _canonical_target_path(thread_id_file) == _canonical_target_path(output_file):
+            raise CodexRunError("--session-id-file and --output cannot point to the same file.")
+
+    base_cwd = os.getcwd() if startup_cwd is None else str(startup_cwd)
     pre_lock_fd = None
+    zdotdir = None
+    steer_server = None
+    proc = None
+    watchdog = None
+    watchdog_fired = threading.Event()
+    loop_closed = threading.Event()
+    event_q = queue.Queue()
+    next_rpc_id = 10
+
+    def send_rpc(payload):
+        if proc is None or proc.stdin is None:
+            raise CodexRunError("codex app-server stdin is closed.")
+        try:
+            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except OSError as exc:
+            raise CodexRunError("Failed to write to codex app-server stdin: %s" % exc) from exc
+
+    def handle_socket_request(req):
+        if not isinstance(req, dict):
+            return {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "Invalid steer request payload.",
+            }
+        if loop_closed.is_set():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "Turn already finished; use --resume instead.",
+            }
+        raw_deadline = req.get("deadline_epoch")
+        raw_timeout = req.get("timeout")
+        has_deadline = (
+            isinstance(raw_deadline, (int, float))
+            and not isinstance(raw_deadline, bool)
+            and math.isfinite(raw_deadline)
+        )
+        has_timeout = (
+            isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            and math.isfinite(raw_timeout)
+            and raw_timeout > 0
+        )
+        server_cap = STEER_WAIT_TIMEOUT
+        if has_timeout:
+            server_cap = min(server_cap, float(raw_timeout))
+        if has_deadline:
+            rem_budget = float(raw_deadline) - time.time()
+            if rem_budget <= 0.0:
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "status": "not_sent",
+                    "error": (
+                        "Timed out before steer was accepted for dispatch; "
+                        "cancelled and will not be executed."
+                    ),
+                }
+            server_budget = min(server_cap, rem_budget)
+        elif has_timeout:
+            if raw_timeout > 0.2:
+                server_budget = min(STEER_WAIT_TIMEOUT, max(0.01, float(raw_timeout) - 0.1))
+            else:
+                server_budget = min(STEER_WAIT_TIMEOUT, max(0.01, float(raw_timeout) * 0.75))
+        else:
+            server_budget = STEER_WAIT_TIMEOUT
+
+        grace = min(0.25, server_budget * 0.2)
+        claim_wait = max(0.0, server_budget - grace)
+        wait_until = time.monotonic() + claim_wait
+        steer_req = _SteerRequest(req, deadline=wait_until)
+        event_q.put(("steer", steer_req))
+        if loop_closed.is_set() and steer_req.try_claim():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "Turn already finished; use --resume instead.",
+            }
+        try:
+            rem_wait = max(0.0, wait_until - time.monotonic())
+            return steer_req.reply_q.get(timeout=rem_wait)
+        except queue.Empty:
+            if steer_req.try_abandon():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "status": "not_sent",
+                    "error": "Timed out before steer was dispatched; cancelled and will not be executed.",
+                }
+            try:
+                return steer_req.reply_q.get(timeout=max(0.01, grace))
+            except queue.Empty:
+                return {
+                    "ok": False,
+                    "status": "unknown",
+                    "dispatched": True,
+                    "error": (
+                        "Steer was already dispatched to codex app-server before timeout; "
+                        "delivery status is unknown (check the active run before retrying)."
+                    ),
+                }
+
+    def _on_watchdog_timeout():
+        watchdog_fired.set()
+        if proc is not None:
+            stop_process_group(proc)
+        event_q.put(("timeout", ""))
+
     try:
         if resume_thread_id:
             resume_thread_id = resolve_thread_id_arg(resume_thread_id)
@@ -913,65 +2094,39 @@ def run_codex_app_server(
             if sandbox is None and saved_meta.get("sandbox"):
                 sandbox = saved_meta.get("sandbox")
             if cwd is None and saved_meta.get("cwd"):
-                cwd = saved_meta.get("cwd")
+                cwd = utf8_text_to_fs(saved_meta.get("cwd"))
 
         sandbox = sandbox or DEFAULT_SANDBOX
-        resolved_cwd = validate_cwd(cwd or os.getcwd())
-        if profile:
-            validate_profile(profile, environment)
+        resolved_cwd = validate_cwd(cwd or base_cwd)
+        profile_path = validate_profile(profile, environment) if profile else None
         resolved_model, resolved_effort = resolve_model_and_effort(
             model, effort, profile=profile, environment=environment
         )
-        codex_bin = find_codex_binary(environment)
+        profile_thread_config = None
+        profile_model_provider = None
+        if profile_path is not None:
+            profile_thread_config, profile_model_provider = build_profile_thread_config(
+                profile_path,
+                environment=environment,
+                model=resolved_model,
+                effort=resolved_effort,
+            )
+        codex_bin = find_codex_binary(environment, startup_cwd=base_cwd)
         prompt_text = build_prompt(profile, task)
-    except BaseException:
-        release_thread_lock(pre_lock_fd)
-        raise
 
-    cmd = build_app_server_command(
-        codex_bin=codex_bin,
-        cwd=resolved_cwd,
-        sandbox=sandbox,
-        profile=profile,
-        model=resolved_model,
-        effort=resolved_effort,
-    )
+        cmd = build_app_server_command(
+            codex_bin=codex_bin,
+            cwd=resolved_cwd,
+            sandbox=sandbox,
+            profile=profile,
+            model=resolved_model,
+            effort=resolved_effort,
+        )
 
-    zdotdir = tempfile.mkdtemp(prefix="codex-run-zdotdir-")
-    child_env = build_child_env(environment, zdotdir)
-    secrets = known_secret_values(environment)
+        zdotdir = tempfile.mkdtemp(prefix="codex-run-zdotdir-")
+        child_env = build_child_env(environment, zdotdir, startup_cwd=base_cwd)
+        secrets = known_secret_values(environment)
 
-    event_q = queue.Queue()
-    steer_server = None
-    proc = None
-    watchdog = None
-    watchdog_fired = threading.Event()
-    next_rpc_id = 10
-
-    def send_rpc(payload):
-        if proc is None or proc.stdin is None:
-            raise CodexRunError("codex app-server stdin is closed.")
-        try:
-            proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-        except OSError as exc:
-            raise CodexRunError("Failed to write to codex app-server stdin: %s" % exc) from exc
-
-    def handle_socket_request(req):
-        reply_q = queue.Queue(maxsize=1)
-        event_q.put(("steer", req, reply_q))
-        try:
-            return reply_q.get(timeout=4.5)
-        except queue.Empty:
-            return {"ok": False, "error": "Timed out waiting for event loop to process steer."}
-
-    def _on_watchdog_timeout():
-        watchdog_fired.set()
-        if proc is not None:
-            stop_process_group(proc)
-        event_q.put(("timeout", ""))
-
-    try:
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -979,6 +2134,8 @@ def run_codex_app_server(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 cwd=str(resolved_cwd),
                 env=child_env,
@@ -987,7 +2144,7 @@ def run_codex_app_server(
         except OSError as exc:
             raise CodexRunError("Failed to start codex app-server: %s" % exc)
 
-        watchdog = threading.Timer(float(timeout_seconds), _on_watchdog_timeout)
+        watchdog = threading.Timer(timeout_val, _on_watchdog_timeout)
         watchdog.daemon = True
         watchdog.start()
 
@@ -1012,13 +2169,13 @@ def run_codex_app_server(
         root_tid = None
         effective_model = resolved_model
         effective_effort = resolved_effort
+        pending_thread_meta = None
         active_root_turn_id = None
         active_subagent_threads = set()
         seen_subagent_threads = set()
         waiting_for_sub_drain = False
         auto_continues = 0
         current_turn_messages = []
-        all_root_messages = []
         queued_steer_texts = []
         pending_live_steers = []
         pending_steer_rpcs = {}
@@ -1030,27 +2187,25 @@ def run_codex_app_server(
         completed_cleanly = False
         done = False
 
-        deadline = time.monotonic() + float(timeout_seconds)
+        deadline = time.monotonic() + timeout_val
 
         def note_subagent_started(sub_tid):
             if sub_tid not in active_subagent_threads:
                 active_subagent_threads.add(sub_tid)
                 seen_subagent_threads.add(sub_tid)
-                print(
+                write_line_utf8(
                     "[codex-run] Subagent started (%s): %d active, %d spawned total"
                     % (sub_tid[:8], len(active_subagent_threads), len(seen_subagent_threads)),
-                    file=stderr,
-                    flush=True,
+                    stderr,
                 )
 
         def note_subagent_finished(sub_tid):
             if sub_tid in active_subagent_threads:
                 active_subagent_threads.discard(sub_tid)
-                print(
+                write_line_utf8(
                     "[codex-run] Subagent finished (%s): %d active, %d spawned total"
                     % (sub_tid[:8], len(active_subagent_threads), len(seen_subagent_threads)),
-                    file=stderr,
-                    flush=True,
+                    stderr,
                 )
 
         def start_turn(text_to_send):
@@ -1077,11 +2232,10 @@ def run_codex_app_server(
             if queued_steer_texts:
                 extra = "\n\nAdditional caller instructions received:\n" + "\n".join(queued_steer_texts)
                 queued_steer_texts.clear()
-            print(
+            write_line_utf8(
                 "[codex-run] All subagents drained; triggering root auto-continue (%d/%d)..."
                 % (auto_continues, MAX_AUTO_CONTINUES),
-                file=stderr,
-                flush=True,
+                stderr,
             )
             start_turn(AUTO_CONTINUE_PROMPT + extra)
 
@@ -1090,10 +2244,12 @@ def run_codex_app_server(
             if not active_root_turn_id or not pending_live_steers:
                 return
             while pending_live_steers:
-                s_text, r_q = pending_live_steers.pop(0)
+                s_text, steer_req = pending_live_steers.pop(0)
+                if not steer_req.try_claim():
+                    continue
                 rpc_id = next_rpc_id
                 next_rpc_id += 1
-                pending_steer_rpcs[rpc_id] = (s_text, r_q)
+                pending_steer_rpcs[rpc_id] = (s_text, steer_req)
                 send_rpc(
                     {
                         "jsonrpc": "2.0",
@@ -1110,11 +2266,7 @@ def run_codex_app_server(
         while not done:
             if watchdog_fired.is_set() or time.monotonic() >= deadline:
                 stop_process_group(proc)
-                print(
-                    "Timed out after %s seconds." % timeout_seconds,
-                    file=stderr,
-                    flush=True,
-                )
+                write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
                 return 124
 
             try:
@@ -1127,11 +2279,7 @@ def run_codex_app_server(
             kind = item[0]
             if kind == "timeout":
                 stop_process_group(proc)
-                print(
-                    "Timed out after %s seconds." % timeout_seconds,
-                    file=stderr,
-                    flush=True,
-                )
+                write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
                 return 124
             if kind == "eof_stdout":
                 stdout_eof = True
@@ -1144,14 +2292,20 @@ def run_codex_app_server(
                 stderr_lines.append(item[1])
                 continue
             if kind == "steer":
-                _, req, reply_q = item
-                steer_text = (req.get("text") or "").strip()
+                _, steer_req = item
+                if steer_req.is_abandoned():
+                    continue
+                req = steer_req.req
+                steer_text = (req.get("text") or "").strip() if isinstance(req, dict) else ""
                 if not steer_text:
-                    reply_q.put({"ok": False, "error": "Empty steer message."})
+                    if steer_req.try_claim():
+                        steer_req.reply({"ok": False, "error": "Empty steer message."})
                 elif active_root_turn_id and not waiting_for_sub_drain:
+                    if not steer_req.try_claim():
+                        continue
                     rpc_id = next_rpc_id
                     next_rpc_id += 1
-                    pending_steer_rpcs[rpc_id] = (steer_text, reply_q)
+                    pending_steer_rpcs[rpc_id] = (steer_text, steer_req)
                     send_rpc(
                         {
                             "jsonrpc": "2.0",
@@ -1165,8 +2319,10 @@ def run_codex_app_server(
                         }
                     )
                 elif waiting_for_sub_drain:
+                    if not steer_req.try_claim():
+                        continue
                     queued_steer_texts.append(steer_text)
-                    reply_q.put(
+                    steer_req.reply(
                         {
                             "ok": True,
                             "thread_id": root_tid,
@@ -1174,7 +2330,9 @@ def run_codex_app_server(
                         }
                     )
                 else:
-                    pending_live_steers.append((steer_text, reply_q))
+                    # Keep unclaimed while queued for the first turn so a timed-out
+                    # client can atomically cancel without ghost execution.
+                    pending_live_steers.append((steer_text, steer_req))
                 continue
 
             if kind != "stdout":
@@ -1207,11 +2365,11 @@ def run_codex_app_server(
                 err = msg.get("error")
                 res = msg.get("result") or {}
                 if rid in pending_steer_rpcs:
-                    s_text, r_q = pending_steer_rpcs.pop(rid)
+                    s_text, steer_req = pending_steer_rpcs.pop(rid)
                     if err:
                         if waiting_for_sub_drain:
                             queued_steer_texts.append(s_text)
-                            r_q.put(
+                            steer_req.reply(
                                 {
                                     "ok": True,
                                     "thread_id": root_tid,
@@ -1219,9 +2377,9 @@ def run_codex_app_server(
                                 }
                             )
                         else:
-                            r_q.put({"ok": False, "error": err.get("message") or str(err)})
+                            steer_req.reply({"ok": False, "error": err.get("message") or str(err)})
                     else:
-                        r_q.put(
+                        steer_req.reply(
                             {
                                 "ok": True,
                                 "thread_id": root_tid,
@@ -1238,19 +2396,24 @@ def run_codex_app_server(
 
                 if rid == 1:
                     send_rpc({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+                    thread_params = {
+                        "cwd": fs_to_utf8_text(resolved_cwd),
+                        "model": resolved_model,
+                        "approvalPolicy": "never",
+                        "sandbox": sandbox,
+                    }
+                    if profile_thread_config is not None:
+                        thread_params["config"] = profile_thread_config
+                    if profile_model_provider:
+                        thread_params["modelProvider"] = profile_model_provider
                     if resume_thread_id:
+                        thread_params["threadId"] = resume_thread_id
                         send_rpc(
                             {
                                 "jsonrpc": "2.0",
                                 "id": 2,
                                 "method": "thread/resume",
-                                "params": {
-                                    "threadId": resume_thread_id,
-                                    "cwd": str(resolved_cwd),
-                                    "model": resolved_model,
-                                    "approvalPolicy": "never",
-                                    "sandbox": sandbox,
-                                },
+                                "params": thread_params,
                             }
                         )
                     else:
@@ -1259,41 +2422,50 @@ def run_codex_app_server(
                                 "jsonrpc": "2.0",
                                 "id": 2,
                                 "method": "thread/start",
-                                "params": {
-                                    "cwd": str(resolved_cwd),
-                                    "model": resolved_model,
-                                    "approvalPolicy": "never",
-                                    "sandbox": sandbox,
-                                },
+                                "params": thread_params,
                             }
                         )
                 elif rid == 2:
                     tid_candidate = (res.get("thread") or {}).get("id")
-                    root_tid = validate_thread_id(tid_candidate)
+                    returned_tid = validate_thread_id(tid_candidate)
+                    if resume_thread_id and returned_tid != resume_thread_id:
+                        turn_failed_msg = (
+                            "thread/resume returned mismatched thread id %s (expected %s)."
+                            % (returned_tid, resume_thread_id)
+                        )
+                        done = True
+                        continue
+                    root_tid = returned_tid
                     effective_model = res.get("model") or resolved_model
                     effective_effort = res.get("reasoningEffort") or resolved_effort
                     meta_obj = {
                         "thread_id": root_tid,
-                        "cwd": str(resolved_cwd),
+                        "cwd": fs_to_utf8_text(resolved_cwd),
                         "sandbox": sandbox,
                         "profile": profile,
                         "model": effective_model,
                         "effort": effective_effort,
                         "updated_at": time.time(),
                     }
+                    pending_thread_meta = meta_obj
                     lock_to_use = pre_lock_fd if resume_thread_id == root_tid else None
-                    pre_lock_fd = None if lock_to_use is not None else pre_lock_fd
                     steer_server = SteerServer(
                         root_tid,
                         handle_socket_request,
                         environment,
                         lock_fd=lock_to_use,
                     )
+                    if lock_to_use is not None:
+                        pre_lock_fd = None
                     steer_server.start(initial_meta=meta_obj)
-                    save_thread_meta(root_tid, meta_obj, environment)
+                    if not resume_thread_id:
+                        # For new threads, record initial metadata immediately; for --resume,
+                        # defer committing threads/<tid>.json until the turn converges cleanly
+                        # so failed/timed-out resumes never escalate saved sandbox permissions.
+                        save_thread_meta(root_tid, meta_obj, environment)
                     if thread_id_file:
                         atomic_write_text(thread_id_file, root_tid + "\n")
-                    print("CODEX_THREAD_ID=%s" % root_tid, file=stderr, flush=True)
+                    write_line_utf8("CODEX_THREAD_ID=%s" % root_tid, stderr)
                     start_turn(prompt_text)
                 else:
                     started_turn_id = (res.get("turn") or {}).get("id")
@@ -1320,7 +2492,6 @@ def run_codex_app_server(
                         txt = item_obj.get("text") or ""
                         if txt.strip():
                             current_turn_messages.append(txt)
-                            all_root_messages.append(txt)
             elif method == "thread/tokenUsage/updated":
                 if tid == root_tid:
                     tu = params.get("tokenUsage") or {}
@@ -1369,11 +2540,10 @@ def run_codex_app_server(
                     else:
                         if len(active_subagent_threads) > 0 and auto_continues < MAX_AUTO_CONTINUES:
                             waiting_for_sub_drain = True
-                            print(
+                            write_line_utf8(
                                 "[codex-run] Root turn ended early without wait_agent: %d subagent(s) still active; waiting for drain..."
                                 % len(active_subagent_threads),
-                                file=stderr,
-                                flush=True,
+                                stderr,
                             )
                         elif queued_steer_texts and auto_continues < MAX_AUTO_CONTINUES:
                             waiting_for_sub_drain = True
@@ -1388,21 +2558,52 @@ def run_codex_app_server(
                             completed_cleanly = True
                             done = True
 
+        loop_closed.set()
+        while True:
+            try:
+                leftover = event_q.get_nowait()
+            except queue.Empty:
+                break
+            if leftover[0] == "steer":
+                steer_req = leftover[1]
+                if steer_req.try_claim():
+                    steer_req.reply(
+                        {
+                            "ok": False,
+                            "cancelled": True,
+                            "status": "not_sent",
+                            "error": "Turn already finished; use --resume instead.",
+                        }
+                    )
         while pending_live_steers:
-            _, r_q = pending_live_steers.pop(0)
-            r_q.put({"ok": False, "error": "Turn already finished; use --resume instead."})
-        for _, (_, r_q) in list(pending_steer_rpcs.items()):
-            r_q.put({"ok": False, "error": "Turn already finished; use --resume instead."})
+            _, steer_req = pending_live_steers.pop(0)
+            if steer_req.try_claim():
+                steer_req.reply(
+                    {
+                        "ok": False,
+                        "cancelled": True,
+                        "status": "not_sent",
+                        "error": "Turn already finished; use --resume instead.",
+                    }
+                )
+        for _, (_, steer_req) in list(pending_steer_rpcs.items()):
+            steer_req.reply(
+                {
+                    "ok": False,
+                    "status": "unknown",
+                    "dispatched": True,
+                    "error": (
+                        "Turn ended before codex app-server acknowledged the dispatched turn/steer RPC; "
+                        "delivery status is unknown (inspect the turn output before retrying with --resume)."
+                    ),
+                }
+            )
         pending_steer_rpcs.clear()
 
         stop_process_group(proc)
 
         if watchdog_fired.is_set():
-            print(
-                "Timed out after %s seconds." % timeout_seconds,
-                file=stderr,
-                flush=True,
-            )
+            write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
             return 124
 
         if turn_failed_msg or not root_tid or not completed_cleanly:
@@ -1411,16 +2612,16 @@ def run_codex_app_server(
                 err_detail = "codex app-server exited unexpectedly before turn completion (code=%s)." % (
                     proc.returncode if proc else "unknown"
                 )
-            print(sanitize(err_detail, secrets), file=stderr, flush=True)
+            write_line_utf8(sanitize(err_detail, secrets), stderr)
             return 1
 
-        final_messages = current_turn_messages if current_turn_messages else all_root_messages
+        final_messages = current_turn_messages
         final_text = sanitize("\n\n".join(final_messages).strip(), secrets)
         if not final_text:
             err_detail = last_error_msg or "".join(stderr_lines).strip()
             if err_detail:
-                print(sanitize(err_detail, secrets), file=stderr, flush=True)
-            print("Codex completed without returning an agent message.", file=stderr, flush=True)
+                write_line_utf8(sanitize(err_detail, secrets), stderr)
+            write_line_utf8("Codex completed without returning an agent message.", stderr)
             return 1
 
         if auto_continues > 0:
@@ -1430,11 +2631,141 @@ def run_codex_app_server(
                 "Report this to the user when summarizing the result.]"
                 % (auto_continues, len(seen_subagent_threads))
             )
-            print(notice, file=stderr, flush=True)
+            write_line_utf8(notice, stderr)
             final_text = final_text + "\n\n" + notice
 
-        if output_file:
-            atomic_write_text(output_file, final_text + "\n")
+        # Transactional commit point: when `-o` is specified, stage and atomically replace `-o`
+        # FIRST (backing up any existing `-o` so we can roll it back if `save_thread_meta()` fails).
+        # If `-o` points to an existing directory (IsADirectoryError/OSError), replacement fails
+        # BEFORE `save_thread_meta()` is ever called, preventing escalated permissions from sticking.
+        staged_output = None
+        output_target = None
+        output_committed = False
+        transaction_committed = False
+        output_backup_path = None
+        output_old_symlink = None
+        try:
+            if output_file:
+                staged_output = _stage_atomic_text(output_file, final_text + "\n")
+                temp_path, output_target = staged_output
+                try:
+                    prev_st = os.lstat(str(output_target))
+                except FileNotFoundError:
+                    prev_st = None
+                except OSError as exc:
+                    raise CodexRunError("Could not write file: %s" % output_target) from exc
+
+                if prev_st is not None:
+                    if stat.S_ISREG(prev_st.st_mode):
+                        bak_linked = False
+                        for _ in range(8):
+                            cand = os.path.join(
+                                str(output_target.parent),
+                                ".%s.bak.%s" % (output_target.name, uuid.uuid4().hex[:12]),
+                            )
+                            try:
+                                os.link(str(output_target), cand)
+                                output_backup_path = cand
+                                bak_linked = True
+                                break
+                            except FileExistsError:
+                                continue
+                            except OSError:
+                                break
+                        if not bak_linked:
+                            bak_fd = None
+                            bak_path = None
+                            try:
+                                bak_fd, bak_path = tempfile.mkstemp(
+                                    dir=str(output_target.parent),
+                                    prefix="." + output_target.name + ".bak.",
+                                )
+                                try:
+                                    os.fchmod(bak_fd, stat.S_IMODE(prev_st.st_mode))
+                                except OSError:
+                                    pass
+                                with os.fdopen(bak_fd, "wb") as bak_f:
+                                    bak_fd = None
+                                    with open(str(output_target), "rb") as orig_f:
+                                        shutil.copyfileobj(orig_f, bak_f)
+                                    bak_f.flush()
+                                    os.fsync(bak_f.fileno())
+                                output_backup_path = bak_path
+                            except OSError as exc:
+                                if bak_fd is not None:
+                                    os.close(bak_fd)
+                                if bak_path is not None:
+                                    try:
+                                        os.unlink(bak_path)
+                                    except OSError:
+                                        pass
+                                raise CodexRunError("Could not write file: %s" % output_target) from exc
+                    elif stat.S_ISLNK(prev_st.st_mode):
+                        try:
+                            output_old_symlink = os.readlink(str(output_target))
+                        except OSError as exc:
+                            raise CodexRunError("Could not write file: %s" % output_target) from exc
+
+                try:
+                    os.replace(temp_path, output_target)
+                    staged_output = None
+                    output_committed = True
+                except OSError as exc:
+                    raise CodexRunError("Could not write file: %s" % output_target) from exc
+
+            if pending_thread_meta is not None:
+                committed_meta = dict(pending_thread_meta)
+                committed_meta["updated_at"] = time.time()
+                save_thread_meta(root_tid, committed_meta, environment)
+            transaction_committed = True
+        except BaseException as exc:
+            rollback_note = None
+            if output_committed and output_target is not None:
+                try:
+                    if output_backup_path is not None:
+                        os.replace(output_backup_path, output_target)
+                        output_backup_path = None
+                    elif output_old_symlink is not None:
+                        tmp_link = os.path.join(
+                            str(output_target.parent),
+                            ".%s.lnk.%s" % (output_target.name, uuid.uuid4().hex[:12]),
+                        )
+                        os.symlink(output_old_symlink, tmp_link)
+                        try:
+                            os.replace(tmp_link, output_target)
+                        except OSError:
+                            try:
+                                os.unlink(tmp_link)
+                            except OSError:
+                                pass
+                            raise
+                    else:
+                        os.unlink(output_target)
+                except OSError as rb_exc:
+                    if output_backup_path is not None:
+                        rollback_note = (
+                            "rollback failed (%s); previous output backup preserved at %s"
+                            % (rb_exc, output_backup_path)
+                        )
+                    else:
+                        rollback_note = "rollback failed (%s)" % rb_exc
+            if rollback_note is not None:
+                if isinstance(exc, Exception):
+                    detail = str(exc) or type(exc).__name__
+                    raise CodexRunError("%s; %s" % (detail, rollback_note)) from exc
+                write_line_utf8(rollback_note, stderr)
+            raise
+        finally:
+            if staged_output is not None:
+                try:
+                    os.unlink(staged_output[0])
+                except OSError:
+                    pass
+            if output_backup_path is not None and (not output_committed or transaction_committed):
+                try:
+                    os.unlink(output_backup_path)
+                except OSError:
+                    pass
 
         meta_report = {
             "thread_id": root_tid,
@@ -1446,52 +2777,71 @@ def run_codex_app_server(
             "auto_continues": auto_continues,
             "tokens": token_summary,
         }
-        print(
+        write_line_utf8(
             "CODEX_RUN_META=%s" % json.dumps(meta_report, ensure_ascii=False),
-            file=stderr,
-            flush=True,
+            stderr,
         )
-        sys.stdout.write(final_text + "\n")
-        sys.stdout.flush()
+        write_line_utf8(final_text, sys.stdout)
         return 0
 
     except CodexRunError:
         if watchdog_fired.is_set():
-            print(
-                "Timed out after %s seconds." % timeout_seconds,
-                file=stderr,
-                flush=True,
-            )
+            write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
             return 124
         raise
     except KeyboardInterrupt:
-        if proc is not None:
-            stop_process_group(proc)
-        print("Interrupted.", file=stderr, flush=True)
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except ValueError:
+            pass
+        write_line_utf8("Interrupted.", stderr)
         return 130
     finally:
-        if watchdog is not None:
-            watchdog.cancel()
+        prev_cleanup_sigint = None
+        prev_cleanup_sigterm = None
+        masked_cleanup_signals = False
         try:
-            if proc is not None:
-                stop_process_group(proc)
-        finally:
+            prev_cleanup_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            prev_cleanup_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            masked_cleanup_signals = True
+        except ValueError:
+            pass
+        try:
+            if watchdog is not None:
+                watchdog.cancel()
             try:
-                if steer_server is not None:
-                    steer_server.close()
+                if proc is not None:
+                    stop_process_group(proc)
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
             finally:
-                if pre_lock_fd is not None:
-                    release_thread_lock(pre_lock_fd)
-                    pre_lock_fd = None
                 try:
-                    shutil.rmtree(zdotdir)
-                except OSError as exc:
-                    print(
-                        "Cleanup error: failed to remove temporary ZDOTDIR %s: %s"
-                        % (zdotdir, exc),
-                        file=stderr,
-                        flush=True,
-                    )
+                    if steer_server is not None:
+                        steer_server.close()
+                finally:
+                    if pre_lock_fd is not None:
+                        release_thread_lock(pre_lock_fd)
+                        pre_lock_fd = None
+                    if zdotdir is not None:
+                        try:
+                            shutil.rmtree(zdotdir)
+                        except OSError as exc:
+                            write_line_utf8(
+                                "Cleanup error: failed to remove temporary ZDOTDIR %s: %s"
+                                % (zdotdir, exc),
+                                stderr,
+                            )
+        finally:
+            if masked_cleanup_signals:
+                try:
+                    signal.signal(signal.SIGINT, prev_cleanup_sigint)
+                    signal.signal(signal.SIGTERM, prev_cleanup_sigterm)
+                except ValueError:
+                    pass
 
 
 def build_parser():
@@ -1577,36 +2927,81 @@ def build_parser():
     parser.add_argument(
         "--timeout",
         type=float,
-        default=DEFAULT_TIMEOUT_SECONDS,
+        default=None,
         help="Timeout in seconds (default: %s)." % DEFAULT_TIMEOUT_SECONDS,
     )
     return parser
 
 
+def validate_cli_args(args):
+    if args.task is not None and args.prompt_file is not None:
+        return "Cannot specify both positional task and --prompt-file."
+    if args.resume is not None and args.steer is not None:
+        return "Cannot use --resume and --steer together."
+    if sum(bool(x) for x in (args.sandbox, args.write, args.yolo)) > 1:
+        return "Cannot combine --sandbox, --write, and --yolo."
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        return "--timeout must be a finite positive number."
+    if args.list_models and any(
+        (
+            args.task is not None,
+            args.prompt_file is not None,
+            args.model is not None,
+            args.effort is not None,
+            args.resume is not None,
+            args.steer is not None,
+            args.cwd is not None,
+            args.sandbox is not None,
+            args.write,
+            args.yolo,
+            args.thread_id_file is not None,
+            args.output is not None,
+            args.timeout is not None,
+        )
+    ):
+        return "--list-models only accepts --profile; cannot combine with execution options."
+    if args.steer is not None and any(
+        (
+            args.model is not None,
+            args.effort is not None,
+            args.cwd is not None,
+            args.sandbox is not None,
+            args.write,
+            args.yolo,
+            args.profile is not None,
+            args.thread_id_file is not None,
+            args.output is not None,
+            args.list_models,
+        )
+    ):
+        return (
+            "--steer cannot be combined with session configuration options "
+            "(-m, -e, -C, -s/--write/--yolo, --profile, --session-id-file, -o)."
+        )
+    return None
+
+
 def main(argv=None):
+    startup_cwd = os.getcwd()
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    arg_err = validate_cli_args(args)
+    if arg_err:
+        write_line_utf8(arg_err, sys.stderr)
+        return 2
 
     if args.list_models:
         try:
             for line in list_models(profile=args.profile, environment=os.environ):
-                sys.stdout.write(line + "\n")
-            sys.stdout.flush()
+                write_line_utf8(line, sys.stdout)
             return 0
         except CodexRunError as exc:
             secrets = known_secret_values(os.environ)
-            print(sanitize(str(exc), secrets), file=sys.stderr, flush=True)
+            write_line_utf8(sanitize(str(exc), secrets), sys.stderr)
             return 1
 
-    if args.resume and args.steer:
-        print("Cannot use --resume and --steer together.", file=sys.stderr)
-        return 2
-    if sum(bool(x) for x in (args.sandbox, args.write, args.yolo)) > 1:
-        print("Cannot combine --sandbox, --write, and --yolo.", file=sys.stderr)
-        return 2
-    if args.timeout <= 0:
-        print("--timeout must be positive.", file=sys.stderr)
-        return 2
+    timeout_val = DEFAULT_TIMEOUT_SECONDS if args.timeout is None else args.timeout
 
     prev_sigterm = None
     installed_sigterm = False
@@ -1617,20 +3012,23 @@ def main(argv=None):
         pass
 
     try:
-        message = (
-            args.task
-            if args.task is not None and args.task.strip()
-            else read_task(sys.stdin, sys.stderr, prompt_file=args.prompt_file)
-        )
+        validate_not_nested(os.environ)
+        if args.task is not None:
+            message = decode_cli_text(args.task)
+            if not message.strip():
+                raise CodexRunError("No task was provided.")
+        else:
+            message = read_task(sys.stdin, sys.stderr, prompt_file=args.prompt_file)
+
         if args.steer:
             tid = resolve_thread_id_arg(args.steer)
             resp = steer_active_run(
                 tid,
                 message,
-                timeout=min(args.timeout, 15.0),
+                timeout=min(timeout_val, 15.0),
                 environment=os.environ,
             )
-            print(json.dumps(resp, ensure_ascii=False))
+            write_line_utf8(json.dumps(resp, ensure_ascii=False), sys.stdout)
             return 0
 
         sandbox = args.sandbox
@@ -1647,18 +3045,19 @@ def main(argv=None):
             model=args.model,
             effort=args.effort,
             resume_thread_id=args.resume,
-            timeout_seconds=args.timeout,
+            timeout_seconds=timeout_val,
             thread_id_file=args.thread_id_file,
             output_file=args.output,
             stderr=sys.stderr,
             environment=os.environ,
+            startup_cwd=startup_cwd,
         )
     except CodexRunError as exc:
         secrets = known_secret_values(os.environ)
-        print(sanitize(str(exc), secrets), file=sys.stderr, flush=True)
+        write_line_utf8(sanitize(str(exc), secrets), sys.stderr)
         return 1
     except Cancelled as exc:
-        print("codex-run: cancelled by signal %d" % exc.signum, file=sys.stderr, flush=True)
+        write_line_utf8("codex-run: cancelled by signal %d" % exc.signum, sys.stderr)
         return 128 + exc.signum
     finally:
         if installed_sigterm:

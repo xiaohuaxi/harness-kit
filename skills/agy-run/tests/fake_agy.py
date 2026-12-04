@@ -47,13 +47,23 @@ DEFAULT_CONFIG_OPTIONS = [
 FAKE_ACP_SOURCE = """#!{python}
 import json, os, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
+for _s in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_s, "reconfigure"):
+        _s.reconfigure(encoding="utf-8", errors="replace")
+
+def _fs_utf8(val):
+    s = str(val)
+    try:
+        return os.fsencode(s).decode("utf-8", errors="replace")
+    except UnicodeEncodeError:
+        return s
 
 base = Path(os.environ["HOME"]) / "fake-agy"
 if sys.argv[1:2] == ["models"]:
     models_file = base / "models_spec.json"
     mspec = json.loads(models_file.read_text(encoding="utf-8")) if models_file.exists() else {{}}
     with open(base / "models_calls.jsonl", "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ)}}) + "\\n")
+        fh.write(json.dumps({{"argv": [_fs_utf8(a) for a in sys.argv[1:]], "env": {{k: _fs_utf8(v) for k, v in os.environ.items()}}}}, ensure_ascii=False) + "\\n")
     if mspec.get("ignore_sigint"):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     if mspec.get("leave_child"):
@@ -105,14 +115,14 @@ call_id = index
 record = {{
     "index": call_id,
     "pid": os.getpid(),
-    "argv": sys.argv[1:],
-    "cwd": os.getcwd(),
+    "argv": [_fs_utf8(a) for a in sys.argv[1:]],
+    "cwd": _fs_utf8(os.getcwd()),
     "env_keys": sorted(os.environ),
-    "env": dict(os.environ),
+    "env": {{k: _fs_utf8(v) for k, v in os.environ.items()}},
     "rpcs": [],
 }}
 with open(log_path, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(record) + "\\n")
+    fh.write(json.dumps(record, ensure_ascii=False) + "\\n")
 
 if spec is None:
     sys.stderr.write("fake agy: queue exhausted\\n")
@@ -176,7 +186,7 @@ def options_for_model(m):
 
 if spec.get("shell"):
     for cmd in spec["shell"]:
-        done = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        done = subprocess.run(cmd, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace")
         with open(base / "shell.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps({{
                 "command": cmd,

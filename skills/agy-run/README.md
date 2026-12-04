@@ -9,10 +9,10 @@ Run, resume, or live-steer bounded Gemini agent tasks through local **Antigravit
 - **Foreground-blocking convergence**: Drives `agy acp` in its own process group, publishes `AGY_SESSION_ID=<uuid>` as soon as the session starts, automatically waits for >10s background `run_command` wakeup rounds to converge, and emits structured `AGY_RUN_META={...}` on exit.
 - **Resume and live steering**: Supports `--resume <uuid-or-file>` for follow-up turns and `--steer <uuid-or-file>` over a local Unix domain socket to redirect an active turn without killing the process.
 - **Three-tier sandbox enforcement**:
-  - `read-only` (default): read-only tools + `--sandbox` commands + pre/post zero-change workspace snapshot and `BypassSandbox` checks.
+  - `read-only` (default): read-only tools + `--sandbox` commands + zero-write state/output path isolation precheck (override state root via `AGY_RUN_STATE_DIR` if `-C` contains the default state directory) + pre/post zero-change workspace snapshot and `BypassSandbox` checks.
   - `--write` (`workspace-write`): workspace edits + `--sandbox` commands + post-run outside-workspace write and `BypassSandbox` checks.
-  - `--yolo` (`danger-full-access`): full tools (including `generate_image`) without terminal sandboxing, while still blocking recursive `agy_run.py`, `claude`, and `codex` calls.
-- **Headless safety guardrails**: Immediately denies interactive permission requests, aborts on `IsDaemon: true` commands, disables built-in subagents/MCP tools, and strips `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` so runs stay on subscription auth.
+  - `--yolo` (`danger-full-access`): full tools (including `generate_image`) without terminal sandboxing, while still blocking nested cross-runner invocations (`CLAUDE_RUN_ACTIVE` / `CODEX_RUN_ACTIVE` / `AGY_RUN_ACTIVE`), `claude`, and `codex` calls.
+- **Headless safety guardrails**: Immediately denies interactive permission requests, aborts on `IsDaemon: true` commands, disables built-in subagents/MCP tools, blocks nested delegated runs (only valid standalone `--list-models`, `--install-agents`, and `--write-agent-files` are exempt), strips `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` so runs stay on subscription auth, redacts common secrets from output/errors, and returns standard exit codes (`0` ok, `1` error, `2` usage, `124` timeout, `130` `SIGINT`, `143` `SIGTERM`).
 
 ## Prerequisites & Platform Support
 

@@ -11,8 +11,11 @@ Drives ``agy acp`` over stdio JSON-RPC in its own process group, supporting:
 Standard library only.
 """
 
+import errno
 import fcntl
+import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -21,6 +24,7 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +33,9 @@ from pathlib import Path
 
 DEFAULT_AGY_BIN = "agy"
 DELEGATE_MARKER = "AGY_RUN_ACTIVE"
+ACTIVE_MARKERS = ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE")
+FALSY_STRINGS = frozenset({"", "0", "false", "no", "off"})
+SOCKET_PATH_MAX_BYTES = 95
 
 # Environment handed to agy. A strict whitelist keeps GEMINI_API_KEY and
 # AGY_LLM_GATEWAY_* out so runs stay on the user's subscription login.
@@ -37,7 +44,24 @@ ENV_KEEP = {
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+    "AGY_MAX_AGENT_DEPTH", "AGY_CLI_AUTO_COMPACT_OVERRIDE",
 }
+
+SENSITIVE_ENV_KEY_RE = re.compile(
+    r"(?:API_?KEY|ACCESS_KEY|SECRET_ACCESS_KEY|SECRET_KEY|PRIVATE_KEY|"
+    r"AUTH_TOKEN|ACCESS_TOKEN|OAUTH_TOKEN|REFRESH_TOKEN|TOKEN|SECRET|"
+    r"PASSWORD|PASSWD|CREDENTIAL)",
+    re.IGNORECASE,
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
+_SK_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9._*~-]{4,}")
+_KV_PREFIX = (
+    r"(?i)(?<![A-Za-z0-9_])([\"']?"
+    r"(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|password|passwd|credential|secret|token)"
+    r"[\"']?\s*[:=]\s*)"
+)
+_KV_QUOTED_RE = re.compile(_KV_PREFIX + r"([\"'])(.*?)\2")
+_KV_UNQUOTED_RE = re.compile(_KV_PREFIX + r"[^\s,;\"']+")
 
 FILTER_NOTICE = "This request was blocked by Gemini's filters"
 INTERNAL_TOOLS = frozenset({"manage_task", "finish", "enter_plan_mode", "exit_plan_mode"})
@@ -81,6 +105,123 @@ def raise_cancelled(signum, _frame):
     raise Cancelled(signum)
 
 
+def is_truthy_env(value):
+    return value is not None and str(value).strip().lower() not in FALSY_STRINGS
+
+
+def fs_to_utf8_text(path):
+    text = str(path)
+    try:
+        raw = os.fsencode(text)
+    except UnicodeEncodeError:
+        return text
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def utf8_text_to_fs(text):
+    s = str(text)
+    try:
+        return os.fsdecode(s.encode("utf-8"))
+    except UnicodeEncodeError:
+        return s
+
+
+def decode_cli_text(value):
+    if value is None:
+        return None
+    try:
+        return os.fsencode(value).decode("utf-8")
+    except UnicodeEncodeError:
+        return value
+    except UnicodeDecodeError as exc:
+        raise AgyError(f"invalid UTF-8 byte sequence in CLI argument: {exc}") from exc
+
+
+def read_stdin_utf8(stream):
+    buf = getattr(stream, "buffer", None)
+    if buf is None:
+        return stream.read()
+    try:
+        return buf.read().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AgyError(f"stdin is not valid UTF-8: {exc}") from exc
+    except OSError as exc:
+        raise AgyError(f"failed to read stdin: {exc}") from exc
+
+
+def _write_utf8(stream, text, errors):
+    if stream is None:
+        return
+    buf = getattr(stream, "buffer", None)
+    if buf is not None:
+        buf.write(text.encode("utf-8", errors=errors))
+        buf.flush()
+    else:
+        stream.write(text)
+        stream.flush()
+
+
+def write_stdout_utf8(stream, text):
+    _write_utf8(stream, text, errors="strict")
+
+
+def write_stderr_utf8(stream, text):
+    _write_utf8(stream, text, errors="replace")
+
+
+def _secret_variants(value):
+    out = [value]
+    try:
+        decoded = decode_cli_text(value)
+        if decoded and decoded not in out:
+            out.append(decoded)
+    except AgyError:
+        pass
+    return out
+
+
+def collect_secret_values(environment=None, extra_secrets=()):
+    env = os.environ if environment is None else environment
+    candidates = list(extra_secrets)
+    for k, v in env.items():
+        if isinstance(v, str) and SENSITIVE_ENV_KEY_RE.search(k):
+            candidates.append(v)
+    expanded = set()
+    for raw in candidates:
+        if isinstance(raw, str):
+            for variant in _secret_variants(raw):
+                if len(variant) >= 6:
+                    expanded.add(variant)
+    return sorted(expanded, key=len, reverse=True)
+
+
+def sanitize(text, secrets=()):
+    out = str(text)
+    for sec in secrets:
+        if sec and len(sec) >= 6:
+            out = out.replace(sec, "[REDACTED]")
+    out = _BEARER_RE.sub("Bearer [REDACTED]", out)
+    out = _SK_RE.sub("sk-[REDACTED]", out)
+    out = _KV_QUOTED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}", out)
+    out = _KV_UNQUOTED_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
+    return out
+
+
+def sanitize_json_value(value, secrets=()):
+    if isinstance(value, str):
+        return sanitize(value, secrets)
+    if isinstance(value, dict):
+        return {k: sanitize_json_value(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_json_value(v, secrets) for v in value]
+    if isinstance(value, tuple):
+        return [sanitize_json_value(v, secrets) for v in value]
+    return value
+
+
 def clip(text, limit=1500):
     text = str(text)
     return text if len(text) <= limit else "..." + text[-limit:]
@@ -92,22 +233,75 @@ def home_dir(environment=None):
     return Path(home) if home else Path.home()
 
 
-def agy_bin(environment=None):
+def expand_path_with_env(raw_path, environment=None, base_dir=None):
+    text = str(raw_path)
+    home = str(home_dir(environment))
+    if text == "~":
+        path = home
+    elif text.startswith("~/"):
+        path = os.path.join(home, text[2:])
+    else:
+        path = os.path.expanduser(text)
+    if not os.path.isabs(path):
+        anchor = os.getcwd() if base_dir is None else str(base_dir)
+        path = os.path.join(anchor, path)
+    return os.path.normpath(path)
+
+
+def _abs_search_path(raw_path, anchor):
+    if raw_path is None:
+        return ""
+    base = os.path.abspath(str(anchor))
+    return os.pathsep.join(
+        os.path.normpath(entry) if os.path.isabs(entry) else os.path.normpath(os.path.join(base, entry or "."))
+        for entry in raw_path.split(os.pathsep)
+    )
+
+
+def _verify_exec_file(candidate, anchor):
+    if not candidate:
+        return None
+    abs_cand = os.path.normpath(candidate if os.path.isabs(candidate) else os.path.join(anchor, candidate))
+    if os.path.isabs(abs_cand) and os.path.isfile(abs_cand) and os.access(abs_cand, os.X_OK):
+        return abs_cand
+    return None
+
+
+def find_agy_binary(environment=None, startup_cwd=None):
     env = os.environ if environment is None else environment
-    if env.get("AGY_BIN"):
-        return env["AGY_BIN"]
-    found = shutil.which("agy", path=env.get("PATH", ""))
+    anchor = os.path.abspath(os.getcwd() if startup_cwd is None else str(startup_cwd))
+    search_path = _abs_search_path(env.get("PATH"), anchor)
+    custom = (env.get("AGY_BIN") or "").strip()
+    if custom:
+        if os.sep in custom or (os.altsep and os.altsep in custom) or custom.startswith("~"):
+            expanded = expand_path_with_env(custom, env, base_dir=anchor)
+            found = _verify_exec_file(expanded, anchor)
+        else:
+            raw_found = shutil.which(custom, path=search_path)
+            found = _verify_exec_file(raw_found, anchor) if raw_found else None
+        if found:
+            return found
+        raise AgyError(f"AGY_BIN is not an executable file: {fs_to_utf8_text(custom)}")
+
+    raw_found = shutil.which("agy", path=search_path)
+    found = _verify_exec_file(raw_found, anchor) if raw_found else None
     if found:
         return found
+
     home = home_dir(env)
     candidates = [home / ".local" / "bin" / "agy"] + [d / "agy" for d in AGY_FALLBACK_DIRS]
     for candidate in candidates:
-        if candidate.is_file() and os.access(str(candidate), os.X_OK):
-            return str(candidate)
-    return DEFAULT_AGY_BIN
+        found = _verify_exec_file(str(candidate), anchor)
+        if found:
+            return found
+    raise AgyError(f"{DEFAULT_AGY_BIN} not found on PATH (Antigravity CLI)")
 
 
-def agy_env(extra=None, environment=None):
+def agy_bin(environment=None, startup_cwd=None):
+    return find_agy_binary(environment=environment, startup_cwd=startup_cwd)
+
+
+def agy_env(extra=None, environment=None, startup_cwd=None):
     src = os.environ if environment is None else environment
     env = {k: v for k, v in src.items() if k in ENV_KEEP or k.startswith("LC_")}
     all_proxy = env.get("ALL_PROXY") or env.get("all_proxy")
@@ -118,6 +312,12 @@ def agy_env(extra=None, environment=None):
             env["HTTPS_PROXY"] = all_proxy
     env[DELEGATE_MARKER] = "1"
     env.update(extra or {})
+    if "PATH" in env:
+        anchor = os.path.abspath(os.getcwd() if startup_cwd is None else str(startup_cwd))
+        if env["PATH"] is None:
+            env.pop("PATH", None)
+        else:
+            env["PATH"] = _abs_search_path(env["PATH"], anchor)
     return env
 
 
@@ -128,15 +328,23 @@ def validate_session_id(value):
         raise AgyError(f"invalid session UUID: {value!r}") from exc
 
 
-def resolve_session_id_arg(value):
+def resolve_session_id_arg(value, environment=None, startup_cwd=None):
     candidate = str(value or "").strip()
+    if not candidate:
+        raise AgyError("invalid session UUID: ''")
     try:
         return str(uuid.UUID(candidate))
     except ValueError:
         pass
-    path = Path(candidate).expanduser()
+    expanded = expand_path_with_env(candidate, environment=environment, base_dir=startup_cwd)
+    path = Path(expanded)
+    if path.is_dir():
+        raise AgyError(f"session ID path is a directory, not a file: {fs_to_utf8_text(candidate)}")
     if path.is_file():
-        content = path.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            raise AgyError(f"failed to read session ID file {fs_to_utf8_text(path)}: {exc}") from exc
         return validate_session_id(content)
     return validate_session_id(candidate)
 
@@ -301,16 +509,63 @@ class signals_held:
 
 # ---------------------------------------------------------------- locks & steer socket
 
+def _ensure_private_dir(path, label="directory"):
+    p = str(path)
+    try:
+        if not os.path.lexists(p):
+            os.makedirs(p, mode=0o700, exist_ok=True)
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise AgyError(f"unsafe {label} (symlink or not a directory): {fs_to_utf8_text(p)}")
+        if st.st_uid != os.getuid():
+            raise AgyError(f"unsafe {label} ownership (not owned by current user): {fs_to_utf8_text(p)}")
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.chmod(p, 0o700)
+            st = os.lstat(p)
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                raise AgyError(
+                    f"{label} could not be restricted to mode 0700: {fs_to_utf8_text(p)}"
+                )
+    except AgyError:
+        raise
+    except OSError as exc:
+        raise AgyError(f"failed to prepare {label} {fs_to_utf8_text(p)}: {exc}") from exc
+    return Path(p)
+
+
+def preferred_socket_path(state_dir, session_id):
+    return Path(state_dir) / "active" / f"{session_id}.sock"
+
+
+def fallback_socket_dir():
+    return Path("/tmp") / f"agy-run-{os.getuid()}"
+
+
+def compute_state_hash8(state_dir):
+    real = os.path.realpath(os.path.abspath(os.path.expanduser(str(state_dir))))
+    return hashlib.sha256(os.fsencode(real)).hexdigest()[:8]
+
+
+def fallback_socket_path(state_dir, session_id):
+    return fallback_socket_dir() / f"{compute_state_hash8(state_dir)}-{session_id}.sock"
+
+
 def acquire_session_lock(state_dir, session_id):
     """Acquire an exclusive non-blocking flock for ``session_id``.
 
     The ``.lock`` file is intentionally never unlinked so concurrent processes
     cannot race on inode replacement.
     """
-    active_dir = Path(state_dir) / "active"
-    active_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    active_dir = _ensure_private_dir(Path(state_dir) / "active", label="active state directory")
     lock_path = active_dir / f"{session_id}.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise AgyError(f"failed to open session lock {fs_to_utf8_text(lock_path)}: {exc}") from exc
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
@@ -336,68 +591,229 @@ def release_session_lock(lock_fd):
 
 
 def _private_short_sock_dir():
-    short_dir = Path("/tmp") / f"agy-run-{os.getuid()}"
-    short_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    st = os.lstat(str(short_dir))
-    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-        raise AgyError(f"unsafe socket directory ownership or symlink at {short_dir}")
-    os.chmod(str(short_dir), 0o700)
-    return short_dir
+    short_dir = fallback_socket_dir()
+    try:
+        if not os.path.lexists(str(short_dir)):
+            try:
+                os.mkdir(str(short_dir), 0o700)
+            except FileExistsError:
+                pass
+    except OSError as exc:
+        raise AgyError(f"failed to create fallback socket directory {short_dir}: {exc}") from exc
+    return _ensure_private_dir(short_dir, label="fallback socket directory")
+
+
+def _norm_endpoint_keys(path):
+    ap = os.path.normpath(os.path.abspath(str(path)))
+    par, base = os.path.dirname(ap), os.path.basename(ap)
+    rp = os.path.join(os.path.realpath(par), base) if os.path.exists(par) else ap
+    return {ap, rp}
+
+
+def _validate_socket_endpoint(sock_path):
+    sp = os.path.abspath(str(sock_path))
+    parent = os.path.dirname(sp)
+    try:
+        pst = os.lstat(parent)
+    except OSError as exc:
+        raise AgyError(
+            f"cannot inspect steer socket directory {fs_to_utf8_text(parent)}: {exc}"
+        ) from exc
+    if (
+        stat.S_ISLNK(pst.st_mode)
+        or not stat.S_ISDIR(pst.st_mode)
+        or pst.st_uid != os.getuid()
+        or stat.S_IMODE(pst.st_mode) != 0o700
+    ):
+        raise AgyError(
+            "unsafe steer socket directory (must be real 0700 directory owned by current user): "
+            f"{fs_to_utf8_text(parent)}"
+        )
+    try:
+        st = os.lstat(sp)
+    except OSError as exc:
+        raise AgyError(
+            f"cannot inspect steer socket {fs_to_utf8_text(sp)}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+        raise AgyError(
+            "unsafe steer socket endpoint (must be Unix socket owned by current user): "
+            f"{fs_to_utf8_text(sp)}"
+        )
+
+
+class SteerRequest:
+    """Thread-safe steer request with atomic claimed/abandoned state to prevent ghost delivery."""
+
+    __slots__ = ("text", "deadline", "lock", "claimed", "abandoned", "replied", "reply_q")
+
+    def __init__(self, text, deadline=None):
+        self.text = text
+        self.deadline = deadline
+        self.lock = threading.Lock()
+        self.claimed = False
+        self.abandoned = False
+        self.replied = False
+        self.reply_q = queue.Queue(maxsize=1)
+
+    def try_claim(self):
+        with self.lock:
+            if self.abandoned or self.claimed:
+                return False
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                self.abandoned = True
+                return False
+            self.claimed = True
+            return True
+
+    def try_abandon(self):
+        with self.lock:
+            if self.claimed:
+                return False
+            self.abandoned = True
+            return True
+
+    def reply(self, payload):
+        with self.lock:
+            if self.replied:
+                return
+            self.replied = True
+            try:
+                self.reply_q.put_nowait(payload)
+            except queue.Full:
+                pass
 
 
 class SteerServer:
     """Per-session Unix domain socket server accepting live ``--steer`` messages."""
 
-    def __init__(self, state_dir, session_id, handler, lock_fd=None, release_lock_on_close=True):
+    def __init__(
+        self,
+        state_dir,
+        session_id,
+        handler,
+        lock_fd=None,
+        release_lock_on_close=True,
+        sandbox="read-only",
+        protected_roots=(),
+        sid_file=None,
+        out_file=None,
+        secrets=(),
+    ):
         self.state_dir = Path(state_dir)
         self.session_id = session_id
         self.handler = handler
         self.meta_path = self.state_dir / "active" / f"{session_id}.json"
-        preferred = self.state_dir / "active" / f"{session_id}.sock"
-        if len(str(preferred).encode("utf-8")) <= 95:
-            self.sock_path = preferred
-        else:
-            self.sock_path = _private_short_sock_dir() / f"{session_id}.sock"
+        self.sock_path = None
+        self.sandbox = sandbox
+        self.protected_roots = list(protected_roots)
+        self.sid_file = sid_file
+        self.out_file = out_file
+        self.secrets = list(secrets)
         self._lock_fd = lock_fd
         self._release_lock_on_close = release_lock_on_close
         self._server = None
         self._thread = None
         self._closed = False
 
-    def start(self, initial_meta=None):
-        self.sock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.meta_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self._lock_fd is None:
-            self._lock_fd = acquire_session_lock(self.state_dir, self.session_id)
-        try:
-            if self.sock_path.exists() or self.sock_path.is_symlink():
-                self.sock_path.unlink()
-        except OSError:
-            pass
+    def _bind_candidate(self, sock_path):
+        sp = str(sock_path)
+        if os.path.lexists(sp):
+            try:
+                st = os.lstat(sp)
+            except OSError as exc:
+                raise AgyError(f"cannot inspect existing steer socket {fs_to_utf8_text(sp)}: {exc}") from exc
+            if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid():
+                raise AgyError(
+                    f"refusing to replace non-socket or foreign path at {fs_to_utf8_text(sp)}"
+                )
+            try:
+                os.unlink(sp)
+            except OSError as exc:
+                raise AgyError(f"failed to remove stale socket {fs_to_utf8_text(sp)}: {exc}") from exc
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            srv.bind(str(self.sock_path))
+            srv.bind(sp)
             try:
-                os.chmod(self.sock_path, 0o600)
+                os.chmod(sp, 0o600)
             except OSError:
                 pass
             srv.listen(4)
             srv.settimeout(0.2)
-        except OSError as exc:
+            return srv
+        except Exception:
             srv.close()
-            raise AgyError(f"failed to start steer socket at {self.sock_path}: {exc}") from exc
-        self._server = srv
+            try:
+                if os.path.lexists(sp) and stat.S_ISSOCK(os.lstat(sp).st_mode):
+                    os.unlink(sp)
+            except OSError:
+                pass
+            raise
+
+    def start(self, initial_meta=None):
+        _ensure_private_dir(self.meta_path.parent, label="active state directory")
+        if self._lock_fd is None:
+            self._lock_fd = acquire_session_lock(self.state_dir, self.session_id)
+
+        preferred = preferred_socket_path(self.state_dir, self.session_id)
+        fallback = fallback_socket_path(self.state_dir, self.session_id)
+        candidates = []
+        if len(os.fsencode(str(preferred))) <= SOCKET_PATH_MAX_BYTES:
+            candidates.append((preferred, False))
+        candidates.append((fallback, True))
+
+        bound_srv = None
+        bound_path = None
+        for cand_path, is_fb in candidates:
+            if is_fb:
+                fb_dir = fallback_socket_dir()
+                for target in (self.sid_file, self.out_file):
+                    if target and path_is_within_root(target, fb_dir):
+                        raise AgyError(
+                            f"output/session file ({fs_to_utf8_text(target)}) conflicts with "
+                            f"fallback socket directory ({fs_to_utf8_text(fb_dir)})"
+                        )
+                if self.sandbox == "read-only":
+                    for root in self.protected_roots:
+                        if root and path_is_within_root(fb_dir, root):
+                            raise AgyError(
+                                f"in read-only mode, fallback socket directory ({fs_to_utf8_text(fb_dir)}) "
+                                f"falls inside protected workspace ({fs_to_utf8_text(root)})"
+                            )
+                _private_short_sock_dir()
+                if len(os.fsencode(str(cand_path))) > SOCKET_PATH_MAX_BYTES:
+                    raise AgyError(
+                        f"fallback steer socket path exceeds {SOCKET_PATH_MAX_BYTES} bytes: "
+                        f"{fs_to_utf8_text(cand_path)}"
+                    )
+            try:
+                bound_srv = self._bind_candidate(cand_path)
+                bound_path = cand_path
+                break
+            except AgyError:
+                raise
+            except OSError as exc:
+                if not is_fb and exc.errno in (errno.EOPNOTSUPP, errno.EINVAL):
+                    continue
+                raise AgyError(
+                    f"failed to start steer socket at {fs_to_utf8_text(cand_path)}: {exc}"
+                ) from exc
+
+        self._server = bound_srv
+        self.sock_path = bound_path
         meta = dict(initial_meta or {})
         meta.update({
             "session_id": self.session_id,
             "pid": os.getpid(),
-            "socket_path": str(self.sock_path),
+            "socket_path": fs_to_utf8_text(self.sock_path),
             "started_at": time.time(),
         })
         try:
             atomic_write(self.meta_path, json.dumps(meta, ensure_ascii=False) + "\n")
         except OSError as exc:
-            raise AgyError(f"failed to write active session metadata {self.meta_path}: {exc}") from exc
+            raise AgyError(
+                f"failed to write active session metadata {fs_to_utf8_text(self.meta_path)}: {exc}"
+            ) from exc
         self._thread = threading.Thread(target=self._serve_loop, daemon=True)
         self._thread.start()
         return self._lock_fd
@@ -425,8 +841,9 @@ class SteerServer:
                     resp = self.handler(req)
                 except Exception as exc:
                     resp = {"ok": False, "error": str(exc)}
+                safe_resp = sanitize_json_value(resp, self.secrets)
                 try:
-                    conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+                    conn.sendall((json.dumps(safe_resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 except OSError:
                     pass
 
@@ -442,12 +859,18 @@ class SteerServer:
             self._thread.join(timeout=1.0)
             self._thread = None
         if self._lock_fd is not None:
-            for p in (self.sock_path, self.meta_path):
+            if self.sock_path is not None:
+                sp = str(self.sock_path)
                 try:
-                    if p.exists() or p.is_symlink():
-                        p.unlink()
+                    if os.path.lexists(sp) and stat.S_ISSOCK(os.lstat(sp).st_mode):
+                        os.unlink(sp)
                 except OSError:
                     pass
+            try:
+                if os.path.lexists(str(self.meta_path)):
+                    self.meta_path.unlink()
+            except OSError:
+                pass
             if self._release_lock_on_close:
                 release_session_lock(self._lock_fd)
             self._lock_fd = None
@@ -458,45 +881,143 @@ def steer_active_session(state_dir, session_id, message, timeout=10.0):
     session_id = validate_session_id(session_id)
     if not message or not message.strip():
         raise AgyError("steer message cannot be empty")
+    timeout_val = float(timeout)
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise AgyError("steer timeout must be a finite positive number", kind="usage")
     state_dir = Path(state_dir)
     meta_file = state_dir / "active" / f"{session_id}.json"
-    sock_file = state_dir / "active" / f"{session_id}.sock"
+
+    expected_list = [
+        preferred_socket_path(state_dir, session_id),
+        fallback_socket_path(state_dir, session_id),
+    ]
+    expected_keys = {}
+    for ep in expected_list:
+        for k in _norm_endpoint_keys(ep):
+            expected_keys[k] = ep
+
+    ordered_cands = []
     if meta_file.is_file():
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            if meta.get("socket_path"):
-                sock_file = Path(meta["socket_path"])
+            sp = meta.get("socket_path") if isinstance(meta, dict) else None
+            if isinstance(sp, str) and sp:
+                sp_fs = utf8_text_to_fs(sp)
+                matched = next(
+                    (expected_keys[k] for k in _norm_endpoint_keys(sp_fs) if k in expected_keys),
+                    None,
+                )
+                if matched is None:
+                    raise AgyError(
+                        f"active metadata socket_path does not match expected state root/session: "
+                        f"{fs_to_utf8_text(sp)}"
+                    )
+                ordered_cands.append(matched)
+        except AgyError:
+            raise
         except Exception:
             pass
-    if not sock_file.exists():
+
+    for ep in expected_list:
+        if ep not in ordered_cands:
+            ordered_cands.append(ep)
+
+    sock_file = None
+    for cand in ordered_cands:
+        if os.path.lexists(str(cand)):
+            _validate_socket_endpoint(cand)
+            sock_file = cand
+            break
+
+    if sock_file is None:
         raise AgyError(
             f"no active agy-run turn found for session {session_id} (socket not present); "
             "use --resume instead"
         )
+    deadline = time.monotonic() + timeout_val
+    sent = False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.settimeout(timeout)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out before connecting to active turn socket")
+            sock.settimeout(rem)
             sock.connect(str(sock_file))
-            payload = json.dumps({"action": "steer", "text": message}, ensure_ascii=False) + "\n"
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out before sending steer request")
+            margin = min(0.5, rem * 0.35) if rem > 0.04 else rem * 0.5
+            server_budget = max(0.005, rem - margin)
+            deadline_epoch = time.time() + server_budget
+            payload = (
+                json.dumps(
+                    {
+                        "action": "steer",
+                        "text": message,
+                        "timeout": round(server_budget, 4),
+                        "deadline_epoch": deadline_epoch,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            sock.settimeout(rem)
             sock.sendall(payload.encode("utf-8"))
+            sent = True
             raw = b""
             while len(raw) < 1024 * 1024:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("timed out waiting for steer response")
+                sock.settimeout(rem)
                 chunk = sock.recv(65536)
                 if not chunk:
                     break
                 raw += chunk
                 if b"\n" in raw:
                     break
+    except socket.timeout as exc:
+        if sent:
+            raise AgyError(
+                f"timed out waiting for steer response from session {session_id} after {timeout_val:g}s "
+                "(request was sent; delivery outcome is unknown — check session state before retrying)",
+                kind="timeout",
+            ) from exc
+        raise AgyError(
+            f"timed out connecting to active turn socket for session {session_id} after {timeout_val:g}s "
+            "(steer was not sent; safe to retry)",
+            kind="timeout",
+        ) from exc
     except OSError as exc:
+        if sent:
+            raise AgyError(
+                f"lost connection waiting for steer response from session {session_id}: {exc} "
+                "(request was sent; delivery outcome is unknown — check session state before retrying)"
+            ) from exc
         raise AgyError(
             f"failed to connect to active turn socket for session {session_id}: {exc} "
             "(use --resume if the turn already finished)"
         ) from exc
     if not raw.strip():
-        raise AgyError(f"empty response from active turn socket for session {session_id}")
-    resp = json.loads(raw.decode("utf-8", errors="replace").strip())
-    if not resp.get("ok"):
-        raise AgyError(f"steer rejected for session {session_id}: {resp.get('error') or 'unknown error'}")
+        raise AgyError(
+            f"empty response from active turn socket for session {session_id} "
+            "(request was sent; delivery outcome is unknown)"
+        )
+    try:
+        resp = json.loads(raw.decode("utf-8", errors="replace").strip())
+    except ValueError as exc:
+        raise AgyError(
+            f"invalid response from active turn socket for session {session_id}: {exc}"
+        ) from exc
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        err = resp.get("error") if isinstance(resp, dict) else "invalid response"
+        state = resp.get("delivery_state") if isinstance(resp, dict) else None
+        kind = (
+            "timeout"
+            if (state in ("not_sent", "unknown") and "timed out" in str(err or "").lower())
+            else "error"
+        )
+        raise AgyError(f"steer rejected for session {session_id}: {err or 'unknown error'}", kind=kind)
     return resp
 
 
@@ -750,10 +1271,10 @@ def inspect_transcript_drain(session_id, start_line, environment=None):
 
 # ---------------------------------------------------------------- ACP command & turn loop
 
-def build_acp_command(agent, add_dirs=(), extra_flags=(), environment=None):
-    cmd = [agy_bin(environment), "acp", "--agent", agent]
+def build_acp_command(agent, add_dirs=(), extra_flags=(), environment=None, startup_cwd=None):
+    cmd = [find_agy_binary(environment=environment, startup_cwd=startup_cwd), "acp", "--agent", agent]
     for d in add_dirs:
-        cmd += ["--add-dir", str(d)]
+        cmd += ["--add-dir", utf8_text_to_fs(d)]
     cmd += list(extra_flags)
     return cmd
 
@@ -826,17 +1347,42 @@ def run_acp_turn(
     timeout=3600.0,
     env=None,
     environment=None,
+    startup_cwd=None,
+    sandbox="read-only",
+    protected_roots=(),
+    sid_file=None,
+    out_file=None,
+    secrets=(),
     on_session_ready=None,
     stderr=None,
 ):
     """Run one bounded turn (including live steers and background command drain) via ``agy acp``."""
-    cmd = build_acp_command(agent, add_dirs=add_dirs, extra_flags=extra_flags, environment=environment)
-    child_env = env if env is not None else agy_env(environment=environment)
+    cmd = build_acp_command(
+        agent,
+        add_dirs=add_dirs,
+        extra_flags=extra_flags,
+        environment=environment,
+        startup_cwd=startup_cwd,
+    )
+    anchor = os.path.abspath(os.getcwd() if startup_cwd is None else str(startup_cwd))
+    if env is not None:
+        child_env = dict(env)
+        if "PATH" in child_env:
+            if child_env["PATH"] is None:
+                child_env.pop("PATH", None)
+            else:
+                child_env["PATH"] = _abs_search_path(child_env["PATH"], anchor)
+    else:
+        child_env = agy_env(environment=environment, startup_cwd=anchor)
+    cwd_fs = utf8_text_to_fs(cwd)
+    cwd_utf8 = fs_to_utf8_text(cwd_fs)
     caller_owns_lock = on_lock_acquired is not None
     started = time.monotonic()
     deadline = started + float(timeout)
 
     event_q = queue.Queue()
+    early_steers = []
+    loop_closed = threading.Event()
     proc = None
     steer_server = None
     watchdog = None
@@ -852,13 +1398,109 @@ def run_acp_turn(
         except OSError as exc:
             raise AgyError(f"failed to write to agy acp stdin: {exc}") from exc
 
+    def drain_pending_steers():
+        finished_resp = {
+            "ok": False,
+            "cancelled": True,
+            "delivery_state": "not_sent",
+            "error": "turn already finished; use --resume instead",
+        }
+        for sreq in early_steers:
+            if sreq.try_claim():
+                sreq.reply(finished_resp)
+        early_steers.clear()
+        while True:
+            try:
+                ev = event_q.get_nowait()
+            except queue.Empty:
+                break
+            if ev[0] == "steer":
+                sreq = ev[1]
+                if sreq.try_claim():
+                    sreq.reply(finished_resp)
+
     def on_socket_request(req):
-        reply_q = queue.Queue(maxsize=1)
-        event_q.put(("steer", req, reply_q))
+        if not isinstance(req, dict) or req.get("action") != "steer":
+            return {"ok": False, "cancelled": True, "delivery_state": "not_sent", "error": "invalid steer request action"}
+        raw_text = req.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return {"ok": False, "cancelled": True, "delivery_state": "not_sent", "error": "empty steer message"}
+        if loop_closed.is_set():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "delivery_state": "not_sent",
+                "error": "turn already finished; use --resume instead",
+            }
+        raw_deadline = req.get("deadline_epoch")
+        raw_timeout = req.get("timeout")
+        has_deadline = (
+            isinstance(raw_deadline, (int, float))
+            and not isinstance(raw_deadline, bool)
+            and math.isfinite(raw_deadline)
+        )
+        has_timeout = (
+            isinstance(raw_timeout, (int, float))
+            and not isinstance(raw_timeout, bool)
+            and math.isfinite(raw_timeout)
+            and raw_timeout > 0
+        )
+        server_cap = 4.5
+        if has_timeout:
+            server_cap = min(server_cap, float(raw_timeout))
+        if has_deadline:
+            rem_budget = float(raw_deadline) - time.time()
+            if rem_budget <= 0.0:
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "delivery_state": "not_sent",
+                    "error": (
+                        "timed out before agy-run accepted steer request "
+                        "(steer cancelled before delivery; safe to retry)"
+                    ),
+                }
+            server_budget = min(server_cap, rem_budget)
+        else:
+            server_budget = server_cap
+        grace = min(0.25, server_budget * 0.2)
+        claim_wait = max(0.0, server_budget - grace)
+        wait_until = time.monotonic() + claim_wait
+        sreq = SteerRequest(raw_text.strip(), deadline=wait_until)
+        event_q.put(("steer", sreq))
+        if loop_closed.is_set() and sreq.try_claim():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "delivery_state": "not_sent",
+                "error": "turn already finished; use --resume instead",
+            }
         try:
-            return reply_q.get(timeout=4.5)
+            rem_wait = max(0.0, wait_until - time.monotonic())
+            return sreq.reply_q.get(timeout=rem_wait)
         except queue.Empty:
-            return {"ok": False, "error": "timed out waiting for agy-run event loop"}
+            if sreq.try_abandon():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "delivery_state": "not_sent",
+                    "error": (
+                        "timed out waiting for agy-run event loop "
+                        "(steer cancelled before delivery; safe to retry)"
+                    ),
+                }
+            try:
+                return sreq.reply_q.get(timeout=max(0.01, grace))
+            except queue.Empty:
+                return {
+                    "ok": False,
+                    "cancelled": False,
+                    "delivery_state": "unknown",
+                    "error": (
+                        "timed out waiting for agy-run steer response after request was claimed "
+                        "for upstream delivery (delivery result unknown; check session state before retrying)"
+                    ),
+                }
 
     def on_watchdog():
         watchdog_fired.set()
@@ -878,10 +1520,12 @@ def run_acp_turn(
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    cwd=str(cwd),
+                    cwd=cwd_fs,
                     env=child_env,
                     start_new_session=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     bufsize=1,
                 )
             except FileNotFoundError:
@@ -928,7 +1572,7 @@ def run_acp_turn(
                     )
                 if tag == "steer":
                     # Queue early steer until prompt starts
-                    early_steers.append((item[1], item[2]))
+                    early_steers.append(item[1])
                     continue
                 if tag != "stdout":
                     continue
@@ -948,7 +1592,6 @@ def run_acp_turn(
                 # Buffer any notifications arriving during handshake
                 buffered_stdout.append(msg)
 
-        early_steers = []
         buffered_stdout = []
 
         # 1. ACP handshake
@@ -970,7 +1613,7 @@ def run_acp_turn(
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "session/resume",
-                "params": {"sessionId": resume_session_id, "cwd": str(cwd), "mcpServers": []},
+                "params": {"sessionId": resume_session_id, "cwd": cwd_utf8, "mcpServers": []},
             })
             sess_res = wait_rpc_response(2, "session/resume")
         else:
@@ -978,7 +1621,7 @@ def run_acp_turn(
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "session/new",
-                "params": {"cwd": str(cwd), "mcpServers": []},
+                "params": {"cwd": cwd_utf8, "mcpServers": []},
             })
             sess_res = wait_rpc_response(2, "session/new")
 
@@ -1036,15 +1679,21 @@ def run_acp_turn(
             on_socket_request,
             lock_fd=lock_to_pass,
             release_lock_on_close=not caller_had_pre_lock,
+            sandbox=sandbox,
+            protected_roots=protected_roots,
+            sid_file=sid_file,
+            out_file=out_file,
+            secrets=secrets,
         )
         acquired_fd = steer_server.start(initial_meta={
-            "cwd": str(cwd),
+            "cwd": cwd_utf8,
             "model": effective_model,
             "effort": effective_effort,
         })
         if on_lock_acquired is not None:
-            on_lock_acquired(acquired_fd)
-            steer_server._release_lock_on_close = False
+            with signals_ignored():
+                on_lock_acquired(acquired_fd)
+                steer_server._release_lock_on_close = False
         if on_session_ready is not None:
             on_session_ready(session_id, effective_model, effective_effort)
 
@@ -1095,8 +1744,8 @@ def run_acp_turn(
         send_prompt_rpc(prompt)
 
         # Flush any steers that arrived between SteerServer.start() and first prompt
-        for s_req, s_reply in early_steers:
-            event_q.put(("steer", s_req, s_reply))
+        for sreq in early_steers:
+            event_q.put(("steer", sreq))
         early_steers.clear()
 
         def handle_acp_message(msg):
@@ -1253,10 +1902,9 @@ def run_acp_turn(
                 if new_bg and stderr is not None:
                     bg_announced.update(new_bg)
                     names = ", ".join(t.split("/")[-1] for t in sorted(new_bg))
-                    print(
-                        f"[agy-run] Background command running ({names}), waiting for convergence...",
-                        file=stderr,
-                        flush=True,
+                    write_stderr_utf8(
+                        stderr,
+                        f"[agy-run] Background command running ({names}), waiting for convergence...\n",
                     )
                 if drain_state["converged"]:
                     # Brief settle re-check to ensure transcript flush is complete
@@ -1310,17 +1958,28 @@ def run_acp_turn(
                 stdout_eof = True
                 continue
             if tag == "steer":
-                _, req, reply_q = item
-                steer_text = (req.get("text") or "").strip()
+                sreq = item[1]
+                if not sreq.try_claim():
+                    continue
+                steer_text = sreq.text
                 if not steer_text:
-                    reply_q.put({"ok": False, "error": "empty steer message"})
+                    sreq.reply({"ok": False, "error": "empty steer message"})
                 elif in_flight_prompts:
                     for old_id in in_flight_prompts:
                         superseded_prompts.add(old_id)
                     current_chunks.clear()
                     final_wakeup_text = None
-                    new_pid = send_prompt_rpc("[Caller steer]\n" + steer_text)
-                    reply_q.put({
+                    try:
+                        new_pid = send_prompt_rpc("[Caller steer]\n" + steer_text)
+                    except Exception as exc:
+                        sreq.reply({
+                            "ok": False,
+                            "cancelled": False,
+                            "delivery_state": "unknown",
+                            "error": str(exc),
+                        })
+                        raise
+                    sreq.reply({
                         "ok": True,
                         "session_id": session_id,
                         "prompt_id": new_pid,
@@ -1328,13 +1987,13 @@ def run_acp_turn(
                     })
                 elif waiting_bg_drain:
                     queued_steers.append(steer_text)
-                    reply_q.put({
+                    sreq.reply({
                         "ok": True,
                         "session_id": session_id,
                         "mode": "queued_for_bg_drain",
                     })
                 else:
-                    reply_q.put({"ok": False, "error": "turn already finished; use --resume instead"})
+                    sreq.reply({"ok": False, "error": "turn already finished; use --resume instead"})
                 continue
 
             if tag == "stdout":
@@ -1347,6 +2006,9 @@ def run_acp_turn(
                     continue
                 if handle_acp_message(msg):
                     done = True
+
+        loop_closed.set()
+        drain_pending_steers()
 
         # Clean shutdown of ACP server
         try:
@@ -1413,6 +2075,8 @@ def run_acp_turn(
                 stop_group(proc)
         raise
     finally:
+        loop_closed.set()
+        drain_pending_steers()
         if watchdog is not None:
             watchdog.cancel()
         try:
@@ -1424,11 +2088,135 @@ def run_acp_turn(
                 if steer_server is not None:
                     steer_server.close()
             finally:
+                drain_pending_steers()
                 if pre_lock_fd is not None and not caller_owns_lock:
                     release_session_lock(pre_lock_fd)
 
 
 # ---------------------------------------------------------------- files & memory helpers
+
+def _stat_dev_ino(path, follow_symlinks=True):
+    try:
+        st = os.stat(str(path)) if follow_symlinks else os.lstat(str(path))
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _is_subpath_lexical(child, parent):
+    c = os.path.normpath(str(child))
+    p = os.path.normpath(str(parent))
+    return c == p or c.startswith(p if p == os.sep else p + os.sep)
+
+
+def path_is_within_root(candidate_path, root_dir):
+    cand_abs = os.path.abspath(os.path.expanduser(str(candidate_path)))
+    root_abs = os.path.abspath(os.path.expanduser(str(root_dir)))
+    cand_real = os.path.realpath(cand_abs)
+    root_real = os.path.realpath(root_abs)
+    parent_real = os.path.realpath(os.path.dirname(cand_abs))
+    replace_loc = os.path.join(parent_real, os.path.basename(cand_abs))
+    if (
+        _is_subpath_lexical(cand_real, root_real)
+        or _is_subpath_lexical(cand_abs, root_abs)
+        or _is_subpath_lexical(replace_loc, root_real)
+    ):
+        return True
+    root_id = _stat_dev_ino(root_real, True)
+    if root_id is None:
+        return False
+    for cur in (cand_abs, cand_real):
+        seen = set()
+        while cur and cur not in seen:
+            seen.add(cur)
+            if _stat_dev_ino(cur, True) == root_id or _stat_dev_ino(cur, False) == root_id:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
+
+
+def _dir_is_case_insensitive(dir_path):
+    """Zero-write probe of whether dir_path's volume treats ASCII filenames case-insensitively."""
+    try:
+        base_st = os.lstat(dir_path)
+    except OSError:
+        return sys.platform == "darwin"
+    target_dev = base_st.st_dev
+    try:
+        with os.scandir(dir_path) as it:
+            for idx, entry in enumerate(it):
+                if idx >= 64:
+                    break
+                swapped = entry.name.swapcase()
+                if swapped == entry.name:
+                    continue
+                st_orig = _stat_dev_ino(entry.path, False)
+                st_swap = _stat_dev_ino(os.path.join(dir_path, swapped), False)
+                if st_orig is not None:
+                    return st_swap == st_orig
+    except OSError:
+        pass
+    cur = dir_path
+    seen = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        parent, name = os.path.dirname(cur), os.path.basename(cur)
+        if not parent or parent == cur:
+            break
+        pst = _stat_dev_ino(parent, True)
+        if pst is None or pst[0] != target_dev:
+            break
+        swapped = name.swapcase()
+        if swapped != name:
+            st_orig = _stat_dev_ino(cur, False)
+            st_swap = _stat_dev_ino(os.path.join(parent, swapped), False)
+            if st_orig is not None:
+                return st_swap == st_orig
+        cur = parent
+    return sys.platform == "darwin"
+
+
+def paths_alias(path_a, path_b):
+    abs_a = os.path.abspath(os.path.expanduser(str(path_a)))
+    abs_b = os.path.abspath(os.path.expanduser(str(path_b)))
+    real_a = os.path.realpath(abs_a)
+    real_b = os.path.realpath(abs_b)
+    if real_a == real_b or abs_a == abs_b:
+        return True
+    for follow in (True, False):
+        st_a = _stat_dev_ino(abs_a, follow)
+        if st_a is not None and st_a == _stat_dev_ino(abs_b, follow):
+            return True
+    par_a, par_b = os.path.dirname(real_a), os.path.dirname(real_b)
+    pid_a = _stat_dev_ino(par_a, True)
+    if pid_a is not None and pid_a == _stat_dev_ino(par_b, True):
+        na, nb = os.path.basename(real_a), os.path.basename(real_b)
+        return na == nb or (na.lower() == nb.lower() and _dir_is_case_insensitive(par_a))
+
+    def _split_missing(p):
+        tail = []
+        cur = p
+        while cur and not os.path.exists(cur):
+            parent, name = os.path.dirname(cur), os.path.basename(cur)
+            if parent == cur or not name:
+                break
+            tail.append(name)
+            cur = parent
+        tail.reverse()
+        return cur, tail
+
+    anc_a, tail_a = _split_missing(real_a)
+    anc_b, tail_b = _split_missing(real_b)
+    aid_a = _stat_dev_ino(anc_a, True)
+    if aid_a is not None and aid_a == _stat_dev_ino(anc_b, True) and len(tail_a) == len(tail_b) and tail_a:
+        if tail_a == tail_b:
+            return True
+        if [x.lower() for x in tail_a] == [x.lower() for x in tail_b] and _dir_is_case_insensitive(anc_a):
+            return True
+    return False
 
 def claude_memory_dir(cwd, environment=None):
     """Claude Code's project memory directory for cwd, or None when there is none."""
