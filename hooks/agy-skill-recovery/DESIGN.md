@@ -1,6 +1,6 @@
 # agy-skill-recovery 架构与协议设计
 
-> 本文面向维护与扩展 `agy-skill-recovery` 的开发者与 Agent，完整说明 AI Native 恢复理念、双钩子生命周期、`/rewind` 活跃分支重建、多轮压缩状态机、`v1` 永久协议契约与已知边界。目标运行环境为 **Antigravity CLI（`agy`）**（基于 `agy 1.5.20` 实测验证），单文件 Python 3.9+ 纯标准库实现，无外部依赖、无外置状态文件、无旁路 LLM 调用。
+> 本文面向维护与扩展 `agy-skill-recovery` 的开发者与 Agent，完整说明 AI Native 恢复理念、双钩子生命周期、`/rewind` 活跃分支重建、多轮压缩状态机、`v1` 永久协议契约与已知边界。目标运行环境为 **Antigravity CLI（`agy`）**（基于 `agy 1.5.20` / `1.5.25` 实测验证），单文件 Python 3.9+ 纯标准库实现，无外部依赖、无外置状态文件、无旁路 LLM 调用。
 
 ---
 
@@ -121,7 +121,7 @@ flowchart TD
 
 | `origin` | 识别来源 | 匹配与防伪规则 |
 | :--- | :--- | :--- |
-| **`manual`** | `USER_INPUT`（`source == "USER_EXPLICIT"`）末尾 CLI 追加的 `<ADDITIONAL_METADATA>` 块 | 1. 剥离末尾合法成对的 `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>`；<br>2. 验证正文以 `<USER_REQUEST>\r?\n` 开头、以 `</ADDITIONAL_METADATA>` 结尾；<br>3. 仅在 `<SKILL>...</SKILL>` 块外部定位最后一个 `\r?\n</USER_REQUEST>\r?\n<ADDITIONAL_METADATA>` 边界，且边界之后的外部区域不含裸露 `<ADDITIONAL_METADATA>` / `</ADDITIONAL_METADATA>` 行（防御用户把 transcript 原文贴进对话触发误提）；<br>4. 在该块内提取 `/<cmd> is a [Slash Command]:\n<SKILL>The user has explicitly invoked the (<name>) skill. ... Here are its contents:\n<body></SKILL>`。 |
+| **`manual`** | `USER_INPUT`（`source == "USER_EXPLICIT"`）末尾 CLI 追加的 `<ADDITIONAL_METADATA>` 块 | 1. 剥离末尾合法成对的 `<USER_SETTINGS_CHANGE>...</USER_SETTINGS_CHANGE>`，验证正文以 `<USER_REQUEST>\r?\n` 开头、以 `</ADDITIONAL_METADATA>` 结尾；<br>2. 线性预扫 + 两遍严格 O(n) 同名隔离预配对与主栈线性配对（同轮独立调用隔离）：预扫全部 `/<cmd> is a [Slash Command]:[ \t]*\r?\n<TAG>` 开标签与已出现标签的 `</TAG>` 闭标签，区分后接下一条同级命令或元数据结尾的 `is_outer` 闭标签与仅隔空白紧接后续闭标签的 `next_close_tag`；经双指针线性归并有序事件流（全程无排序）后，分两遍严格 O(n) 预计算每个开标签的专属同名闭标签偏移 `same_tag_close[open_idx]`——**第一遍**对全部标签统一仅认 `is_outer` 顶层闭标签做按标签 LIFO 配对，再直接沿按起点有序的 `opens` 线性合并已闭合区间 `[start, close_pos]`；**第二遍**跳过所有落入第一遍已归属区间内的事件（包括完整闭合块自身、其嵌套开标签及正文内任意形态的字面 `</TAG>`），仅用已归属区间外的非 `is_outer` 闭标签配对剩余未匹配开标签（其中 `<SKILL>` 仍要求紧邻异名闭标签 `next_close_tag != "SKILL"` 以忽略正文普通文字前的字面 `</SKILL>`，遍历结束仍未配对记为 `None`），由此确保同轮后方完整闭合的独立调用（无论正文含散文前、末行紧邻或后接其他闭标签的字面 `</LEARN>`，只要正文内字面闭标签未直接紧邻完整的 `/<cmd> is a [Slash Command]:\r?\n<TAG>` 展开以伪造 `is_outer`）其内部字面量与最终闭标签均只归属自身，不“续命”或篡改前方残缺/已闭合内层标签（在无转义/长度前缀的纯文本格式下，若后方非 `<SKILL>` 命令正文同时包含字面 `</TAG>` 紧邻完整同级命令展开，则属已知语法边界）；再走主多标签 LIFO 栈线性配对——仅匹配栈顶同名标签（跨标签嵌套如 `<SUBAGENT>` 内嵌 `<LEARN>` 时，内层正文中的字面 `</SUBAGENT>` 因 `same_tag_close[top] > pos` 而不弹栈、被忽略），但遇结构性闭标签（`is_outer` 或 `next_close_tag`）且外层同标签仍在栈深处时，若栈顶异名标签的专属闭标签不存在或早已越过（`same_tag_close[top] is None` 或 `< pos`），则逐个弹出这类已证死或已越过专属闭合点的内层标签（每项至多入出栈一次，严格 O(n)），防止单个残缺示例或带尾随说明文字的内层示例阻断外层闭合；内层标签在同边界段内、直接闭合进父级标签（跨段仅允许闭合进异名父标签，以防跨假边界同名借闭），或为非 `<SKILL>` 标签命中自身专属闭合点且父级外层容器此后尚有闭合点（`same_tag_close[parent] > pos`）时正常弹出，顶层块收集仍严格要求 `is_outer_close`（经单调指针一次线性收集，忽略正文内孤立或行内 `</SKILL>`）；非 `<SKILL>` 顶层包装（如 `/browser`、`/learn`）按配对区间整体跳过，单个 `<SKILL>` 块内出现嵌套 `is_outer` `</SKILL>` 歧义时仅 fail-closed 跳过该争议块，不影响同轮其余块；<br>3. 边界选择、残缺粘贴隔离与多边界持续向左核实：自右向左校验 `</USER_REQUEST>\r?\n<ADDITIONAL_METADATA>`（跳过外层残留 `<ADDITIONAL_METADATA>` / `</ADDITIONAL_METADATA>` 的伪边界）；严禁无证借用后续块的闭标签来凑成早先未闭合残块，因此用户原文粘贴含伪边界与未闭合 `/fake <SKILL>` 的残缺片段（Case A）时，右侧真实边界无冲突胜出；存在多个候选边界时，无论右侧候选尾部是否带有无关未闭合包装，均沿记忆化前缀链从当前活动边界循环向左逐一检查更早边界——纯语法上已平衡闭合的包裹块直接向左推进活动边界；若为未闭合 `<SKILL>` 开头且已传入磁盘安装索引，则经长度预筛与有界预算（单条消息总计最多 8 次）的 `body_norm` 精确比对（有显式路径时仅查 `by_realpath`）核实该实装 skill 正文是否确实嵌入了伪边界与示例，一旦确证即将该覆盖区间写入 `verified_overrides` 并把活动边界继续向左推进，从而在同轮多份文档各含伪边界时逐份确证并最终从最左真实边界一次线性收集全部真实调用，绝不泄出正文示例。已知同构边界：① 当实装 `<SKILL>` 磁盘正文在调用后已漂移（或核实预算耗尽）且正文末尾恰含伪边界与未闭合的已安装同名示例时，其在磁盘与日志层面与用户残缺粘贴（Case A）逐字节同构不可区分；② 当非 `<SKILL>` 命令（无磁盘 `SKILL.md` 索引）跨伪边界嵌套同名 `<TAG>` 示例（无论内外闭标签紧邻或夹杂散文）时，其语法与用户粘贴含伪边界的残缺 `<TAG>` 后再真实调用带字面 `</TAG>` 的同标签独立命令（Case A）逐 token 同构不可区分；两类情形本实现均优先保障真实调用 Case A，不引入误伤正常用户的启发式，按右侧边界处理；<br>4. 单遍线性内层头部解析（严格不扫描正文，名称正则对括号/反引号/双引号均排除嵌套并限长 128 防回溯）：在最多 12 行的连续头部前缀内同步识别名称（`the (<name>) skill` 等，缺失兜底用外层 `cmd`）、`agy 1.5.25+` 的 `The path to the skill file is:` 显式路径（兼容同行与次行写法、CRLF/LF）及 `Here are its contents:` 分隔行（兼容第 0 行尾与独占行）；找到分隔行时其前为确定头部、其后为 `body`，路径声明为空、含 `\x00` 或同块出现多条冲突路径时标为畸形直接跳过，绝不降级为无路径旧模板；未见标准分隔行时统一置 `body = None`：只要扫满 12 行上限仍有后续行且尚未确认头部结束，无论第 0 行是否已有路径声明一律按超限歧义跳过整条调用；在 12 行上限内确认头部结束（如遇到改写分隔句）时，若后续扫描行出现路径声明则跳过，仅第 0 行附带路径时保留该显式路径，无路径时仅在第 0 行匹配受支持的调用导语（命中 `SKILL_HEADER_NAME_RE` 或去除前导水平空白后以 `The user has explicitly invoked ` 开头；拒绝仅含 `"skill"` 子串的普通语句）时保留（后续仅在 `by_name` 精确唯一时恢复，同名多份跳过）。 |
 | **`auto`** | `PLANNER_RESPONSE.tool_calls` 中配对到 `GENERIC status == "DONE"` 的 `read_file` 调用 | 1. 提取 `args.Path` / `args.path`（兼容字符串化 JSON 参数及紧凑日志的双引号包裹），经 `expanduser` + 相对 `cwd` 拼接 + `os.path.realpath` 归一化；<br>2. 必须与紧随其后的同下标 `GENERIC` 配对且 `status == "DONE"`；<br>3. **精确命中 `agy` 已发现的已安装 `SKILL.md` 规范路径集合**（`realpath` 精确相等）才视为候选；读取普通文件、`references/*.md` 或未安装目录内的任意 `SKILL.md` 一律不入选。 |
 
 **两项刻意设计约定**：
@@ -147,7 +147,9 @@ flowchart TD
 
 **纯磁盘解析（不内联转储日志快照）**：所有候选均须解析到上述发现列表中实际存在的磁盘 `SKILL.md`（目录扫描核对精确文件名 `"SKILL.md"`，避免大小写不敏感文件系统误收小写 `skill.md`；路径入口均拒收含 `\x00` 的异常路径并隔离跳过），不从历史日志提取正文做内联回放：
 - `origin: "auto"` 天生以规范 `realpath` 精确对应磁盘文件；
-- `origin: "manual"` 按 skill 名称匹配发现索引；若同名存在多个候选文件，将各文件去 YAML frontmatter 后的归一化正文（统一 `\n` 并 `strip`）与 transcript `<SKILL>` 正文比对消除歧义（若均已被编辑漂移，则按发现优先级取首个）；
+- `origin: "manual"` 采用统一身份解析规则（压前各周期、决策窗口与 `post_cp` 共用）：
+  - **含有效显式路径（`agy 1.5.25+` 模板）**：经 `normalize_realpath` 归一后直接精确查已安装索引 `by_realpath`（支持跨目录软链与 `SKILL.md → instructions.md` 等文件级软链，命中后保留索引条目的展示路径与元数据，同时按已确认调用名与索引名淘汰旧同名项）；若未命中索引（文件已删、插件禁用、`skills.json` 排除或索引外路径）或路径声明畸形，**直接跳过**——不做索引外按需加载，也不按名称回退认领同名替身；
+  - **无路径旧模板（`agy 1.5.20` 等历史记录）**：`body` 可用时按名称匹配索引，同名多候选时以去 frontmatter 后的归一化正文（统一 `\n` 并 `strip`）消歧（均漂移时按发现优先级取首个）；若分隔句改写导致 `body` 不可用（`body is None`），仅在 `by_name` 精确唯一时恢复，同名歧义时安全跳过；
 - 若该 skill 已被删除或卸载导致磁盘上解析不到 `SKILL.md`，**直接静默跳过**，不生成内联快照。
 
 统一后的活跃集合以规范 `realpath` 为键（存储 `name`、`path`、`origin`、`status`），天然消除手动与自动来源之间的重复条目。
@@ -175,7 +177,7 @@ flowchart TD
 ### 4.4 `post_cp` 压后去重与空候选静默
 
 重放完所有压缩前周期后，扫描 `post_cp`（最新 `CHECKPOINT` 之后的事件）做本轮去重：
-- **手动重敲去重**：若用户在 `post_cp` 中手动重敲了 `/name`，按解析后的 `realpath` **或同名 `name`** 一并剔除旧候选（防止会话中途新增项目同名 skill 覆盖全局版后，压后重敲项目版仍残留旧全局版造成新旧重叠）；
+- **手动重敲去重**：复用 §4.2 同一套手动身份解析规则——解析命中的调用同时按规范 `realpath` 与已确认调用名/索引名剔除旧候选（确保压前加载全局版、压后手动重敲项目同名版时当轮去重且再压缩后不复活旧版）；显式路径未命中索引、路径声明畸形或无正文且同名歧义的调用直接跳过，不误删既有候选；
 - **成功读取去重**：剔除已在 `post_cp` 中经 `PLANNER_RESPONSE` 配对到 `GENERIC status == "DONE"` 成功读取的 `SKILL.md`（按 `realpath` 匹配）。`PreToolUse` 正在拦截中的未执行调用（尚无 `GENERIC`）或已被 `PreToolUse` 拒绝（`GENERIC status == "ERROR"`）的 `read_file` **绝不得计入已加载**，否则盲步提出 `read_file(SKILL.md)` 会导致误放行或 `PreInvocation` 误跳过恢复。
 
 过滤并经磁盘解析后，若候选列表为空：
@@ -318,7 +320,7 @@ Candidate skills active before compaction:
 
 1. **自动压缩 / `/compact <msg>` 后的纯文本盲步首答**：若压缩后首个 `PLANNER_RESPONSE` 未调用任何工具而是直接以纯文本收尾，则不会触发 `PreToolUse`；本方案刻意不挂 `Stop` 强续，恢复延至下一轮用户消息进入 `PreInvocation` 时自动执行。
 2. **TUI `/fork` 后的新分支会话**：`agy 1.5.20` 执行 `/fork` 时惰性创建空白 `transcript_full.jsonl`，仅记录分叉后的新步骤而不复制分叉前历史（完整历史仅在内部私有 SQLite `.db` 中）。本钩子刻意不读取未文档化的私有 `.db` 内部结构，分叉后如需延续之前加载的 skill 重新调用一次即可。
-3. **磁盘文件已删除或同名替换的 skill**：由于所有候选均严格按磁盘文件解析、不做历史日志内联转储，压缩前激活但压缩时已从磁盘移除或卸载的 skill 将被静默跳过；若原手动 skill 已删除但磁盘上恰巧存在另一份同名 skill，按名称回退会解析到剩余同名文件（系 transcript `<SKILL>` 块仅记录名称与正文、不含路径的客观限制）。
+3. **磁盘文件已删除或同名替换的 skill**：由于所有候选均严格按磁盘已安装索引解析、不做历史日志内联转储，压缩前激活但压缩时已从磁盘移除、卸载或被排除的 skill 将被静默跳过。对于 `agy 1.5.25+` 写入显式路径的手动调用，未命中索引时会直接跳过而不再误认领同名替身；仅**无路径旧模板**（如 `agy 1.5.20` 历史记录）在原文件已删除且磁盘恰巧存在另一份同名 skill 时，按名称回退仍可能匹配到剩余同名文件。
 4. **文件名不含 `SKILL.md` 的软链别名**：Fast-Path 预筛针使用 `b'SKILL.md"'` / `b'SKILL.md\\"'` 过滤普通散文提及；若模型通过文件名不以 `SKILL.md` 结尾的自定义软链别名去 `read_file` 某已安装 skill 且此前从未有过手动展开，预筛将不会命中该别名。
 5. **盲步恰好先发 `read_file(SKILL.md)`**：在自动压缩后第 1 个盲步中，若模型自发提出 `read_file(SKILL.md)`（单独或与其他工具并发），`"matcher": "*"` 的 `PreToolUse` 仍会统一拦停一次再由 `PreInvocation` 注入清单——安全无害（保证整批并发工具零漏放），代价仅为多 1 次往返。
 6. **裸 `/compact` 估算与中途换模型**：裸 `/compact` 估算依赖活跃分支首条有效 `PLANNER_RESPONSE` 推算常驻 `baseline`；若中途切换过分词器差异显著的模型，估算值存在一定偏差，仅作权衡参考（已显式加 `~` 标注）。

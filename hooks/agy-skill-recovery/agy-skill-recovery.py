@@ -3,23 +3,25 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import json
 import mmap
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 
 MARKER_PREFIX = "<!-- agy-skill-recovery:v1 "
 MARKER_SUFFIX = " -->"
 MARKER_NEEDLE = b"agy-skill-recovery:v1"
 SDK_HOOK_PREFIX_RE = re.compile(
-    r"^The following is a <SYSTEM_MESSAGE> not actually sent by the user\. "
-    r"It is provided by the system as important information to pay attention to\.\r?\n\r?\n"
-    r"<SYSTEM_MESSAGE>\r?\n"
-    r"The following system message was injected by a PreInvocation hook:\r?\n"
+    r"^[ \t]*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[ \t]+"
+    r"It is provided by the system as important information to pay attention to\.[ \t]*\r?\n"
+    r"[ \t]*\r?\n"
+    r"[ \t]*<SYSTEM_MESSAGE>[ \t]*\r?\n"
+    r"[ \t]*The following system message was injected by a PreInvocation hook:[ \t]*\r?\n"
 )
 
 CHECKPOINT_NEEDLES = (b'"type":"CHECKPOINT"', b'"type": "CHECKPOINT"')
@@ -40,13 +42,18 @@ CONTROL_AND_LINE_SEP_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 EXTRA_JSON_ESCAPE_RE = re.compile(r"[\x7f-\x9f\u2028\u2029]")
 
 USER_META_BOUNDARY_RE = re.compile(r"\r?\n</USER_REQUEST>\r?\n<ADDITIONAL_METADATA>(?:\r?\n|$)")
-SLASH_SKILL_RE = re.compile(
-    r"(?:^|\r?\n)/[^\s]+ is a \[Slash Command\]:\r?\n"
-    r"<SKILL>The user has explicitly invoked the \(([^)]+)\) skill\. "
-    r"You must strictly follow the instructions in this skill to process their request\. "
-    r"Here are its contents:\r?\n(.*?)</SKILL>",
-    re.DOTALL,
+META_TAG_LINE_RE = re.compile(r"(?m)^(?:<ADDITIONAL_METADATA>|</ADDITIONAL_METADATA>)\r?$")
+SLASH_CMD_OPEN_RE = re.compile(
+    r"(?m)^/(?P<cmd>[^\s]+) is a \[Slash Command\]:[ \t]*\r?\n<(?P<tag>[A-Z][A-Z0-9_]*)>"
 )
+CLOSE_TAG_LINE_RE = re.compile(r"</(?P<tag>[A-Z][A-Z0-9_]*)>(?=[ \t]*(?:\r?\n|\Z))")
+SKILL_PATH_MARKER = "The path to the skill file is:"
+SKILL_CONTENTS_MARKER = "Here are its contents:"
+SKILL_HEADER_META_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9 _-]{0,31}:[ \t]")
+SKILL_HEADER_NAME_RE = re.compile(
+    r"\bthe[ \t]{1,16}(?:\(([^()\r\n]{1,128})\)|`([^`\r\n]{1,128})`|\"([^\"\r\n]{1,128})\")[ \t]{1,16}skill\b"
+)
+SKILL_HEADER_MAX_LINES = 12
 FRONTMATTER_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$")
 BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
 
@@ -96,6 +103,39 @@ RECOVERY_RULES_COMPACT = (
 BufferLike = Union[bytes, mmap.mmap]
 StackEntry = Tuple[Optional[int], str, Any, int]
 TranscriptEvent = Tuple[str, Any, int]
+
+
+class SlashSkillInvocation(NamedTuple):
+    name: str
+    body: Optional[str]
+    explicit_path: Optional[str] = None
+    malformed_path: bool = False
+
+
+class _OpenTok(NamedTuple):
+    start: int
+    end: int
+    cmd: str
+    tag: str
+
+
+class _CmdBlock(NamedTuple):
+    start: int
+    end: int
+    inner_start: int
+    inner_end: int
+    cmd: str
+    tag: str
+    ambiguous: bool
+    is_outer_close: bool
+
+
+class _RawSkillBlock(NamedTuple):
+    start: int
+    end: int
+    cmd: str
+    inner: str
+    ambiguous: bool
 
 
 def emit(response: Dict[str, Any]) -> None:
@@ -183,7 +223,64 @@ def parse_recovery_marker(obj: Any) -> Optional[Dict[str, Any]]:
     return {"offered": valid_offered}
 
 
-def _extract_cli_additional_metadata(content: str) -> Optional[str]:
+def _has_in_range(positions: Sequence[int], lo: int, hi: int) -> bool:
+    if lo >= hi or not positions:
+        return False
+    idx = bisect_left(positions, lo)
+    return idx < len(positions) and positions[idx] < hi
+
+
+def _classify_close_tag(
+    body: str,
+    close_end: int,
+    open_start_set: Set[int],
+    close_start_to_tag: Dict[int, str],
+) -> Tuple[bool, Optional[str]]:
+    """Return (is_outer, next_close_tag).
+
+    is_outer is True iff only whitespace/blank lines separate close_end from the
+    next open token or EOF. Otherwise, next_close_tag is the tag name of an
+    immediately following close tag (separated only by whitespace/blank lines),
+    or None if ordinary text intervenes.
+    """
+    n = len(body)
+    p = close_end
+    while p < n and body[p] in " \t":
+        p += 1
+    if p == n:
+        return True, None
+    if body[p] not in "\r\n":
+        return False, None
+    while p < n:
+        if body[p] == "\r":
+            if p + 1 < n and body[p + 1] == "\n":
+                p += 2
+            else:
+                return False, None
+        elif body[p] == "\n":
+            p += 1
+        else:
+            return False, None
+        if p in open_start_set:
+            return True, None
+        while p < n and body[p] in " \t":
+            p += 1
+        if p == n:
+            return True, None
+        next_close = close_start_to_tag.get(p)
+        if next_close is not None:
+            return False, next_close
+        if body[p] not in "\r\n":
+            return False, None
+    return True, None
+
+
+def _extract_cli_skill_blocks(
+    content: str,
+    by_realpath: Optional[Dict[str, Dict[str, Any]]] = None,
+    by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    base_cwd: Optional[str] = None,
+) -> List[_RawSkillBlock]:
     s = content.rstrip()
     while s.endswith("</USER_SETTINGS_CHANGE>"):
         start = s.rfind("<USER_SETTINGS_CHANGE>")
@@ -191,32 +288,709 @@ def _extract_cli_additional_metadata(content: str) -> Optional[str]:
             break
         s = s[:start].rstrip()
     if not (s.startswith("<USER_REQUEST>\n") or s.startswith("<USER_REQUEST>\r\n")):
-        return None
+        return []
     if not s.endswith("</ADDITIONAL_METADATA>"):
-        return None
-    skill_spans = (
-        [m.span() for m in SLASH_SKILL_RE.finditer(s)]
-        if "[Slash Command]" in s and "<SKILL>" in s
-        else []
-    )
-    matches = [
-        m
-        for m in USER_META_BOUNDARY_RE.finditer(s)
-        if not any(start <= m.start() and m.end() <= end for start, end in skill_spans)
+        return []
+
+    meta_end = len(s) - len("</ADDITIONAL_METADATA>")
+    body_slice = s[:meta_end]
+
+    boundaries = [(m.start(), m.end()) for m in USER_META_BOUNDARY_RE.finditer(body_slice)]
+    if not boundaries:
+        return []
+
+    min_meta_start = boundaries[0][1]
+    opens = [
+        _OpenTok(m.start(), m.end(), m.group("cmd"), m.group("tag"))
+        for m in SLASH_CMD_OPEN_RE.finditer(body_slice, min_meta_start)
     ]
-    if not matches:
+    if not opens:
+        return []
+
+    open_starts = [o.start for o in opens]
+    open_start_set = set(open_starts)
+    opened_tags = {o.tag for o in opens}
+    meta_tag_positions = [m.start() for m in META_TAG_LINE_RE.finditer(body_slice, min_meta_start)]
+
+    close_skill_starts: List[int] = []
+    pos = min_meta_start
+    while True:
+        hit = body_slice.find("</SKILL>", pos)
+        if hit < 0:
+            break
+        close_skill_starts.append(hit)
+        pos = hit + 8
+
+    # Map each open token to its enclosing boundary segment in O(len(opens) + len(boundaries)).
+    boundary_ends = [b[1] for b in boundaries]
+    open_seg_ids: List[int] = []
+    b_ptr = 0
+    num_b = len(boundary_ends)
+    for o in opens:
+        while b_ptr + 1 < num_b and boundary_ends[b_ptr + 1] <= o.start:
+            b_ptr += 1
+        open_seg_ids.append(b_ptr)
+
+    raw_closes: List[Tuple[int, int, str]] = []
+    close_start_to_tag: Dict[int, str] = {}
+    for m in CLOSE_TAG_LINE_RE.finditer(body_slice, min_meta_start):
+        tag = m.group("tag")
+        if tag not in opened_tags:
+            continue
+        c_start, c_end = m.start(), m.end()
+        raw_closes.append((c_start, c_end, tag))
+        close_start_to_tag[c_start] = tag
+
+    outer_skill_closes: List[Tuple[int, int]] = []
+    outer_skill_close_starts: List[int] = []
+
+    # Single merged event stream: (pos, kind [0=open, 1=close], open_idx_or_close_end, tag, is_outer, next_close_tag)
+    close_events: List[Tuple[int, int, int, str, bool, Optional[str]]] = []
+    for c_start, c_end, tag in raw_closes:
+        is_outer, next_close_tag = _classify_close_tag(
+            body_slice, c_end, open_start_set, close_start_to_tag
+        )
+        close_events.append((c_start, 1, c_end, tag, is_outer, next_close_tag))
+        if tag == "SKILL" and is_outer:
+            outer_skill_closes.append((c_start, c_end))
+            outer_skill_close_starts.append(c_start)
+
+    # Linear O(n) two-pointer merge of sorted opens (kind=0) and sorted closes (kind=1).
+    events: List[Tuple[int, int, int, str, bool, Optional[str]]] = []
+    oi = 0
+    ci = 0
+    num_o = len(opens)
+    num_c = len(close_events)
+    while oi < num_o and ci < num_c:
+        o = opens[oi]
+        ce = close_events[ci]
+        if o.start <= ce[0]:
+            events.append((o.start, 0, oi, o.tag, False, None))
+            oi += 1
+        else:
+            events.append(ce)
+            ci += 1
+    while oi < num_o:
+        o = opens[oi]
+        events.append((o.start, 0, oi, o.tag, False, None))
+        oi += 1
+    if ci < num_c:
+        events.extend(close_events[ci:])
+
+    # Two-pass strict O(n) per-tag LIFO pairing:
+    # Pass 1 pairs all tags using outer close tags only (is_outer), so trailing
+    # independent invocations—even when their body contains literal </TAG> lines
+    # followed by prose, another </TAG>, or any other </OTHER> close tag—claim
+    # their own span and never lend a literal or real close tag to an earlier open.
+    same_tag_close: List[Optional[int]] = [None] * len(opens)
+    per_tag_stacks: Dict[str, List[int]] = {}
+    for ev_pos, kind, arg, tag, is_outer, _next_close_tag in events:
+        if kind == 0:
+            per_tag_stacks.setdefault(tag, []).append(arg)
+            continue
+        if not is_outer:
+            continue
+        tstack = per_tag_stacks.get(tag)
+        if tstack:
+            same_tag_close[tstack.pop()] = ev_pos
+
+    # Linearly merge Pass 1 claimed intervals using already-sorted `opens` (strict O(n)).
+    merged_claimed: Dict[str, List[Tuple[int, int]]] = {}
+    for open_idx, o in enumerate(opens):
+        close_pos = same_tag_close[open_idx]
+        if close_pos is None:
+            continue
+        merged = merged_claimed.setdefault(o.tag, [])
+        if merged and o.start <= merged[-1][1]:
+            if close_pos > merged[-1][1]:
+                merged[-1] = (merged[-1][0], close_pos)
+        else:
+            merged.append((o.start, close_pos))
+
+    # Pass 2 pairs remaining unmatched opens using non-outer close tags that lie
+    # strictly outside all Pass 1 claimed intervals for that tag (SKILL still
+    # requires a cross-tag structural close tag to ignore prose-followed </SKILL>).
+    pass2_stacks: Dict[str, List[int]] = {}
+    claim_ptrs: Dict[str, int] = {}
+    for ev_pos, kind, arg, tag, is_outer, next_close_tag in events:
+        ivs = merged_claimed.get(tag)
+        if ivs:
+            ptr = claim_ptrs.get(tag, 0)
+            while ptr < len(ivs) and ivs[ptr][1] < ev_pos:
+                ptr += 1
+            claim_ptrs[tag] = ptr
+            if ptr < len(ivs) and ivs[ptr][0] <= ev_pos <= ivs[ptr][1]:
+                continue
+        if kind == 0:
+            if same_tag_close[arg] is None:
+                pass2_stacks.setdefault(tag, []).append(arg)
+        elif not is_outer and (
+            tag != "SKILL" or (next_close_tag is not None and next_close_tag != "SKILL")
+        ):
+            tstack = pass2_stacks.get(tag)
+            if tstack:
+                same_tag_close[tstack.pop()] = ev_pos
+
+    # Single-pass O(n) multi-tag LIFO stack.
+    # Stack frame: [open_idx, tag, seg_id, ambiguous]
+    stack: List[List[Any]] = []
+    skill_stack_pos: List[int] = []
+    tag_depth_count: Dict[str, int] = {}
+    pair: List[Optional[_CmdBlock]] = [None] * len(opens)
+
+    def _pop_stack() -> List[Any]:
+        frame = stack.pop()
+        ftag = frame[1]
+        tag_depth_count[ftag] -= 1
+        if ftag == "SKILL":
+            skill_stack_pos.pop()
+        return frame
+
+    for ev_pos, kind, arg, tag, is_outer, next_close_tag in events:
+        if kind == 0:
+            if tag == "SKILL":
+                skill_stack_pos.append(len(stack))
+            stack.append([arg, tag, open_seg_ids[arg], False])
+            tag_depth_count[tag] = tag_depth_count.get(tag, 0) + 1
+            continue
+
+        # Pop provably dead or already-closed inner tags whose paired close tag
+        # does not exist (None) or occurred strictly before ev_pos, so an unclosed
+        # or prose-followed nested example cannot block closing a real outer tag.
+        if (is_outer or next_close_tag is not None) and tag_depth_count.get(tag, 0) > 0:
+            while stack and stack[-1][1] != tag:
+                top_close = same_tag_close[stack[-1][0]]
+                if top_close is not None and top_close >= ev_pos:
+                    break
+                dead = _pop_stack()
+                if dead[1] == "SKILL" and dead[3] and skill_stack_pos:
+                    stack[skill_stack_pos[-1]][3] = True
+
+        if not stack or stack[-1][1] != tag:
+            continue
+
+        top = stack[-1]
+        in_same_seg_nested = len(stack) >= 2 and stack[-2][2] == top[2]
+        closes_into_parent = (
+            len(stack) >= 2
+            and next_close_tag is not None
+            and next_close_tag == stack[-2][1]
+            and (stack[-2][2] == top[2] or next_close_tag != tag)
+        )
+        parent_close = same_tag_close[stack[-2][0]] if len(stack) >= 2 else None
+        closes_paired_inner_non_skill = (
+            len(stack) >= 2
+            and tag != "SKILL"
+            and same_tag_close[top[0]] == ev_pos
+            and parent_close is not None
+            and parent_close > ev_pos
+        )
+        if (
+            not is_outer
+            and not in_same_seg_nested
+            and not closes_into_parent
+            and not closes_paired_inner_non_skill
+        ):
+            continue
+
+        _pop_stack()
+        if tag == "SKILL":
+            if skill_stack_pos and (is_outer or top[3]):
+                stack[skill_stack_pos[-1]][3] = True
+
+        o = opens[top[0]]
+        pair[top[0]] = _CmdBlock(
+            start=o.start,
+            end=arg,
+            inner_start=o.end,
+            inner_end=ev_pos,
+            cmd=o.cmd,
+            tag=o.tag,
+            ambiguous=top[3],
+            is_outer_close=is_outer,
+        )
+
+    verified_overrides: Dict[int, _CmdBlock] = {}
+
+    def _top_block(open_idx: int) -> Optional[_CmdBlock]:
+        ov = verified_overrides.get(open_idx)
+        if ov is not None:
+            return ov
+        blk = pair[open_idx]
+        return blk if (blk is not None and blk.is_outer_close) else None
+
+    chain_memo: Dict[int, Tuple[bool, bool, bool]] = {}
+
+    def _eval_from_open(start_open_idx: int) -> Tuple[bool, bool, bool]:
+        if start_open_idx >= len(opens):
+            return (False, False, False)
+        if start_open_idx in chain_memo:
+            return chain_memo[start_open_idx]
+
+        path: List[Tuple[int, int, int]] = []
+        cur = start_open_idx
+        tail_meta = False
+        tail_unclosed = False
+        tail_stray = False
+        while cur < len(opens):
+            if cur in chain_memo:
+                tail_meta, tail_unclosed, tail_stray = chain_memo[cur]
+                break
+            blk = _top_block(cur)
+            if blk is None:
+                o = opens[cur]
+                tail_meta = _has_in_range(meta_tag_positions, o.start, meta_end)
+                tail_unclosed = True
+                tail_stray = _has_in_range(close_skill_starts, o.start, meta_end)
+                chain_memo[cur] = (tail_meta, tail_unclosed, tail_stray)
+                break
+            nxt = bisect_left(open_starts, blk.end)
+            gap_hi = opens[nxt].start if nxt < len(opens) else meta_end
+            path.append((cur, blk.end, gap_hi))
+            cur = nxt
+
+        for open_idx, gap_lo, gap_hi in reversed(path):
+            tail_meta = tail_meta or _has_in_range(meta_tag_positions, gap_lo, gap_hi)
+            tail_stray = tail_stray or _has_in_range(close_skill_starts, gap_lo, gap_hi)
+            chain_memo[open_idx] = (tail_meta, tail_unclosed, tail_stray)
+        return chain_memo[start_open_idx]
+
+    def _eval_suffix(start_pos: int) -> Tuple[bool, bool, bool]:
+        first_open = bisect_left(open_starts, start_pos)
+        gap_hi = opens[first_open].start if first_open < len(opens) else meta_end
+        pre_meta = _has_in_range(meta_tag_positions, start_pos, gap_hi)
+        pre_stray = _has_in_range(close_skill_starts, start_pos, gap_hi)
+        if pre_meta:
+            return (True, False, pre_stray)
+        tail_meta, tail_unclosed, tail_stray = _eval_from_open(first_open)
+        return (pre_meta or tail_meta, tail_unclosed, pre_stray or tail_stray)
+
+    def _collect_skill_blocks(start_pos: int) -> List[_RawSkillBlock]:
+        blocks: List[_RawSkillBlock] = []
+        cur = bisect_left(open_starts, start_pos)
+        num_opens = len(opens)
+        while cur < num_opens:
+            blk = _top_block(cur)
+            if blk is None:
+                break
+            if blk.tag == "SKILL":
+                blocks.append(
+                    _RawSkillBlock(
+                        start=blk.start,
+                        end=blk.end,
+                        cmd=blk.cmd,
+                        inner=body_slice[blk.inner_start : blk.inner_end],
+                        ambiguous=blk.ambiguous,
+                    )
+                )
+            while cur < num_opens and opens[cur].start < blk.end:
+                cur += 1
+        return blocks
+
+    chosen_idx: Optional[int] = None
+    for idx in range(len(boundaries) - 1, -1, -1):
+        _, b_end = boundaries[idx]
+        has_meta, has_unclosed, has_stray = _eval_suffix(b_end)
+        if has_meta:
+            continue
+        if not has_unclosed and not has_stray:
+            chosen_idx = idx
+            break
+        for earlier_idx in range(idx - 1, -1, -1):
+            _, e_end = boundaries[earlier_idx]
+            e_meta, e_unclosed, e_stray = _eval_suffix(e_end)
+            if not e_meta and not e_unclosed and not e_stray:
+                chosen_idx = earlier_idx
+                break
+        if chosen_idx is None:
+            chosen_idx = idx
+        break
+
+    if chosen_idx is None:
+        return []
+
+    active_idx = chosen_idx
+    active_start, active_end = boundaries[active_idx]
+    if active_idx > 0:
+        wrap_memo: Dict[int, Optional[int]] = {}
+
+        def _find_wrap_open(e_end: int) -> Optional[int]:
+            first_open = bisect_left(open_starts, e_end)
+            if first_open >= len(opens) or opens[first_open].start >= active_start:
+                return None
+            if _has_in_range(meta_tag_positions, e_end, opens[first_open].start) or _has_in_range(
+                close_skill_starts, e_end, opens[first_open].start
+            ):
+                return None
+            path: List[int] = []
+            cur = first_open
+            result: Optional[int] = None
+            while cur < len(opens) and opens[cur].start < active_start:
+                if cur in wrap_memo:
+                    result = wrap_memo[cur]
+                    break
+                blk = _top_block(cur)
+                if blk is None or blk.end > active_start:
+                    result = cur
+                    wrap_memo[cur] = cur
+                    break
+                nxt = bisect_left(open_starts, blk.end)
+                gap_hi = (
+                    opens[nxt].start
+                    if (nxt < len(opens) and opens[nxt].start < active_start)
+                    else active_start
+                )
+                if _has_in_range(meta_tag_positions, blk.end, gap_hi) or _has_in_range(
+                    close_skill_starts, blk.end, gap_hi
+                ):
+                    result = None
+                    wrap_memo[cur] = None
+                    break
+                path.append(cur)
+                cur = nxt
+            for idx_on_path in path:
+                wrap_memo[idx_on_path] = result
+            return result
+
+        has_index = by_realpath is not None or by_name is not None
+        max_installed_span = 0
+        if has_index:
+            indexed_infos = (
+                by_realpath.values()
+                if by_realpath is not None
+                else (info for lst in (by_name or {}).values() for info in lst)
+            )
+            for info in indexed_infos:
+                tb = info.get("body_norm")
+                if isinstance(tb, str) and tb:
+                    span = max(len(tb) * 2, _nonneg_int(info.get("size_bytes")) * 2) + 4096
+                    if span > max_installed_span:
+                        max_installed_span = span
+        tested_wrap_opens: Set[int] = set()
+        rp_cache: Dict[str, Optional[str]] = {}
+        realpath_calls_left = 16
+        body_checks_left = 8
+
+        for earlier_idx in range(chosen_idx - 1, -1, -1):
+            _, e_end = boundaries[earlier_idx]
+            o_wrap = _find_wrap_open(e_end)
+            if o_wrap is None or o_wrap in tested_wrap_opens:
+                continue
+            tested_wrap_opens.add(o_wrap)
+
+            # Pure syntax balanced wrap (closed in LIFO stack without borrowing).
+            wrap_blk = _top_block(o_wrap)
+            if wrap_blk is not None and wrap_blk.end >= active_end:
+                active_idx = earlier_idx
+                active_start, active_end = boundaries[active_idx]
+                continue
+
+            # Bounded installed-skill body verification for a real <SKILL> whose SKILL.md
+            # body literally embeds a fake metadata boundary + unclosed <SKILL> example.
+            if not has_index or max_installed_span <= 0 or body_checks_left <= 0:
+                continue
+            o = opens[o_wrap]
+            if o.tag != "SKILL" or (active_end - o.end) > max_installed_span:
+                continue
+            inv_hdr, body_start = _parse_skill_header(o.cmd, body_slice, start_pos=o.end)
+            if (
+                inv_hdr.malformed_path
+                or body_start is None
+                or body_start > active_start
+                or not inv_hdr.name
+            ):
+                continue
+
+            candidates: List[Dict[str, Any]] = []
+            if inv_hdr.explicit_path is not None:
+                if by_realpath is not None:
+                    ep = inv_hdr.explicit_path
+                    direct_info = by_realpath.get(ep)
+                    if direct_info is not None:
+                        candidates = [direct_info]
+                    else:
+                        if ep in rp_cache:
+                            rp = rp_cache[ep]
+                        elif realpath_calls_left > 0:
+                            realpath_calls_left -= 1
+                            rp = normalize_realpath(ep, base_cwd=base_cwd)
+                            rp_cache[ep] = rp
+                        else:
+                            rp = None
+                        if rp is not None and rp in by_realpath:
+                            candidates = [by_realpath[rp]]
+            elif by_name is not None:
+                candidates = by_name.get(inv_hdr.name, [])
+            if not candidates:
+                continue
+
+            matched_close: Optional[Tuple[int, int]] = None
+            for info in candidates:
+                target_body = info.get("body_norm")
+                if not isinstance(target_body, str) or not target_body:
+                    continue
+                target_len = len(target_body)
+                size_bytes = _nonneg_int(info.get("size_bytes"))
+                max_raw_len = max(target_len * 2, size_bytes * 2) + 64
+                min_close_pos = max(active_end, body_start + target_len)
+                c_idx = bisect_left(outer_skill_close_starts, min_close_pos)
+                checked_for_info = 0
+                while (
+                    c_idx < len(outer_skill_closes)
+                    and checked_for_info < 4
+                    and body_checks_left > 0
+                ):
+                    c_start, c_end = outer_skill_closes[c_idx]
+                    if c_start - body_start > max_raw_len:
+                        break
+                    body_checks_left -= 1
+                    checked_for_info += 1
+                    if normalize_body(body_slice[body_start:c_start]) == target_body:
+                        matched_close = (c_start, c_end)
+                        break
+                    c_idx += 1
+                if matched_close is not None:
+                    break
+
+            if matched_close is not None:
+                c_start, c_end = matched_close
+                verified_overrides[o_wrap] = _CmdBlock(
+                    start=o.start,
+                    end=c_end,
+                    inner_start=o.end,
+                    inner_end=c_start,
+                    cmd=o.cmd,
+                    tag=o.tag,
+                    ambiguous=False,
+                    is_outer_close=True,
+                )
+                active_idx = earlier_idx
+                active_start, active_end = boundaries[active_idx]
+
+    return _collect_skill_blocks(active_end)
+
+
+def _iter_header_lines(
+    inner: str, max_lines: int, start_pos: int = 0
+) -> List[Tuple[str, int, bool]]:
+    lines: List[Tuple[str, int, bool]] = []
+    pos = start_pos
+    n = len(inner)
+    while pos < n and len(lines) < max_lines:
+        nl = inner.find("\n", pos)
+        if nl < 0:
+            lines.append((inner[pos:].rstrip("\r"), n, False))
+            break
+        line_end = nl - 1 if nl > pos and inner[nl - 1] == "\r" else nl
+        lines.append((inner[pos:line_end], nl + 1, True))
+        pos = nl + 1
+    return lines
+
+
+def _is_contents_sep_line(line: str) -> bool:
+    return line.strip(" \t") == SKILL_CONTENTS_MARKER
+
+
+def _strip_inline_contents_sep(line: str) -> Optional[str]:
+    trimmed = line.rstrip(" \t")
+    if not trimmed.endswith(SKILL_CONTENTS_MARKER):
         return None
-    meta_block = s[matches[-1].end() : -len("</ADDITIONAL_METADATA>")]
-    outer = SLASH_SKILL_RE.sub("", meta_block)
-    if any(
-        line.rstrip("\r") in ("<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>")
-        for line in outer.splitlines()
+    prefix = trimmed[: -len(SKILL_CONTENTS_MARKER)]
+    if prefix == "" or prefix[-1] in " \t":
+        return prefix.rstrip(" \t")
+    return None
+
+
+def _is_header_meta_line(line: str) -> bool:
+    m = SKILL_HEADER_META_KEY_RE.match(line)
+    return m is not None and bool(line[m.end() :].strip())
+
+
+def _parse_skill_header(
+    cmd: str, inner: str, start_pos: int = 0
+) -> Tuple[SlashSkillInvocation, Optional[int]]:
+    lines = _iter_header_lines(inner, SKILL_HEADER_MAX_LINES + 1, start_pos=start_pos)
+    if not lines:
+        return SlashSkillInvocation(name="", body=None, malformed_path=True), None
+
+    header_lines: List[str] = []
+    body_start: Optional[int] = None
+    found_sep = False
+    header_truncated = False
+
+    found_paths: List[str] = []
+    line0_path_seen = False
+    subsequent_path_seen = False
+    malformed_path = False
+    expect_path_next = False
+
+    def _record_path_decl(ln: str, *, is_line0: bool) -> None:
+        nonlocal expect_path_next, line0_path_seen, subsequent_path_seen, malformed_path
+        if is_line0:
+            line0_path_seen = True
+        else:
+            subsequent_path_seen = True
+        if ln.count(SKILL_PATH_MARKER) > 1:
+            malformed_path = True
+        after = ln.split(SKILL_PATH_MARKER, 1)[1].strip()
+        if after:
+            if "\x00" in after:
+                malformed_path = True
+            else:
+                found_paths.append(after)
+            expect_path_next = False
+        else:
+            expect_path_next = True
+
+    scan_limit = min(len(lines), SKILL_HEADER_MAX_LINES)
+    for i in range(scan_limit):
+        line_text, next_start, has_eol = lines[i]
+
+        if i == 0:
+            inline_prefix = _strip_inline_contents_sep(line_text)
+            if inline_prefix is not None and has_eol:
+                header_lines.append(inline_prefix)
+                if SKILL_PATH_MARKER in inline_prefix:
+                    _record_path_decl(inline_prefix, is_line0=True)
+                    if expect_path_next:
+                        malformed_path = True
+                        expect_path_next = False
+                body_start = next_start
+                found_sep = True
+                break
+
+            header_lines.append(line_text)
+            if SKILL_PATH_MARKER in line_text:
+                _record_path_decl(line_text, is_line0=True)
+                continue
+            if line_text.rstrip(" \t").endswith(":"):
+                break
+            continue
+
+        if expect_path_next:
+            if _is_contents_sep_line(line_text) and has_eol:
+                malformed_path = True
+                expect_path_next = False
+                body_start = next_start
+                found_sep = True
+                break
+            if line_text.lstrip(" \t").startswith(SKILL_PATH_MARKER):
+                malformed_path = True
+                header_lines.append(line_text)
+                _record_path_decl(line_text, is_line0=False)
+                continue
+            header_lines.append(line_text)
+            val = line_text.strip()
+            if not val or "\x00" in val:
+                malformed_path = True
+            else:
+                found_paths.append(val)
+            expect_path_next = False
+            continue
+
+        if _is_contents_sep_line(line_text) and has_eol:
+            body_start = next_start
+            found_sep = True
+            break
+
+        if line_text.lstrip(" \t").startswith(SKILL_PATH_MARKER):
+            header_lines.append(line_text)
+            _record_path_decl(line_text, is_line0=False)
+            continue
+
+        if _is_header_meta_line(line_text) or line_text.strip() == "":
+            header_lines.append(line_text)
+            continue
+
+        break
+    else:
+        if len(lines) > SKILL_HEADER_MAX_LINES:
+            header_truncated = True
+
+    if expect_path_next or len(set(found_paths)) > 1:
+        malformed_path = True
+
+    if not found_sep:
+        body_start = None
+        line0 = header_lines[0]
+        line0_is_leadin = (
+            SKILL_HEADER_NAME_RE.search(line0) is not None
+            or line0_path_seen
+            or line0.lstrip(" \t").startswith("The user has explicitly invoked ")
+        )
+        if not line0_is_leadin:
+            return SlashSkillInvocation(name="", body=None, malformed_path=True), None
+        if subsequent_path_seen or header_truncated:
+            malformed_path = True
+
+    name_source = "\n".join(header_lines) if found_sep else header_lines[0]
+    m_name = SKILL_HEADER_NAME_RE.search(name_source)
+    extracted_name = ""
+    if m_name is not None:
+        for grp in m_name.groups():
+            if grp is not None and grp.strip():
+                extracted_name = grp.strip()
+                break
+    skill_name = extracted_name or cmd.strip()
+
+    explicit_path = found_paths[0] if (not malformed_path and found_paths) else None
+    return (
+        SlashSkillInvocation(
+            name=skill_name,
+            body=None,
+            explicit_path=explicit_path,
+            malformed_path=malformed_path,
+        ),
+        body_start,
+    )
+
+
+def _parse_skill_inner(cmd: str, inner: str) -> SlashSkillInvocation:
+    inv, body_start = _parse_skill_header(cmd, inner, start_pos=0)
+    if body_start is None:
+        return inv
+    return SlashSkillInvocation(
+        name=inv.name,
+        body=inner[body_start:],
+        explicit_path=inv.explicit_path,
+        malformed_path=inv.malformed_path,
+    )
+
+
+def _extract_slash_skills_from_content(
+    content: str,
+    by_realpath: Optional[Dict[str, Dict[str, Any]]] = None,
+    by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    base_cwd: Optional[str] = None,
+) -> List[SlashSkillInvocation]:
+    if (
+        "<ADDITIONAL_METADATA>" not in content
+        or "[Slash Command]" not in content
+        or "<SKILL>" not in content
     ):
-        return None
-    return meta_block
+        return []
+    blocks = _extract_cli_skill_blocks(
+        content, by_realpath=by_realpath, by_name=by_name, base_cwd=base_cwd
+    )
+    if not blocks:
+        return []
+    results: List[SlashSkillInvocation] = []
+    for block in blocks:
+        if block.ambiguous:
+            continue
+        invocation = _parse_skill_inner(block.cmd, block.inner)
+        if invocation.malformed_path or not invocation.name:
+            continue
+        results.append(invocation)
+    return results
 
 
-def extract_slash_skills(obj: Any) -> List[Tuple[str, str]]:
+def extract_slash_skills(
+    obj: Any,
+    by_realpath: Optional[Dict[str, Dict[str, Any]]] = None,
+    by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+    base_cwd: Optional[str] = None,
+) -> List[SlashSkillInvocation]:
     if (
         not isinstance(obj, dict)
         or obj.get("type") != "USER_INPUT"
@@ -224,16 +998,11 @@ def extract_slash_skills(obj: Any) -> List[Tuple[str, str]]:
     ):
         return []
     content = obj.get("content")
-    if not isinstance(content, str) or "<ADDITIONAL_METADATA>" not in content:
+    if not isinstance(content, str):
         return []
-    meta_block = _extract_cli_additional_metadata(content)
-    if not meta_block or "[Slash Command]" not in meta_block or "<SKILL>" not in meta_block:
-        return []
-    return [
-        (m.group(1).strip(), m.group(2))
-        for m in SLASH_SKILL_RE.finditer(meta_block)
-        if m.group(1).strip()
-    ]
+    return _extract_slash_skills_from_content(
+        content, by_realpath=by_realpath, by_name=by_name, base_cwd=base_cwd
+    )
 
 
 def normalize_realpath(path_str: str, base_cwd: Optional[str] = None) -> Optional[str]:
@@ -545,7 +1314,19 @@ def scan_transcript_events(
 
             rec_type = obj.get("type")
             if rec_type == "USER_INPUT":
-                active_stack.append((step_idx, "user", extract_slash_skills(obj), est_tok))
+                content = obj.get("content")
+                raw_skill_content = (
+                    content
+                    if (
+                        obj.get("source") == "USER_EXPLICIT"
+                        and isinstance(content, str)
+                        and "<ADDITIONAL_METADATA>" in content
+                        and "[Slash Command]" in content
+                        and "<SKILL>" in content
+                    )
+                    else None
+                )
+                active_stack.append((step_idx, "user", raw_skill_content, est_tok))
             elif rec_type == "PLANNER_RESPONSE":
                 active_stack.append(
                     (step_idx, "planner", extract_planner_info(obj, base_cwd=base_cwd), est_tok)
@@ -980,16 +1761,26 @@ def load_skill_index(
 
 
 def resolve_manual_skill(
-    name: str,
-    transcript_body: str,
+    invocation: SlashSkillInvocation,
+    by_realpath: Dict[str, Dict[str, Any]],
     by_name: Dict[str, List[Dict[str, Any]]],
+    base_cwd: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    matches = by_name.get(name, [])
+    if invocation.malformed_path:
+        return None
+    if invocation.explicit_path is not None:
+        rp = normalize_realpath(invocation.explicit_path, base_cwd=base_cwd)
+        if rp is None:
+            return None
+        return by_realpath.get(rp)
+    matches = by_name.get(invocation.name, [])
     if not matches:
         return None
     if len(matches) == 1:
         return matches[0]
-    target_norm = normalize_body(transcript_body)
+    if invocation.body is None:
+        return None
+    target_norm = normalize_body(invocation.body)
     return next((m for m in matches if m["body_norm"] == target_norm), matches[0])
 
 
@@ -1002,6 +1793,21 @@ def _update_activity(entry: Dict[str, Any], event_seq: int, item_idx: int) -> No
         entry["last_item_idx"] = min(entry.get("last_item_idx", item_idx), item_idx)
 
 
+def _resolve_user_invocations(
+    data: Any,
+    by_realpath: Dict[str, Dict[str, Any]],
+    by_name: Dict[str, List[Dict[str, Any]]],
+    base_cwd: Optional[str] = None,
+) -> List[SlashSkillInvocation]:
+    if isinstance(data, str):
+        return _extract_slash_skills_from_content(
+            data, by_realpath=by_realpath, by_name=by_name, base_cwd=base_cwd
+        )
+    if isinstance(data, list):
+        return data
+    return []
+
+
 def _apply_normal_event(
     kind: str,
     data: Any,
@@ -1009,13 +1815,15 @@ def _apply_normal_event(
     by_realpath: Dict[str, Dict[str, Any]],
     by_name: Dict[str, List[Dict[str, Any]]],
     event_seq: int,
+    base_cwd: Optional[str] = None,
 ) -> None:
     if kind == "user":
-        for item_idx, (name, body) in enumerate(data):
-            info = resolve_manual_skill(name, body, by_name)
+        invocations = _resolve_user_invocations(data, by_realpath, by_name, base_cwd=base_cwd)
+        for item_idx, invocation in enumerate(invocations):
+            info = resolve_manual_skill(invocation, by_realpath, by_name, base_cwd=base_cwd)
             if info is not None:
                 rp = info["realpath"]
-                evict_names = {name, info["name"]}
+                evict_names = {invocation.name, info["name"]}
                 for old_rp in [
                     k for k, v in active.items() if k != rp and v["name"] in evict_names
                 ]:
@@ -1065,7 +1873,7 @@ def replay_active_skills(
         if epoch_idx == 0:
             for kind, data, _ in events:
                 seq += 1
-                _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
+                _apply_normal_event(kind, data, active, by_realpath, by_name, seq, base_cwd=base_cwd)
             continue
 
         last_marker_pos = -1
@@ -1077,13 +1885,13 @@ def replay_active_skills(
         if last_marker_pos < 0 or last_marker_offered is None:
             for kind, data, _ in events:
                 seq += 1
-                _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
+                _apply_normal_event(kind, data, active, by_realpath, by_name, seq, base_cwd=base_cwd)
             continue
 
         # 1. Events before the recovery marker M
         for kind, data, _ in events[:last_marker_pos]:
             seq += 1
-            _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
+            _apply_normal_event(kind, data, active, by_realpath, by_name, seq, base_cwd=base_cwd)
 
         seq += 1  # marker M
 
@@ -1104,7 +1912,7 @@ def replay_active_skills(
             for kind, data, _ in tail:
                 seq += 1
                 if kind == "user":
-                    _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
+                    _apply_normal_event(kind, data, active, by_realpath, by_name, seq, base_cwd=base_cwd)
             continue
 
         window_events_with_seq: List[Tuple[int, str, Any]] = []
@@ -1140,7 +1948,7 @@ def replay_active_skills(
         # Apply any manual /skill invocations inside the decision window (e.g., user interrupt re-invoke)
         for ev_seq, kind, data in window_events_with_seq:
             if kind == "user":
-                _apply_normal_event(kind, data, active, by_realpath, by_name, ev_seq)
+                _apply_normal_event(kind, data, active, by_realpath, by_name, ev_seq, base_cwd=base_cwd)
 
         # Add any other installed SKILL.md successfully read inside the window
         for ev_seq, kind, data in window_events_with_seq:
@@ -1167,21 +1975,25 @@ def replay_active_skills(
         # 3. Events after the decision window closes
         for kind, data, _ in tail[window_end:]:
             seq += 1
-            _apply_normal_event(kind, data, active, by_realpath, by_name, seq)
+            _apply_normal_event(kind, data, active, by_realpath, by_name, seq, base_cwd=base_cwd)
 
     # Post-checkpoint deduplication:
-    # - Manual /name re-invocation evicts by realpath OR matching name
-    # - Successful read_file (paired to GENERIC status == "DONE") evicts by realpath
+    # - Manual /skill re-invocation uses the exact same manual resolution rule:
+    #   resolved hits evict by realpath AND confirmed invocation/indexed name;
+    #   unresolved explicit paths, malformed paths, and ambiguous separator-less calls are skipped.
+    # - Successful read_file (paired to GENERIC status == "DONE") evicts by realpath.
     post_cp_manual_names: Set[str] = set()
     post_cp_manual_rps: Set[str] = set()
     post_cp_read_rps: Set[str] = set()
     for kind, data, _ in post_cp:
         if kind == "user":
-            for name, body in data:
-                post_cp_manual_names.add(name)
-                info = resolve_manual_skill(name, body, by_name)
+            for invocation in _resolve_user_invocations(
+                data, by_realpath, by_name, base_cwd=base_cwd
+            ):
+                info = resolve_manual_skill(invocation, by_realpath, by_name, base_cwd=base_cwd)
                 if info is not None:
                     post_cp_manual_rps.add(info["realpath"])
+                    post_cp_manual_names.add(invocation.name)
                     post_cp_manual_names.add(info["name"])
         elif kind == "planner":
             post_cp_read_rps.update(data["completed_reads"])

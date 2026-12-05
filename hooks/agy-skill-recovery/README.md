@@ -17,7 +17,7 @@ Single-file script, Python 3.9+ standard library only, zero external dependencie
 
 ## Quick Install
 
-Requirements: **Antigravity CLI (`agy`)** with `PreInvocation` and `PreToolUse` hook support (verified on `agy 1.5.20`) and **Python 3.9+** (standard library only).
+Requirements: **Antigravity CLI (`agy`)** with `PreInvocation` and `PreToolUse` hook support (verified on `agy 1.5.20` and `1.5.25`) and **Python 3.9+** (standard library only).
 
 1. Copy the script into your `agy` hooks directory and make it executable:
 
@@ -78,13 +78,13 @@ chmod +x ~/.gemini/config/hooks/agy-skill-recovery.py
    - Reads `stdin` as raw bytes and emits strictly ASCII JSON, avoiding crashes on Unicode input under non-UTF-8 locales (`LC_ALL=C`, `PYTHONIOENCODING=ascii`).
    - On unsupported events, malformed input, missing transcripts, or any unexpected runtime error, always exits `0` fail-open: returns `{"decision": "allow"}` for `PreToolUse` (preserving `agy`'s native tool permission prompts rather than bypassing them) and `{}` for `PreInvocation`.
 
-> **Architecture & Protocol Spec**: For the full state machine, frozen `agy-skill-recovery:v1` marker contract, `/rewind` monotonic stack, `mmap` fast path, and empirical findings against `agy 1.5.20`, see [DESIGN.md](DESIGN.md) (in Chinese).
+> **Architecture & Protocol Spec**: For the full state machine, frozen `agy-skill-recovery:v1` marker contract, `/rewind` monotonic stack, `mmap` fast path, and empirical findings against `agy 1.5.20`–`1.5.25`, see [DESIGN.md](DESIGN.md) (in Chinese).
 
 ## Known Boundaries
 
 - **Text-only blind step after auto-compaction or `/compact <message>`**: If the first post-compaction model response emits plain text with zero tool calls, `PreToolUse` does not fire; recovery runs automatically on the next user turn's `PreInvocation`.
 - **`/fork` sessions**: In `agy 1.5.20`, `/fork` creates a fresh transcript containing only post-fork steps, so skills loaded before the fork are not visible to the hook. Re-invoke any needed skill once after forking.
-- **Skills deleted from disk**: Candidates are resolved strictly against installed `SKILL.md` files on disk without replaying historical bodies inline from transcripts. Skills removed or uninstalled before compaction are silently skipped. For a manual `/skill` whose original file was deleted, name-based fallback may match another installed `SKILL.md` with the same name.
+- **Skills deleted from disk**: Candidates are resolved strictly against installed `SKILL.md` files on disk without replaying historical bodies inline from transcripts. Skills removed, uninstalled, or excluded before compaction are silently skipped. Manual `/skill` records that include an explicit skill file path (`agy 1.5.25+`) are matched strictly against the discovered index without falling back to a same-name substitute; name-based fallback applies only to legacy path-less transcript records.
 - **Non-`SKILL.md` symlink aliases**: Fast-path pre-screening checks for quoted `SKILL.md` paths to ignore prose mentions, so auto-loaded skills opened only through custom symlink filenames not ending in `SKILL.md` are not auto-discovered.
 
 ## Verification & Troubleshooting

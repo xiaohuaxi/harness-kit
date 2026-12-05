@@ -17,7 +17,7 @@
 
 ## 快速安装
 
-依赖：支持 `PreInvocation` 与 `PreToolUse` hooks 的 **Antigravity CLI（`agy`）**（已在 `agy 1.5.20` 实测验证）与 **Python 3.9+**（纯标准库）。
+依赖：支持 `PreInvocation` 与 `PreToolUse` hooks 的 **Antigravity CLI（`agy`）**（已在 `agy 1.5.20` 与 `1.5.25` 实测验证）与 **Python 3.9+**（纯标准库）。
 
 1. 复制脚本到 `agy` hooks 目录并赋予可执行权限：
 
@@ -78,13 +78,13 @@ chmod +x ~/.gemini/config/hooks/agy-skill-recovery.py
    - 以原始字节读取 `stdin` 并输出纯 ASCII JSON，在 `LC_ALL=C`、`PYTHONIOENCODING=ascii` 等非 UTF-8 环境下遇到中文等非 ASCII 输入也不会崩溃。
    - 遇到不支持的事件、畸形输入、缺失日志或任意未预期运行时异常，一律以退出码 `0` fail-open：`PreToolUse` 返回 `{"decision": "allow"}`（完全保留 `agy` 原生工具权限确认，不绕过审批），`PreInvocation` 返回 `{}`。
 
-> **架构与协议设计**：完整的多轮压缩状态机、冻结版 `agy-skill-recovery:v1` 协议契约、`/rewind` 单调栈重建、`mmap` 高速路径与 `agy 1.5.20` 实测记录见 [DESIGN.md](DESIGN.md)。
+> **架构与协议设计**：完整的多轮压缩状态机、冻结版 `agy-skill-recovery:v1` 协议契约、`/rewind` 单调栈重建、`mmap` 高速路径与 `agy 1.5.20`–`1.5.25` 实测记录见 [DESIGN.md](DESIGN.md)。
 
 ## 已知边界
 
 - **自动压缩或 `/compact <附言>` 后的纯文本盲步**：若压缩后首个模型响应未调用任何工具而是直接以纯文本答复，`PreToolUse` 不会触发；恢复会在下一轮用户输入进入 `PreInvocation` 时自动执行。
 - **`/fork` 分叉会话**：在 `agy 1.5.20` 中，`/fork` 生成的新会话日志仅记录分叉后的新步骤，不包含分叉前历史，因此分叉前加载的 skill 无法从新日志反推。分叉后如需继续使用，重新调用一次即可。
-- **磁盘已删除的 skill**：所有候选严格解析自磁盘上实际存在的已安装 `SKILL.md`，不从历史日志内联回放正文。压缩前已从磁盘删除或卸载的 skill 会被静默跳过；若手动 `/skill` 的原文件已删除但发现路径中仍存在另一份同名 `SKILL.md`，按名称回退可能会匹配到该同名文件。
+- **磁盘已删除的 skill**：所有候选严格解析自磁盘上实际存在的已安装 `SKILL.md`，不从历史日志内联回放正文。压缩前已从磁盘删除、卸载或被排除的 skill 会被静默跳过；含显式文件路径的手动 `/skill` 记录（`agy 1.5.25+`）严格按已发现索引精确匹配，未命中时直接跳过而不回退认领同名替身；仅无路径的旧版日志记录在原文件已删除时仍可能按名称回退匹配到另一份同名 `SKILL.md`。
 - **非 `SKILL.md` 结尾的软链别名**：高速路径预筛通过带引号的 `SKILL.md` 路径过滤普通散文提及，因此仅通过文件名不以 `SKILL.md` 结尾的自定义软链别名读取的 skill 不在自动发现覆盖范围内。
 
 ## 验证与排障
