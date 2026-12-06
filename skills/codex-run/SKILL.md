@@ -1,6 +1,6 @@
 ---
 name: codex-run
-description: Run, resume, or live-steer a bounded Codex agent task through local codex CLI. Load when calling GPT models or external Codex profiles (such as DeepSeek) from another agent family like Claude Code or agy; inside Codex, load only for external profiles—use native spawn_agent for regular GPT subtasks and do not load.
+description: Run, resume, or live-steer a bounded Codex agent task through local codex CLI. Load when calling GPT models or external Codex profiles (such as DeepSeek) from another agent family like Claude Code or agy; inside Codex, load only for external profiles or existing codex-run sessions—use native spawn_agent for regular GPT subtasks and do not load.
 ---
 
 # codex-run

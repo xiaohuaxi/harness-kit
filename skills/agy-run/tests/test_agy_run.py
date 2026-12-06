@@ -143,6 +143,10 @@ class ModelAndEffortResolutionTests(unittest.TestCase):
         )
         self.assertEqual(("claude-opus-5-5", None), core.match_acp_model("claude-opus-5-5", opts))
         self.assertEqual(("claude-sonnet-5-5", None), core.match_acp_model("claude-sonnet-5-5", opts))
+        self.assertEqual(("claude-opus-5-5", None), core.match_acp_model("opus", opts))
+        self.assertEqual(("claude-sonnet-5-5", None), core.match_acp_model("sonnet", opts))
+        self.assertEqual(("claude-opus-5-5", "high"), core.match_acp_model("opus-high", opts))
+        self.assertEqual(("claude-sonnet-5-5", "low"), core.match_acp_model("sonnet-low", opts))
         self.assertEqual(
             ("gemini-4-hydrogen", "xhigh"),
             core.match_acp_model("gemini-4-hydrogen-xhigh", opts),
@@ -150,8 +154,22 @@ class ModelAndEffortResolutionTests(unittest.TestCase):
         self.assertEqual(("gemini-4-carbon", "high"), core.match_acp_model("carbon-high", opts))
         self.assertEqual(("gemini-4-neon", "high"), core.match_acp_model("neon-high", opts))
 
-        with self.assertRaises(core.AgyError):
-            core.match_acp_model("nonexistent-model", opts)
+        for bad in ("nonexistent-model", "claude", "5", "5-5", "opus-5", "sonnet-5", "4-neon", "opus-high-low"):
+            with self.subTest(requested=bad):
+                with self.assertRaisesRegex(core.AgyError, r"unknown model"):
+                    core.match_acp_model(bad, opts)
+
+        single_claude_opts = [
+            {
+                "id": "model",
+                "currentValue": "claude-opus-5-5",
+                "options": [{"value": "claude-opus-5-5"}],
+            }
+        ]
+        for bad_num in ("5", "5-5", "claude"):
+            with self.subTest(single_requested=bad_num):
+                with self.assertRaisesRegex(core.AgyError, r"unknown model"):
+                    core.match_acp_model(bad_num, single_claude_opts)
 
     def test_short_alias_does_not_fallback_to_orchestrator_variant(self):
         opts = fa.DEFAULT_CONFIG_OPTIONS
@@ -191,6 +209,7 @@ class ModelAndEffortResolutionTests(unittest.TestCase):
                     {"value": "gemini-4-carbon"},
                     {"value": "gemini-pro-orchestrator-neon"},
                     {"value": "gemini-pro-orchestrator-argon"},
+                    {"value": "gemini-pro-orchestrator-myorchestrator-argon"},
                 ],
             }
         ]
@@ -212,10 +231,62 @@ class ModelAndEffortResolutionTests(unittest.TestCase):
                     {"value": "gemini-3.8-hydrogen"},
                     {"value": "gemini-4.10-hydrogen"},
                     {"value": "gemini-4.2-hydrogen"},
+                    {"value": "gemini-4-10-neon"},
+                    {"value": "gemini-5-2-neon"},
+                    {"value": "claude-opus-4-6"},
+                    {"value": "claude-opus-5-10"},
+                    {"value": "claude-opus-5-5"},
+                    {"value": "gemini-4-nova"},
+                    {"value": "claude-nova-5-5"},
+                    {"value": "gemini-pro-orchestrator-vega"},
+                    {"value": "claude-orchestrator-vega-5"},
+                    {"value": "gemini-pro-orchestrator"},
+                    {"value": "claude-orchestrator-5"},
+                    {"value": "claude-sonnet-5-5"},
+                    {"value": "vendor-sonnet-high-4"},
                 ],
             }
         ]
         self.assertEqual(("gemini-4.10-hydrogen", None), core.match_acp_model("hydrogen", opts))
+        self.assertEqual(("gemini-5-2-neon", None), core.match_acp_model("neon", opts))
+        self.assertEqual(("claude-opus-5-10", None), core.match_acp_model("opus", opts))
+        for amb in ("nova", "orchestrator-vega", "orchestrator", "orchestrator-high", "sonnet-high"):
+            with self.subTest(ambiguous=amb):
+                with self.assertRaisesRegex(core.AgyError, r"ambiguous"):
+                    core.match_acp_model(amb, opts)
+
+        tie_opts = [
+            {
+                "id": "model",
+                "currentValue": "claude-opus-5-5",
+                "options": [{"value": "claude-opus-5-5"}, {"value": "claude-opus-5.5"}],
+            }
+        ]
+        with self.assertRaisesRegex(core.AgyError, r"ambiguous"):
+            core.match_acp_model("opus", tie_opts)
+        for partial in ("opus-5", "opus-5-high"):
+            with self.subTest(partial=partial):
+                with self.assertRaisesRegex(core.AgyError, r"unknown model"):
+                    core.match_acp_model(partial, tie_opts)
+
+        alnum_opts = [
+            {
+                "id": "model",
+                "currentValue": "openai-gpt-4o",
+                "options": [{"value": "openai-gpt-4o"}, {"value": "openai-4-gpt-4o"}],
+            }
+        ]
+        self.assertEqual(("openai-4-gpt-4o", None), core.match_acp_model("gpt-4o", alnum_opts))
+        self.assertEqual(("openai-4-gpt-4o", "high"), core.match_acp_model("gpt-4o-high", alnum_opts))
+        unver_alnum_opts = [
+            {
+                "id": "model",
+                "currentValue": "openai-gpt-4o",
+                "options": [{"value": "openai-gpt-4o"}],
+            }
+        ]
+        self.assertEqual(("openai-gpt-4o", None), core.match_acp_model("gpt-4o", unver_alnum_opts))
+        self.assertEqual(("openai-gpt-4o", "high"), core.match_acp_model("gpt-4o-high", unver_alnum_opts))
 
     def test_effort_validation_and_orchestrator_omission(self):
         opts = fa.DEFAULT_CONFIG_OPTIONS

@@ -1,6 +1,6 @@
 ---
 name: claude-run
-description: Run, resume, or live-steer a bounded Claude Code agent task through local claude CLI. Load when calling Claude models or external Claude profiles from another agent family such as Codex or agy; inside Claude Code, load only for external profiles—use native subagent tools for regular Claude subtasks and do not load.
+description: Run, resume, or live-steer a bounded Claude Code agent task through local claude CLI. Load when delegating to native Claude Code CLI or external Claude profiles from another host such as Codex or agy (use agy-run instead when targeting agy-hosted models); inside Claude Code, load only for external profiles or existing claude-run sessions—use native subagent tools for regular Claude subtasks and do not load.
 ---
 
 # claude-run

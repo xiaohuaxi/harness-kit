@@ -2,7 +2,7 @@
 
 # agy-run
 
-Run, resume, or live-steer bounded Gemini agent tasks through local **Antigravity CLI (`agy`)** over `agy acp`. Pure Python 3.9+ standard library with zero third-party dependencies.
+Run, resume, or live-steer bounded agent tasks (Gemini and other `agy`-hosted models) through local **Antigravity CLI (`agy`)** over `agy acp`. Pure Python 3.9+ standard library with zero third-party dependencies.
 
 ## What It Does
 

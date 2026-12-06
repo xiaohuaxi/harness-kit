@@ -2,7 +2,7 @@
 
 # agy-run
 
-通过本地 **Antigravity CLI（`agy`）** 的 `agy acp` 协议执行、续跑与中途纠偏有界 Gemini agent 任务。纯 Python 3.9+ 标准库实现，零第三方依赖。
+通过本地 **Antigravity CLI（`agy`）** 的 `agy acp` 协议执行、续跑与中途纠偏有界 agent 任务（支持 Gemini 及其他 `agy` 托管模型）。纯 Python 3.9+ 标准库实现，零第三方依赖。
 
 ## 核心能力
 

@@ -1023,16 +1023,97 @@ def steer_active_session(state_dir, session_id, message, timeout=10.0):
 
 # ---------------------------------------------------------------- model & effort resolution
 
+_VENDOR_PREFIX_PAT = r"(?P<vendor>[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*)"
+
+
 def _parse_family_version(slug, short_name):
-    """Extract numeric version tuple from ``gemini-<ver>-<short>`` (e.g. (4,) or (4, 10))."""
+    """Extract ``(family_prefix, version_tuple)`` for versioned model slugs.
+
+    Supports both ``<vendor>-<ver>-<short>`` (e.g. ``gemini-4-neon``, ``gemini-4-10-neon``,
+    ``gemini-4.10-hydrogen``) and ``<vendor>-<short>-<ver>`` (e.g. ``claude-opus-5-5``,
+    ``claude-sonnet-5.5``), always consuming the full numeric version block so partial
+    version fragments like ``opus-5`` or ``10-neon`` cannot match half a version tuple.
+    """
+    if (
+        not short_name
+        or not re.search(r"[A-Za-z]", short_name)
+        or re.match(r"^\d+(?:[.-]\d+)*-", short_name)
+        or re.search(r"-\d+(?:[.-]\d+)*\Z", short_name)
+    ):
+        return None
+
+    trailing_ver = re.match(r"^(?P<stem>.+?)-(?P<ver>\d+(?:[.-]\d+)*)\Z", slug)
+    if trailing_ver:
+        stem = trailing_ver.group("stem")
+        suffix = "-" + short_name
+        if stem.endswith(suffix):
+            vendor = stem[:-len(suffix)]
+            if re.fullmatch(_VENDOR_PREFIX_PAT, vendor):
+                ver = tuple(int(p) for p in re.split(r"[.-]", trailing_ver.group("ver")))
+                return vendor.lower(), ver
+        return None
+
     suffix = "-" + short_name
-    if not slug.endswith(suffix):
-        return None
-    prefix = slug[:-len(suffix)]
-    m = re.search(r"-(\d+(?:\.\d+)*)\Z", prefix)
-    if not m:
-        return None
-    return tuple(int(p) for p in m.group(1).split("."))
+    if slug.endswith(suffix):
+        prefix = slug[:-len(suffix)]
+        m = re.match(r"^" + _VENDOR_PREFIX_PAT + r"-(?P<ver>\d+(?:[.-]\d+)*)\Z", prefix)
+        if m:
+            ver = tuple(int(p) for p in re.split(r"[.-]", m.group("ver")))
+            return m.group("vendor").lower(), ver
+    return None
+
+
+def _resolve_short_model(short_name, values):
+    """Resolve a non-exact ``short_name`` (without effort stripping) against ``values``."""
+    if (
+        not short_name
+        or not re.search(r"[A-Za-z]", short_name)
+        or re.match(r"^\d+(?:[.-]\d+)*-", short_name)
+        or re.search(r"-\d+(?:[.-]\d+)*\Z", short_name)
+    ):
+        return None, []
+
+    allow_orchestrator = bool(ORCHESTRATOR_TOKEN_RE.search(short_name))
+    candidates = [
+        v for v in values if allow_orchestrator or not ORCHESTRATOR_TOKEN_RE.search(v)
+    ]
+
+    hits = []
+    for v in candidates:
+        parsed = _parse_family_version(v, short_name)
+        if parsed is not None:
+            family, ver = parsed
+            hits.append((family, ver, v))
+        elif not re.search(r"-\d+(?:[.-]\d+)*\Z", v) and v.endswith("-" + short_name):
+            prefix = v[:-(len(short_name) + 1)]
+            if prefix and re.search(r"[A-Za-z]", prefix):
+                hits.append((prefix.lower(), None, v))
+
+    if not hits:
+        return None, []
+
+    families = {family for family, _, _ in hits}
+    if len(families) > 1:
+        return None, [v for _, _, v in hits]
+
+    versioned = [(ver, v) for _, ver, v in hits if ver is not None]
+    if versioned:
+        max_len = max(6, max(len(ver) for ver, _ in versioned))
+        ranked = [
+            (ver + (0,) * (max_len - len(ver)), v)
+            for ver, v in versioned
+        ]
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        top_key = ranked[0][0]
+        ties = [v for key, v in ranked if key == top_key]
+        if len(ties) > 1:
+            return None, ties
+        return ranked[0][1], [ranked[0][1]]
+
+    unversioned = [v for _, ver, v in hits if ver is None]
+    if len(unversioned) == 1:
+        return unversioned[0], unversioned
+    return None, unversioned
 
 
 def match_acp_model(requested_model, config_options):
@@ -1041,10 +1122,10 @@ def match_acp_model(requested_model, config_options):
     Returns ``(target_model_id, implied_effort_or_None)``.
     Supports:
       - ``None``: keep current ACP model
-      - Exact ACP model option value (e.g. ``gemini-4-carbon``, ``gemini-pro-orchestrator-argon``)
+      - Exact ACP model option value (e.g. ``gemini-4-carbon``, ``claude-opus-5-5``)
       - Full ``agy models`` slug with effort suffix (e.g. ``gemini-4-hydrogen-xhigh``)
       - Short tier/family alias matched against active ACP options
-        (e.g. ``neon``, ``carbon``, ``hydrogen``, ``orchestrator``, ``orchestrator-argon``)
+        (e.g. ``neon``, ``carbon``, ``hydrogen``, ``opus``, ``sonnet``, ``orchestrator``)
     """
     model_opt = next((c for c in (config_options or []) if c.get("id") == "model"), None)
     current = (model_opt or {}).get("currentValue")
@@ -1061,41 +1142,45 @@ def match_acp_model(requested_model, config_options):
     if requested_model in values:
         return requested_model, None
 
+    whole_match, whole_ties = _resolve_short_model(requested_model, values)
+
+    effort_match = None
+    effort_level = None
+    effort_ties = []
     m = EFFORT_SUFFIX_RE.match(requested_model)
     if m:
-        if m.group("base") in values:
-            return m.group("base"), m.group("effort")
-        try:
-            resolved_base, _ = match_acp_model(m.group("base"), config_options)
-            return resolved_base, m.group("effort")
-        except AgyError:
-            pass
+        base, effort_level = m.group("base"), m.group("effort")
+        if base in values:
+            effort_match = base
+        else:
+            effort_match, effort_ties = _resolve_short_model(base, values)
 
-    if requested_model == "orchestrator" and "gemini-pro-orchestrator" in values:
-        return "gemini-pro-orchestrator", None
-
-    # Short-name suffix match against ACP's actual options:
-    # exclude orchestrator variants unless the request itself contains a standalone
-    # "orchestrator" token, so retiring a base model (e.g. gemini-4-argon) does not
-    # silently fall back to gemini-pro-orchestrator-argon. When multiple versioned
-    # slugs match, pick the highest numeric version tuple.
-    allow_orchestrator = bool(ORCHESTRATOR_TOKEN_RE.search(requested_model))
-    tail_hits = [
-        v
-        for v in values
-        if v.endswith("-" + requested_model)
-        and (allow_orchestrator or not ORCHESTRATOR_TOKEN_RE.search(v))
-    ]
-    versioned = [(ver, v) for v in tail_hits if (ver := _parse_family_version(v, requested_model)) is not None]
-    if versioned:
-        versioned.sort(key=lambda item: item[0] + (0,) * (6 - len(item[0])), reverse=True)
-        return versioned[0][1], None
-    if len(tail_hits) == 1:
-        return tail_hits[0], None
-    if len(tail_hits) > 1:
+    if whole_match and effort_match and whole_match != effort_match:
         raise AgyError(
-            f"model {requested_model!r} is ambiguous ({', '.join(tail_hits)}); pass the full model name"
+            f"model {requested_model!r} is ambiguous ({whole_match}, {effort_match}); pass the full model name"
         )
+    if whole_ties and effort_match:
+        merged = list(dict.fromkeys([*whole_ties, effort_match]))
+        raise AgyError(
+            f"model {requested_model!r} is ambiguous ({', '.join(merged)}); pass the full model name"
+        )
+    if whole_match and effort_ties:
+        merged = list(dict.fromkeys([whole_match, *effort_ties]))
+        raise AgyError(
+            f"model {requested_model!r} is ambiguous ({', '.join(merged)}); pass the full model name"
+        )
+    if len(whole_ties) > 1:
+        raise AgyError(
+            f"model {requested_model!r} is ambiguous ({', '.join(whole_ties)}); pass the full model name"
+        )
+    if whole_match:
+        return whole_match, None
+    if len(effort_ties) > 1:
+        raise AgyError(
+            f"model {requested_model!r} is ambiguous ({', '.join(effort_ties)}); pass the full model name"
+        )
+    if effort_match:
+        return effort_match, effort_level
 
     raise AgyError(f"unknown model {requested_model!r}; available: {', '.join(values)}")
 
