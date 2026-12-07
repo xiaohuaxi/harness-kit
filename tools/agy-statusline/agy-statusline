@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Antigravity CLI (agy) statusLine command
-# Segments: cwd · model · effort · ctx-usage · quota(Gemini / Claude) · git-branch · cost
+# Segments: cwd · model [effort] · ctx-usage · quota(Gemini / Claude) · git-branch · cost
 input=$(cat)
 
 # ── Soft 256-color palette ───────────────────────────────────────────────────
@@ -19,8 +19,12 @@ SEP="${DIM} · ${RESET}"
 FALLBACK_CWD="$(pwd)"
 
 # ── Extract fields in one Python pass and eval into shell variables ──────────
-eval "$(FALLBACK_CWD="$FALLBACK_CWD" python3 -c '
+eval "$(FALLBACK_CWD="$FALLBACK_CWD" python3 -I -c '
 import datetime
+try:
+    import fcntl
+except Exception:
+    fcntl = None
 from fractions import Fraction
 import json
 import math
@@ -206,6 +210,174 @@ def atomic_write_json(path, payload):
         raise
 
 
+def has_reset_time_str(b):
+    rt = b.get("reset_time")
+    return isinstance(rt, str) and bool(rt.strip())
+
+
+def parse_positive_reset_seconds(b):
+    ris = b.get("reset_in_seconds")
+    if isinstance(ris, bool) or ris is None:
+        return None
+    try:
+        secs = float(ris)
+    except Exception:
+        return None
+    return secs if (math.isfinite(secs) and secs > 0) else None
+
+
+def normalize_quota_for_cache(quota, now_ts):
+    normalized = {}
+    for k, v in quota.items():
+        if not isinstance(v, dict):
+            normalized[k] = v
+            continue
+        item = dict(v)
+        if not has_reset_time_str(item):
+            secs = parse_positive_reset_seconds(item)
+            if secs is not None:
+                try:
+                    target_dt = datetime.datetime.fromtimestamp(now_ts + secs, tz=datetime.timezone.utc)
+                    if target_dt.microsecond:
+                        item["reset_time"] = target_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    else:
+                        item["reset_time"] = target_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    item.pop("reset_in_seconds", None)
+                except Exception:
+                    pass
+        normalized[k] = item
+    return normalized
+
+
+def parse_bucket(b):
+    """Return (used_pct_int_or_None, reset_dt_local_or_None)."""
+    if not isinstance(b, dict):
+        return None, None
+    b_pct = None
+    used_raw = b.get("used_percentage")
+    rem_raw = b.get("remaining_fraction")
+    if used_raw is not None and not isinstance(used_raw, bool):
+        try:
+            val = float(used_raw)
+            if math.isfinite(val):
+                b_pct = round(val)
+        except Exception:
+            b_pct = None
+    elif rem_raw is not None and not isinstance(rem_raw, bool):
+        try:
+            val = float(rem_raw)
+            if math.isfinite(val):
+                b_pct = round((1.0 - val) * 100)
+        except Exception:
+            b_pct = None
+
+    reset_dt = parse_iso_dt(b["reset_time"]) if has_reset_time_str(b) else None
+    return b_pct, reset_dt
+
+
+def format_7d_reset(reset_dt, now_dt):
+    if reset_dt is None:
+        return ""
+    try:
+        rem_secs = (reset_dt - now_dt).total_seconds()
+        if not math.isfinite(rem_secs):
+            return ""
+        days = max(0.0, rem_secs / 86400.0)
+        return f"{days:.1f}d"
+    except Exception:
+        return ""
+
+
+def format_log_reset(reset_dt, now_dt):
+    if reset_dt is None:
+        return ""
+    try:
+        same_day = reset_dt.date() == now_dt.date()
+        return reset_dt.strftime("%H:%M" if same_day else "%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def _safe_hhmm(dt_obj):
+    if dt_obj is None:
+        return ""
+    try:
+        return dt_obj.strftime("%H:%M")
+    except Exception:
+        return ""
+
+
+def evaluate_5h_display(pct, reset_dt, now_dt, *, has_7d, reset_error=False):
+    """Decide whether to display Gemini 5h bucket and return (show_5h, reset_hhmm).
+
+    Heuristic when 7d is present:
+    - Confirmed expired reset_dt (<= now_dt) always hides the 5h bucket.
+    - Active reset_dt shows 5h + HH:MM iff pct >= 80 - 6 * min(rem_secs, 18000) / 3600
+      (50% at >=5h remaining up to 80% near reset).
+    - Unknown reset_dt shows 5h (without reset clock) iff pct >= 65.
+    When 7d is absent, any valid non-expired 5h bucket is shown so G: stays informative.
+    Fail-open: if live reset conversion failed (reset_error=True) or any unexpected
+    calculation error occurs with a valid numeric pct, surface the 5h bucket (and HH:MM
+    if formattable) so anomalies are immediately visible.
+    """
+    if pct is None or isinstance(pct, bool):
+        return False, ""
+    try:
+        if not isinstance(pct, (int, float)) or not math.isfinite(pct):
+            return False, ""
+        if reset_error:
+            return True, _safe_hhmm(reset_dt)
+        if reset_dt is not None:
+            rem_secs = (reset_dt - now_dt).total_seconds()
+            if not math.isfinite(rem_secs):
+                return True, _safe_hhmm(reset_dt)
+            if rem_secs <= 0:
+                return False, ""
+            if not has_7d:
+                return True, reset_dt.strftime("%H:%M")
+            clamped_secs = min(rem_secs, 18000.0)
+            if 600 * pct >= 48000 - clamped_secs:
+                return True, reset_dt.strftime("%H:%M")
+            return False, ""
+        if not has_7d or pct >= 65:
+            return True, ""
+        return False, ""
+    except Exception:
+        return True, _safe_hhmm(reset_dt)
+
+
+LOG_HHMM_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+LOG_MMDD_HHMM_RE = re.compile(r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]) ([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
+def canonical_log_reset(reset_val, ts_str):
+    if not isinstance(reset_val, str) or not reset_val:
+        return ""
+    if LOG_MMDD_HHMM_RE.fullmatch(reset_val):
+        return reset_val
+    if LOG_HHMM_RE.fullmatch(reset_val) and isinstance(ts_str, str) and len(ts_str) >= 10:
+        try:
+            d_part = datetime.date.fromisoformat(ts_str[:10])
+            return f"{d_part.month:02d}-{d_part.day:02d} {reset_val}"
+        except ValueError:
+            pass
+    return reset_val
+
+
+def quota_log_changed(prev, rec, now_ts_str):
+    if not isinstance(prev, dict) or not prev:
+        return True
+    prev_ts = prev.get("ts")
+    for k in ("g_7d", "g_5h", "c_7d", "c_5h"):
+        if prev.get(k) != rec.get(k):
+            return True
+    for k in ("g_reset", "c_reset"):
+        if canonical_log_reset(prev.get(k), prev_ts) != canonical_log_reset(rec.get(k), now_ts_str):
+            return True
+    return False
+
+
+# ── Main execution ───────────────────────────────────────────────────────────
 try:
     d = json.loads(sys.stdin.read())
     if not isinstance(d, dict):
@@ -232,11 +404,11 @@ m_obj = d.get("model")
 if not isinstance(m_obj, dict):
     m_obj = {}
 raw_model = as_str(m_obj.get("display_name")) or as_str(m_obj.get("id"))
-effort = as_str(m_obj.get("effort"))
+effort = as_str(m_obj.get("effort")).strip()
 if not effort and isinstance(d.get("effort"), dict):
-    effort = as_str(d["effort"].get("level"))
+    effort = as_str(d["effort"].get("level")).strip()
 elif not effort and isinstance(d.get("effort"), str):
-    effort = d["effort"]
+    effort = d["effort"].strip()
 if not effort:
     m = re.search(r"\((Low|Medium|High|XHigh|Max)\)", raw_model, re.I)
     if m:
@@ -289,49 +461,16 @@ if tp:
     except Exception:
         compacts = 0
 
-def has_reset_time_str(b):
-    rt = b.get("reset_time")
-    return isinstance(rt, str) and bool(rt.strip())
-
-
-def parse_positive_reset_seconds(b):
-    ris = b.get("reset_in_seconds")
-    if isinstance(ris, bool) or ris is None:
-        return None
-    try:
-        secs = float(ris)
-    except Exception:
-        return None
-    return secs if (math.isfinite(secs) and secs > 0) else None
-
-
-def normalize_quota_for_cache(quota):
-    now_ts = time.time()
-    normalized = {}
-    for k, v in quota.items():
-        if not isinstance(v, dict):
-            normalized[k] = v
-            continue
-        item = dict(v)
-        if not has_reset_time_str(item):
-            secs = parse_positive_reset_seconds(item)
-            if secs is not None:
-                try:
-                    target_dt = datetime.datetime.fromtimestamp(now_ts + secs, tz=datetime.timezone.utc)
-                    item["reset_time"] = target_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                    item.pop("reset_in_seconds", None)
-                except Exception:
-                    pass
-        normalized[k] = item
-    return normalized
-
-
 # 4. quotas: Gemini and 3P/Claude independent pools with atomic local cache
+now_dt = datetime.datetime.now().astimezone()
+now_ts = now_dt.timestamp()
 raw_quota = d.get("quota")
 if not isinstance(raw_quota, dict):
     raw_quota = {}
 cache_file = os.path.join(state_dir, "quota-cache.json")
+from_cache = False
 if not raw_quota:
+    from_cache = True
     try:
         with open(cache_file, "r", encoding="utf-8") as f:
             loaded = json.load(f)
@@ -340,54 +479,11 @@ if not raw_quota:
     except Exception:
         raw_quota = {}
 else:
+    raw_quota = normalize_quota_for_cache(raw_quota, now_ts)
     try:
-        atomic_write_json(cache_file, normalize_quota_for_cache(raw_quota))
+        atomic_write_json(cache_file, raw_quota)
     except Exception:
         pass
-
-
-def parse_bucket(b, mode="clock"):
-    if not isinstance(b, dict):
-        return None, ""
-    b_pct = None
-    if b.get("used_percentage") is not None:
-        try:
-            b_pct = round(float(b["used_percentage"]))
-        except Exception:
-            b_pct = None
-    elif b.get("remaining_fraction") is not None:
-        try:
-            b_pct = round((1.0 - float(b["remaining_fraction"])) * 100)
-        except Exception:
-            b_pct = None
-    reset = ""
-    if has_reset_time_str(b):
-        try:
-            dt = parse_iso_dt(b["reset_time"])
-            if dt is not None:
-                now = datetime.datetime.now().astimezone()
-                if mode == "days":
-                    days = max(0.0, (dt - now).total_seconds() / 86400.0)
-                    reset = f"{days:.1f}d"
-                else:
-                    same_day = dt.date() == now.date()
-                    reset = dt.strftime("%H:%M" if same_day else "%m-%d %H:%M")
-        except Exception:
-            pass
-    else:
-        secs = parse_positive_reset_seconds(b)
-        if secs is not None:
-            try:
-                if mode == "days":
-                    reset = f"{secs / 86400.0:.1f}d"
-                else:
-                    target_ts = time.time() + secs
-                    lt = time.localtime(target_ts)
-                    same_day = time.strftime("%Y%m%d", lt) == time.strftime("%Y%m%d")
-                    reset = time.strftime("%H:%M" if same_day else "%m-%d %H:%M", lt)
-            except Exception:
-                pass
-    return b_pct, reset
 
 
 g_w_bucket, g_5_bucket = None, None
@@ -416,10 +512,28 @@ for k, v in raw_quota.items():
         elif is_weekly and not g_w_bucket:
             g_w_bucket = v
 
-g_7d, g_reset7d = parse_bucket(g_w_bucket, mode="days")
-g_5h, g_reset5h = parse_bucket(g_5_bucket, mode="clock")
-c_7d, c_reset7d = parse_bucket(c_w_bucket, mode="days")
-c_5h, c_reset5h = parse_bucket(c_5_bucket, mode="clock")
+g_7d, g_reset7d_dt = parse_bucket(g_w_bucket)
+g_5h, g_reset5h_dt = parse_bucket(g_5_bucket)
+c_7d, c_reset7d_dt = parse_bucket(c_w_bucket)
+c_5h, c_reset5h_dt = parse_bucket(c_5_bucket)
+
+g_reset7d = format_7d_reset(g_reset7d_dt, now_dt)
+c_reset7d = format_7d_reset(c_reset7d_dt, now_dt)
+# Live payload supplied a positive finite reset_in_seconds whose UTC conversion failed (e.g. overflow).
+g_5h_reset_error = (
+    (not from_cache)
+    and isinstance(g_5_bucket, dict)
+    and (not has_reset_time_str(g_5_bucket))
+    and (parse_positive_reset_seconds(g_5_bucket) is not None)
+    and (g_reset5h_dt is None)
+)
+g_5h_show, g_reset5h_disp = evaluate_5h_display(
+    g_5h,
+    g_reset5h_dt,
+    now_dt,
+    has_7d=(g_7d is not None),
+    reset_error=g_5h_reset_error,
+)
 
 # Opt-in quota change log (disabled by default)
 raw_quota_log = os.environ.get("AGY_STATUSLINE_QUOTA_LOG", "").strip()
@@ -433,32 +547,36 @@ else:
 
 if log_file and any(x is not None for x in (g_7d, g_5h, c_7d, c_5h)):
     try:
+        now_ts_str = now_dt.strftime("%Y-%m-%dT%H:%M:%S%z")
         rec = {
             "g_7d": g_7d,
             "g_5h": g_5h,
-            "g_reset": g_reset5h,
+            "g_reset": format_log_reset(g_reset5h_dt, now_dt),
             "c_7d": c_7d,
             "c_5h": c_5h,
-            "c_reset": c_reset5h,
+            "c_reset": format_log_reset(c_reset5h_dt, now_dt),
         }
-        prev = {}
-        try:
-            with open(log_file, "rb") as f:
-                f.seek(0, 2)
-                f.seek(max(0, f.tell() - 1024))
-                lines = f.read().decode("utf-8", errors="ignore").strip().splitlines()
-                if lines:
+        log_dir = os.path.dirname(log_file)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        with open(log_file, "a+b") as f:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 1024))
+            lines = f.read().decode("utf-8", errors="ignore").strip().splitlines()
+            prev = {}
+            if lines:
+                try:
                     parsed = json.loads(lines[-1])
                     if isinstance(parsed, dict):
                         prev = parsed
-        except Exception:
-            pass
-        if any(prev.get(k) != v for k, v in rec.items()):
-            log_dir = os.path.dirname(log_file)
-            if log_dir:
-                os.makedirs(log_dir, exist_ok=True)
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **rec}) + "\n")
+                except Exception:
+                    pass
+            if quota_log_changed(prev, rec, now_ts_str):
+                f.seek(0, 2)
+                f.write((json.dumps({"ts": now_ts_str, **rec}) + "\n").encode("utf-8"))
+                f.flush()
     except Exception:
         pass
 
@@ -490,12 +608,10 @@ out = {
     "compacts":  str(compacts) if compacts > 0 else "",
     "g_7d":      "" if g_7d is None else f"{g_7d}",
     "g_reset7d": g_reset7d,
-    "g_5h":      "" if g_5h is None else f"{g_5h}",
-    "g_reset5h": g_reset5h,
+    "g_5h":      f"{g_5h}" if g_5h_show else "",
+    "g_reset5h": g_reset5h_disp if g_5h_show else "",
     "c_7d":      "" if c_7d is None else f"{c_7d}",
     "c_reset7d": c_reset7d,
-    "c_5h":      "" if c_5h is None else f"{c_5h}",
-    "c_reset5h": c_reset5h,
     "cost":      cost_str,
 }
 
@@ -509,28 +625,30 @@ cwd="${_cwd:-$FALLBACK_CWD}"
 cwd_disp="${_cwd_disp:-$cwd}"
 seg1=$(printf "${BOLD_BLUE}%s${RESET}" "$cwd_disp")
 
-# ── segment 2: model ─────────────────────────────────────────────────────────
+# ── segment 2: model & effort ────────────────────────────────────────────────
 seg2=""
-[ -n "$_model" ] && seg2=$(printf "${SOFT_CYAN}%s${RESET}" "$_model")
-
-# ── segment 3: effort ────────────────────────────────────────────────────────
-seg3=""
-[ -n "$_effort" ] && seg3=$(printf "${SOFT_GREEN}%s${RESET}" "$_effort")
-
-# ── segment 4: context usage ─────────────────────────────────────────────────
-seg4=""
-if [ -n "$_used" ] && [ -n "$_total" ]; then
-  if [ -n "$_pct" ]; then
-    seg4=$(printf "${DIM_BRIGHT}%s/%s${RESET} ${SOFT_AMBER}%s%%${RESET}" \
-      "$_used" "$_total" "$_pct")
-  else
-    seg4=$(printf "${DIM_BRIGHT}%s/%s${RESET}" "$_used" "$_total")
-  fi
-  [ -n "$_compacts" ] && seg4="${seg4}$(printf " ${DIM}⛁ %s${RESET}" "$_compacts")"
+if [ -n "$_model" ] && [ -n "$_effort" ]; then
+  seg2=$(printf "${SOFT_CYAN}%s${RESET} ${SOFT_GREEN}%s${RESET}" "$_model" "$_effort")
+elif [ -n "$_model" ]; then
+  seg2=$(printf "${SOFT_CYAN}%s${RESET}" "$_model")
+elif [ -n "$_effort" ]; then
+  seg2=$(printf "${SOFT_GREEN}%s${RESET}" "$_effort")
 fi
 
-# ── segment 5: quota usage (Gemini & 3P/Claude independent pools) ────────────
-seg5=""
+# ── segment 3: context usage ─────────────────────────────────────────────────
+seg3=""
+if [ -n "$_used" ] && [ -n "$_total" ]; then
+  if [ -n "$_pct" ]; then
+    seg3=$(printf "${DIM_BRIGHT}%s/%s${RESET} ${SOFT_AMBER}%s%%${RESET}" \
+      "$_used" "$_total" "$_pct")
+  else
+    seg3=$(printf "${DIM_BRIGHT}%s/%s${RESET}" "$_used" "$_total")
+  fi
+  [ -n "$_compacts" ] && seg3="${seg3}$(printf " ${DIM}⛁ %s${RESET}" "$_compacts")"
+fi
+
+# ── segment 4: quota usage (Gemini & 3P/Claude independent pools) ────────────
+seg4=""
 seg_g=""
 if [ -n "$_g_7d" ] || [ -n "$_g_5h" ]; then
   seg_g_items=""
@@ -557,28 +675,28 @@ if [ -n "$_c_7d" ]; then
 fi
 
 if [ -n "$seg_g" ] && [ -n "$seg_c" ]; then
-  seg5="${seg_g}${SEP}${seg_c}"
+  seg4="${seg_g}${SEP}${seg_c}"
 elif [ -n "$seg_g" ]; then
-  seg5="$seg_g"
+  seg4="$seg_g"
 elif [ -n "$seg_c" ]; then
-  seg5="$seg_c"
+  seg4="$seg_c"
 fi
 
-# ── segment 6: git branch ────────────────────────────────────────────────────
-seg6=""
+# ── segment 5: git branch ────────────────────────────────────────────────────
+seg5=""
 if [ -n "$cwd" ] && git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   branch=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null \
     || git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
-  [ -n "$branch" ] && seg6=$(printf "${DIM}%s${RESET}" "$branch")
+  [ -n "$branch" ] && seg5=$(printf "${DIM}%s${RESET}" "$branch")
 fi
 
-# ── segment 7: cost ──────────────────────────────────────────────────────────
-seg7=""
-[ -n "$_cost" ] && seg7=$(printf "${DIM}\$%s${RESET}" "$_cost")
+# ── segment 6: cost ──────────────────────────────────────────────────────────
+seg6=""
+[ -n "$_cost" ] && seg6=$(printf "${DIM}\$%s${RESET}" "$_cost")
 
 # ── Assemble final status line ───────────────────────────────────────────────
 output="$seg1"
-for seg in "$seg2" "$seg3" "$seg4" "$seg5" "$seg6" "$seg7"; do
+for seg in "$seg2" "$seg3" "$seg4" "$seg5" "$seg6"; do
   [ -n "$seg" ] && output="${output}${SEP}${seg}"
 done
 

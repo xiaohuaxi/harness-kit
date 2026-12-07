@@ -15,8 +15,8 @@
 | 分类 | 模块 | 功能简介 | 入口文档 |
 | --- | --- | --- | --- |
 | **Tools** | `agy-quota-wakeup` | Antigravity 周额度（`gemini-weekly` 与 `3p-weekly`）零消耗定时探测与最小 Chat-only 自动唤醒守护工具（支持 macOS `launchd` 与 Linux/WSL2 `systemd --user`）。 | [`tools/agy-quota-wakeup/README.zh-CN.md`](tools/agy-quota-wakeup/README.zh-CN.md) |
-| **Tools** | `agy-statusline` | Antigravity CLI（`agy`）的柔和 256 色 7 段 `statusLine` 状态栏脚本，支持 transcript `CHECKPOINT` 兜底统计与配额缓存原子持久化。 | [`tools/agy-statusline/README.zh-CN.md`](tools/agy-statusline/README.zh-CN.md) |
-| **Tools** | `claude-statusline` | Claude Code 的柔和 256 色 7 段 `statusLine` 状态栏脚本，兼容订阅配额与 API Key / 第三方后端优雅降级，并支持可选配额变更日志。 | [`tools/claude-statusline/README.zh-CN.md`](tools/claude-statusline/README.zh-CN.md) |
+| **Tools** | `agy-statusline` | Antigravity CLI（`agy`）的柔和 256 色 6 段 `statusLine` 状态栏脚本，支持 5h 启发式预警、transcript `CHECKPOINT` 兜底统计与配额缓存原子持久化。 | [`tools/agy-statusline/README.zh-CN.md`](tools/agy-statusline/README.zh-CN.md) |
+| **Tools** | `claude-statusline` | Claude Code 的柔和 256 色 6 段 `statusLine` 状态栏脚本，兼容订阅配额与 API Key / 第三方后端优雅降级，并支持可选配额变更日志。 | [`tools/claude-statusline/README.zh-CN.md`](tools/claude-statusline/README.zh-CN.md) |
 | **Tools** | `codex-quota-wakeup` | Codex CLI（ChatGPT 订阅）周额度零消耗定时探测与隔离只读最小唤醒守护工具（支持 macOS `launchd` 与 Linux/WSL2 `systemd --user`）。 | [`tools/codex-quota-wakeup/README.zh-CN.md`](tools/codex-quota-wakeup/README.zh-CN.md) |
 | **Hooks** | `agy-agent-depth-guard` | Antigravity CLI（`agy`）子代理委派的严格 fail-closed `PreToolUse` 深度守卫钩子，基于父链溯源拦截超限 `invoke_subagent` 递归委派。 | [`hooks/agy-agent-depth-guard/README.zh-CN.md`](hooks/agy-agent-depth-guard/README.zh-CN.md) |
 | **Hooks** | `agy-skill-recovery` | Antigravity CLI（`agy`）的 fail-open `PreInvocation` + `PreToolUse` 压缩后 Skill 恢复钩子，向模型呈报候选清单与上下文占用，由模型自主决定保留重载或卸载。 | [`hooks/agy-skill-recovery/README.zh-CN.md`](hooks/agy-skill-recovery/README.zh-CN.md) |

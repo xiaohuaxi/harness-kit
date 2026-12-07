@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude Code statusLine command
-# Segments: cwd · model · effort · ctx-usage · quota(7d / 5h) · git-branch · cost
+# Segments: cwd · model [effort] · ctx-usage · quota(7d / 5h) · git-branch · cost
 input=$(cat)
 
 # ── Soft 256-color palette ───────────────────────────────────────────────────
@@ -20,6 +20,10 @@ FALLBACK_CWD="$(pwd)"
 
 # ── Extract fields in one Python pass and eval into shell variables ──────────
 eval "$(FALLBACK_CWD="$FALLBACK_CWD" python3 -I -c '
+try:
+    import fcntl
+except Exception:
+    fcntl = None
 import json
 import math
 import os
@@ -245,24 +249,27 @@ if log_file and any(x is not None for x in (log_7d, log_7d_reset, log_5h, log_5h
             "5h": log_5h,
             "5h_reset": log_5h_reset,
         }
-        prev = {}
-        try:
-            with open(log_file, "rb") as f:
-                f.seek(0, 2)
-                f.seek(max(0, f.tell() - 1024))
-                lines = f.read().decode("utf-8", errors="ignore").strip().splitlines()
-                if lines:
+        log_dir = os.path.dirname(log_file)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        with open(log_file, "a+b") as f:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 1024))
+            lines = f.read().decode("utf-8", errors="ignore").strip().splitlines()
+            prev = {}
+            if lines:
+                try:
                     parsed = json.loads(lines[-1])
                     if isinstance(parsed, dict):
                         prev = parsed
-        except Exception:
-            pass
-        if any(prev.get(k) != v for k, v in rec.items()):
-            log_dir = os.path.dirname(log_file)
-            if log_dir:
-                os.makedirs(log_dir, exist_ok=True)
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **rec}) + "\n")
+                except Exception:
+                    pass
+            if any(prev.get(k) != v for k, v in rec.items()):
+                f.seek(0, 2)
+                f.write((json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **rec}) + "\n").encode("utf-8"))
+                f.flush()
     except Exception:
         pass
 
@@ -296,54 +303,56 @@ cwd="${_cwd:-$FALLBACK_CWD}"
 cwd_disp="${_cwd_disp:-$cwd}"
 seg1=$(printf "${BOLD_BLUE}%s${RESET}" "$cwd_disp")
 
-# ── segment 2: model ─────────────────────────────────────────────────────────
+# ── segment 2: model & effort ────────────────────────────────────────────────
 seg2=""
-[ -n "$_model" ] && seg2=$(printf "${SOFT_CYAN}%s${RESET}" "$_model")
-
-# ── segment 3: effort ────────────────────────────────────────────────────────
-seg3=""
-[ -n "$_effort" ] && seg3=$(printf "${SOFT_GREEN}%s${RESET}" "$_effort")
-
-# ── segment 4: context usage ─────────────────────────────────────────────────
-seg4=""
-if [ -n "$_used" ] && [ -n "$_total" ]; then
-  if [ -n "$_pct" ]; then
-    seg4=$(printf "${DIM_BRIGHT}%s/%s${RESET} ${SOFT_AMBER}%s%%${RESET}" \
-      "$_used" "$_total" "$_pct")
-  else
-    seg4=$(printf "${DIM_BRIGHT}%s/%s${RESET}" "$_used" "$_total")
-  fi
-elif [ -n "$_pct" ]; then
-  seg4=$(printf "${SOFT_AMBER}%s%%${RESET}" "$_pct")
+if [ -n "$_model" ] && [ -n "$_effort" ]; then
+  seg2=$(printf "${SOFT_CYAN}%s${RESET} ${SOFT_GREEN}%s${RESET}" "$_model" "$_effort")
+elif [ -n "$_model" ]; then
+  seg2=$(printf "${SOFT_CYAN}%s${RESET}" "$_model")
+elif [ -n "$_effort" ]; then
+  seg2=$(printf "${SOFT_GREEN}%s${RESET}" "$_effort")
 fi
 
-# ── segment 5: quota usage (7d / 5h) ─────────────────────────────────────────
-seg5=""
+# ── segment 3: context usage ─────────────────────────────────────────────────
+seg3=""
+if [ -n "$_used" ] && [ -n "$_total" ]; then
+  if [ -n "$_pct" ]; then
+    seg3=$(printf "${DIM_BRIGHT}%s/%s${RESET} ${SOFT_AMBER}%s%%${RESET}" \
+      "$_used" "$_total" "$_pct")
+  else
+    seg3=$(printf "${DIM_BRIGHT}%s/%s${RESET}" "$_used" "$_total")
+  fi
+elif [ -n "$_pct" ]; then
+  seg3=$(printf "${SOFT_AMBER}%s%%${RESET}" "$_pct")
+fi
+
+# ── segment 4: quota usage (7d / 5h) ─────────────────────────────────────────
+seg4=""
 if [ -n "$_quota7d" ]; then
-  seg5=$(printf "${DIM}7d${RESET} ${SOFT_AMBER}%s%%${RESET}" "$_quota7d")
-  [ -n "$_reset7d" ] && seg5="${seg5}$(printf " ${DIM}↻ %s${RESET}" "$_reset7d")"
+  seg4=$(printf "${DIM}7d${RESET} ${SOFT_AMBER}%s%%${RESET}" "$_quota7d")
+  [ -n "$_reset7d" ] && seg4="${seg4}$(printf " ${DIM}↻ %s${RESET}" "$_reset7d")"
 fi
 if [ -n "$_quota5h" ]; then
   seg5h=$(printf "${DIM}5h${RESET} ${SOFT_AMBER}%s%%${RESET}" "$_quota5h")
   [ -n "$_reset5h" ] && seg5h="${seg5h}$(printf " ${DIM}↻ %s${RESET}" "$_reset5h")"
-  seg5="${seg5:+${seg5}${SEP}}${seg5h}"
+  seg4="${seg4:+${seg4}${SEP}}${seg5h}"
 fi
 
-# ── segment 6: git branch ────────────────────────────────────────────────────
-seg6=""
+# ── segment 5: git branch ────────────────────────────────────────────────────
+seg5=""
 if [ -n "$cwd" ] && [ -d "$cwd" ] && git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   branch=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null \
     || git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
-  [ -n "$branch" ] && seg6=$(printf "${DIM}%s${RESET}" "$branch")
+  [ -n "$branch" ] && seg5=$(printf "${DIM}%s${RESET}" "$branch")
 fi
 
-# ── segment 7: cost ──────────────────────────────────────────────────────────
-seg7=""
-[ -n "$_cost" ] && seg7=$(printf "${DIM}\$%s${RESET}" "$_cost")
+# ── segment 6: cost ──────────────────────────────────────────────────────────
+seg6=""
+[ -n "$_cost" ] && seg6=$(printf "${DIM}\$%s${RESET}" "$_cost")
 
 # ── Assemble final status line ───────────────────────────────────────────────
 output="$seg1"
-for seg in "$seg2" "$seg3" "$seg4" "$seg5" "$seg6" "$seg7"; do
+for seg in "$seg2" "$seg3" "$seg4" "$seg5" "$seg6"; do
   [ -n "$seg" ] && output="${output}${SEP}${seg}"
 done
 

@@ -2,23 +2,30 @@
 
 # agy-statusline
 
-**Antigravity CLI（`agy`）** 的柔和 256 色 7 段状态栏命令脚本。单文件实现，仅依赖 Bash（3.2+）与 Python 3.9+ 标准库，零第三方依赖，支持 macOS、Linux 与 WSL2。
+**Antigravity CLI（`agy`）** 的柔和 256 色 6 段状态栏命令脚本。单文件实现，仅依赖 Bash（3.2+）与 Python 3.9+ 标准库，零第三方依赖，支持 macOS、Linux 与 WSL2。
 
 ## 状态栏输出示例
 
+日常安静模式（5h 额度未紧张）：
+
 ```text
-~/work/demo · Sonnet 4.5 · high · 42k/200k 21% ⛁ 2 · G: 7d 12% ↻ 5.4d 5h 8% ↻ 19:30 · C: 7d 25% ↻ 3.2d · main · $0.42
+~/work/demo · Sonnet 4.5 high · 42k/200k 21% ⛁ 2 · G: 7d 12% ↻ 5.4d · C: 7d 25% ↻ 3.2d · main · $0.42
+```
+
+当 Gemini 5h 窗口偏紧时，自动亮出 `5h` 用量与本地重置时刻（纯 `HH:MM`）：
+
+```text
+~/work/demo · Sonnet 4.5 high · 42k/200k 21% ⛁ 2 · G: 7d 44% ↻ 3.2d 5h 68% ↻ 00:35 · C: 7d 25% ↻ 3.2d · main · $0.42
 ```
 
 各段含义（缺少数据时自动隐藏对应分段）：
 
 1. **cwd**：当前工作目录，支持按最长前缀缩写自定义别名（`AGY_STATUSLINE_PATH_ALIASES`），未命中时将 `$HOME` 缩写为 `~`。
-2. **model**：当前模型名，自动剥离 `Claude ` / `Gemini ` / `GPT ` 前缀与尾部思考强度标记。
-3. **effort**：当前思考强度（`low`、`medium`、`high`、`xhigh`、`max`）。
-4. **context 用量**：上下文已用/总量（`k`/`M`）、百分比以及压缩次数 `⛁ N`。若设置了有效的 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 且小于模型 `context_window_size`，自动以该压缩阈值作为分母并重算百分比；等于模型窗口时保留 payload 原百分比。
-5. **quota 配额**：独立展示 Gemini 池（`G:`）7 天与 5 小时用量及重置倒计时/时刻，以及第三方/Claude 池（`C:`）7 天用量与重置倒计时。
-6. **git 分支**：位于 git 工作树时展示当前分支名或 detached HEAD 短哈希（`git` 为可选依赖）。
-7. **cost**：当输入 JSON 提供费用字段时展示会话美元花费。
+2. **model & effort**：当前模型名（自动剥离 `Claude ` / `Gemini ` / `GPT ` 前缀与尾部思考强度标记）与思考强度（`low`、`medium`、`high`、`xhigh`、`max`）合并为一组，以单空格分隔，并保持雾青 / 雾绿配色区分。
+3. **context 用量**：上下文已用/总量（`k`/`M`）、百分比以及压缩次数 `⛁ N`。若设置了有效的 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 且小于模型 `context_window_size`，自动以该压缩阈值作为分母并重算百分比；等于模型窗口时保留 payload 原百分比。
+4. **quota 配额**：独立展示 Gemini 池（`G:`）与第三方/Claude 池（`C:`）的 7 天用量及剩余重置天数（`↻ X.Xd`）。Gemini 的 `5h` 桶平时自动隐藏，按剩余时间与用量启发式浮现（`用量% ≥ 80 - 6 × min(剩余小时, 5)`，即剩 ≥5h 时 ≥50% 触发、临近重置时 ≥80% 触发，并带本地 `↻ HH:MM`；重置时刻未知时 ≥65% 触发且省略 `↻`；已过期窗口一律隐藏；若缺少 `7d` 桶则保留有效未过期的 `5h` 读数）。`C:` 仅展示 `7d`；开启 `AGY_STATUSLINE_QUOTA_LOG` 时两池的 `5h` 数据仍照常完整入库记录。
+5. **git 分支**：位于 git 工作树时展示当前分支名或 detached HEAD 短哈希（`git` 为可选依赖）。
+6. **cost**：当输入 JSON 提供费用字段时展示会话美元花费。
 
 ## 核心特性
 

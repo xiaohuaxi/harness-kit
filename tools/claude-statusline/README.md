@@ -2,23 +2,22 @@
 
 # claude-statusline
 
-A soft 256-color, 7-segment `statusLine` command for **Claude Code**. Single-file script using Bash (3.2+) and Python 3.9+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
+A soft 256-color, 6-segment `statusLine` command for **Claude Code**. Single-file script using Bash (3.2+) and Python 3.9+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
 
 ## Output Example
 
 ```text
-~/work/demo · Opus 4.6 (1M context) · high · 42k/200k 21% · 7d 12% ↻ 5.4d · 5h 8% ↻ 19:30 · main · $0.42
+~/work/demo · Opus 4.6 (1M context) high · 42k/200k 21% · 7d 12% ↻ 5.4d · 5h 8% ↻ 19:30 · main · $0.42
 ```
 
 Segments (omitted automatically when absent):
 
 1. **cwd**: Current directory (`workspace.current_dir` with fallback to `cwd` and `$PWD`), with optional longest-prefix alias rules (`CLAUDE_STATUSLINE_PATH_ALIASES`) and `$HOME` → `~` shortening.
-2. **model**: Active model name (`model.display_name`, falling back to `model.id`), stripping only trailing effort tags such as `(High)` while preserving useful suffixes like `(1M context)`.
-3. **effort**: Active reasoning effort (`effort.level`), hidden automatically when absent.
-4. **context usage**: Used/total tokens (`k`/`M`) and percentage; falls back from `current_usage` to `total_input_tokens`, and renders standalone percentage (e.g. `24%`) when token totals are absent.
-5. **quota (`7d` / `5h`)**: Independent weekly (`7d`) usage with remaining days countdown (`↻ X.Xd`) and 5-hour (`5h`) usage with local reset time (`↻ HH:MM` or `↻ MM-DD HH:MM`).
-6. **git branch**: Current branch or short detached commit hash when inside a git work tree (requires optional `git`).
-7. **cost**: Session total USD cost (`$X.XX`) when provided in the status payload.
+2. **model & effort**: Active model name (`model.display_name`, falling back to `model.id`; strips trailing effort tags such as `(High)` while preserving useful suffixes like `(1M context)`) paired with reasoning effort (`effort.level`) separated by a single space in distinct muted cyan / sage green tones.
+3. **context usage**: Used/total tokens (`k`/`M`) and percentage; falls back from `current_usage` to `total_input_tokens`, and renders standalone percentage (e.g. `24%`) when token totals are absent. Note: since Claude Code v2.1.336, `used_percentage` in local sessions with auto-compact enabled is calculated against the auto-compact window while `context_window_size` stays the full model window, so both payload values are rendered faithfully as reported (e.g. `80k/200k 50%`).
+4. **quota (`7d` / `5h`)**: Independent weekly (`7d`) usage with remaining days countdown (`↻ X.Xd`) and 5-hour (`5h`) usage with local reset time (`↻ HH:MM` or `↻ MM-DD HH:MM`).
+5. **git branch**: Current branch or short detached commit hash when inside a git work tree (requires optional `git`).
+6. **cost**: Session total USD cost (`$X.XX`) when provided in the status payload.
 
 ## Key Features
 

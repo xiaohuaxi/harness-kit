@@ -128,25 +128,23 @@ class ClaudeStatuslineTests(unittest.TestCase):
             proc = run_statusline(payload, home_dir=home_dir, state_dir=state_dir)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stderr, "")
-            # Ensure 256-color ANSI codes are emitted.
-            self.assertIn("\x1b[38;5;73m", proc.stdout)
-            self.assertIn("\x1b[38;5;108m", proc.stdout)
+            # Ensure 256-color ANSI codes are emitted and model/effort keep distinct colors with a single space.
+            self.assertIn("\x1b[38;5;73mOpus 4.6 (1M context)\x1b[0m \x1b[38;5;108mhigh\x1b[0m", proc.stdout)
             self.assertIn("\x1b[38;5;137m", proc.stdout)
 
             plain = strip_ansi(proc.stdout)
             parts = plain.split(" · ")
-            # Segments: cwd, model, effort, ctx, 7d, 5h, [git branch], cost
+            # Segments: cwd, model+effort, ctx, 7d, 5h, [git branch], cost
             self.assertEqual(parts[0], "~/work/demo")
-            self.assertEqual(parts[1], "Opus 4.6 (1M context)")
-            self.assertEqual(parts[2], "high")
-            self.assertEqual(parts[3], "42k/200k 21%")
-            self.assertEqual(parts[4], "7d 12% ↻ 5.5d")
-            self.assertEqual(parts[5], f"5h 8% ↻ {expected_5h_str}")
+            self.assertEqual(parts[1], "Opus 4.6 (1M context) high")
+            self.assertEqual(parts[2], "42k/200k 21%")
+            self.assertEqual(parts[3], "7d 12% ↻ 5.5d")
+            self.assertEqual(parts[4], f"5h 8% ↻ {expected_5h_str}")
             if has_git:
-                self.assertEqual(parts[6], "feat/statusline")
-                self.assertEqual(parts[7], "$0.42")
-            else:
+                self.assertEqual(parts[5], "feat/statusline")
                 self.assertEqual(parts[6], "$0.42")
+            else:
+                self.assertEqual(parts[5], "$0.42")
 
             # Opt-in quota log must NOT be created by default.
             self.assertFalse((state_dir / "quota-log.jsonl").exists())
@@ -204,6 +202,15 @@ class ClaudeStatuslineTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(strip_ansi(proc.stdout), f"~ · {expected}", f"display_name={display_name!r}")
+
+            # Effort-only (no model) renders cleanly with sage green and no leading space.
+            p_effort_only = run_statusline(
+                {"cwd": str(home_dir), "effort": {"level": "xhigh"}},
+                home_dir=home_dir,
+            )
+            self.assertEqual(p_effort_only.returncode, 0, p_effort_only.stderr)
+            self.assertEqual(strip_ansi(p_effort_only.stdout), "~ · xhigh")
+            self.assertIn("\x1b[38;5;108mxhigh\x1b[0m", p_effort_only.stdout)
 
     def test_context_window_fallbacks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -508,6 +515,165 @@ class ClaudeStatuslineTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stderr, "")
             self.assertEqual(strip_ansi(proc.stdout), "~/shadow-test · Opus 4.6")
+
+    def test_official_claude_code_full_schema_payload(self) -> None:
+        """Verify compatibility with the complete documented Claude Code statusLine JSON schema."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home_dir = root / "home"
+            proj_dir = home_dir / "repo"
+            proj_dir.mkdir(parents=True)
+
+            now_ts = time.time()
+            r5h = int(now_ts + 3600)
+            r7d = int(now_ts + 86400 * 3.5)
+            lt5h = time.localtime(r5h)
+            same_day = time.strftime("%Y%m%d", lt5h) == time.strftime("%Y%m%d", time.localtime(now_ts))
+            exp_5h = time.strftime("%H:%M" if same_day else "%m-%d %H:%M", lt5h)
+
+            official_payload = {
+                "cwd": str(proj_dir),
+                "session_id": "abc123",
+                "session_name": "my-session",
+                "prompt_id": "550e8400-e29b-41d4-a716-446655440000",
+                "transcript_path": str(root / "transcript.jsonl"),
+                "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
+                "workspace": {
+                    "current_dir": str(proj_dir),
+                    "project_dir": str(proj_dir),
+                    "added_dirs": [],
+                    "git_worktree": "feature-xyz",
+                    "repo": {"host": "github.com", "owner": "anthropics", "name": "claude-code"},
+                },
+                "version": "2.1.335",
+                "output_style": {"name": "default"},
+                "cost": {
+                    "total_cost_usd": 0.01234,
+                    "total_duration_ms": 45000,
+                    "total_api_duration_ms": 2300,
+                    "total_lines_added": 156,
+                    "total_lines_removed": 23,
+                },
+                "context_window": {
+                    "total_input_tokens": 15500,
+                    "total_output_tokens": 1200,
+                    "context_window_size": 200000,
+                    "used_percentage": 8,
+                    "remaining_percentage": 92,
+                    "current_usage": {
+                        "input_tokens": 8500,
+                        "output_tokens": 1200,
+                        "cache_creation_input_tokens": 5000,
+                        "cache_read_input_tokens": 2000,
+                    },
+                },
+                "exceeds_200k_tokens": False,
+                "prompt_cache": {"warm": True, "hit_ratio": 0.91},
+                "fast_mode": False,
+                "effort": {"level": "high"},
+                "thinking": {"enabled": True},
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 23.5, "resets_at": r5h},
+                    "seven_day": {"used_percentage": 41.2, "resets_at": r7d},
+                    "spend_limit": {
+                        "used_percentage": 62.8,
+                        "resets_at": r7d,
+                        "used_usd": 314.12,
+                        "limit_usd": 500,
+                        "period": "monthly",
+                    },
+                },
+                "vim": {"mode": "NORMAL"},
+                "agent": {"name": "security-reviewer"},
+                "pr": {"number": 1234, "url": "https://github.com/anthropics/claude-code/pull/1234"},
+            }
+            proc = run_statusline(official_payload, home_dir=home_dir)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, "")
+            self.assertEqual(
+                strip_ansi(proc.stdout),
+                f"~/repo · Opus high · 15k/200k 8% · 7d 41% ↻ 3.5d · 5h 24% ↻ {exp_5h} · $0.01",
+            )
+
+            # Spend-limit-only gateway (no five_hour / seven_day) and null early-session context fields
+            # must degrade cleanly without stray separators or errors.
+            early_gateway_payload = {
+                "cwd": str(proj_dir),
+                "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
+                "context_window": {
+                    "total_input_tokens": 0,
+                    "total_output_tokens": 0,
+                    "context_window_size": 200000,
+                    "used_percentage": None,
+                    "remaining_percentage": None,
+                    "current_usage": None,
+                },
+                "rate_limits": {
+                    "spend_limit": {"used_percentage": 12.0, "resets_at": r7d},
+                },
+            }
+            p_early = run_statusline(early_gateway_payload, home_dir=home_dir)
+            self.assertEqual(p_early.returncode, 0, p_early.stderr)
+            self.assertEqual(p_early.stderr, "")
+            self.assertEqual(strip_ansi(p_early.stdout), "~/repo · Opus")
+
+            # Claude Code v2.1.336+: used_percentage may reflect auto-compact window while
+            # context_window_size remains full model window (e.g. 80k/200k yet 50%). Both are shown verbatim.
+            p_autocompact = run_statusline(
+                {
+                    "cwd": str(proj_dir),
+                    "model": {"display_name": "Opus"},
+                    "effort": {"level": "high"},
+                    "context_window": {
+                        "total_input_tokens": 80000,
+                        "context_window_size": 200000,
+                        "used_percentage": 50.0,
+                        "current_usage": {
+                            "input_tokens": 10000,
+                            "cache_creation_input_tokens": 20000,
+                            "cache_read_input_tokens": 50000,
+                        },
+                    },
+                },
+                home_dir=home_dir,
+            )
+            self.assertEqual(p_autocompact.returncode, 0, p_autocompact.stderr)
+            self.assertEqual(strip_ansi(p_autocompact.stdout), "~/repo · Opus high · 80k/200k 50%")
+
+            # Concurrent quota-log writes with identical snapshot deduplicate cleanly under file locking.
+            conc_state = root / "conc-state"
+            conc_payload = json.dumps(
+                {
+                    "cwd": str(proj_dir),
+                    "rate_limits": {
+                        "seven_day": {"used_percentage": 30, "resets_at": r7d},
+                        "five_hour": {"used_percentage": 12, "resets_at": r5h},
+                    },
+                }
+            )
+            env_c = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(home_dir),
+                "CLAUDE_STATUSLINE_STATE_DIR": str(conc_state),
+                "CLAUDE_STATUSLINE_QUOTA_LOG": "1",
+            }
+            procs = [
+                subprocess.Popen(
+                    ["bash", str(SCRIPT_PATH)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env_c,
+                    cwd=str(home_dir),
+                )
+                for _ in range(8)
+            ]
+            for p in procs:
+                _out, err = p.communicate(conc_payload)
+                self.assertEqual(p.returncode, 0, err)
+            conc_lines = (conc_state / "quota-log.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(conc_lines), 1)
 
 
 if __name__ == "__main__":

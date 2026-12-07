@@ -2,23 +2,28 @@
 
 # agy-statusline
 
-A soft 256-color, 7-segment `statusLine` command for **Antigravity CLI (`agy`)**. Single-file script using Bash (3.2+) and Python 3.9+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
+A soft 256-color, 6-segment `statusLine` command for **Antigravity CLI (`agy`)**. Single-file script using Bash (3.2+) and Python 3.9+ standard library only, with zero third-party dependencies, supporting macOS, Linux, and WSL2.
 
 ## Output Example
 
 ```text
-~/work/demo · Sonnet 4.5 · high · 42k/200k 21% ⛁ 2 · G: 7d 12% ↻ 5.4d 5h 8% ↻ 19:30 · C: 7d 25% ↻ 3.2d · main · $0.42
+~/work/demo · Sonnet 4.5 high · 42k/200k 21% ⛁ 2 · G: 7d 12% ↻ 5.4d · C: 7d 25% ↻ 3.2d · main · $0.42
+```
+
+When the Gemini 5-hour window becomes tight, it surfaces inline with its local reset clock (`HH:MM`):
+
+```text
+~/work/demo · Sonnet 4.5 high · 42k/200k 21% ⛁ 2 · G: 7d 44% ↻ 3.2d 5h 68% ↻ 00:35 · C: 7d 25% ↻ 3.2d · main · $0.42
 ```
 
 Segments (omitted automatically when absent):
 
 1. **cwd**: Current directory with optional longest-prefix alias rules (`AGY_STATUSLINE_PATH_ALIASES`) and `$HOME` → `~` shortening.
-2. **model**: Active model name with vendor prefix (`Claude ` / `Gemini ` / `GPT `) and trailing effort tag stripped.
-3. **effort**: Active reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`).
-4. **context usage**: Used/total tokens (`k`/`M`), percentage, and `⛁ N` compact count when checkpoints exist. When `AGY_CLI_AUTO_COMPACT_OVERRIDE` is valid and smaller than the model's `context_window_size`, uses that threshold as the effective denominator and recomputes the percentage (when equal, keeps the payload percentage).
-5. **quota**: Independent Gemini (`G:`) weekly (`7d`) + 5-hour (`5h`) usage with reset countdown/clock, plus 3P/Claude (`C:`) weekly (`7d`) usage.
-6. **git branch**: Current branch or short detached commit hash when inside a git work tree (requires optional `git`).
-7. **cost**: Session total USD cost when provided in the status payload.
+2. **model & effort**: Active model name (with `Claude ` / `Gemini ` / `GPT ` vendor prefix and trailing effort tag stripped) paired with reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) separated by a single space in distinct muted cyan / sage green tones.
+3. **context usage**: Used/total tokens (`k`/`M`), percentage, and `⛁ N` compact count when checkpoints exist. When `AGY_CLI_AUTO_COMPACT_OVERRIDE` is valid and smaller than the model's `context_window_size`, uses that threshold as the effective denominator and recomputes the percentage (when equal, keeps the payload percentage).
+4. **quota**: Independent Gemini (`G:`) and 3P/Claude (`C:`) weekly (`7d`) usage with remaining-day countdown (`↻ X.Xd`). Gemini's 5-hour (`5h`) bucket stays hidden during normal usage and surfaces heuristically with `↻ HH:MM` when usage is high relative to time left (`used% >= 80 - 6 * min(remaining_hours, 5)`, i.e. 50% at ≥5h left up to 80% near reset; 65% without `↻` if reset time is unknown; confirmed expired windows are always hidden; if `7d` is absent, any valid non-expired `5h` bucket is shown). `C:` renders `7d` only; both pools' `5h` data remain logged when `AGY_STATUSLINE_QUOTA_LOG` is enabled.
+5. **git branch**: Current branch or short detached commit hash when inside a git work tree (requires optional `git`).
+6. **cost**: Session total USD cost when provided in the status payload.
 
 ## Why It Exists
 
