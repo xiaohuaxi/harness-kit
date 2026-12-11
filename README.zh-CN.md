@@ -27,6 +27,7 @@
 | **Skills** | `claude-repo-memory-setup` | 零第三方依赖的跨端 Skill 与 Bash 工具，将 Claude Code 默认项目记忆安全迁入 `<repo>/.agents/memory/` 并原位建链回指，附严格 fail-closed Git/SVN 边界防护。 | [`skills/claude-repo-memory-setup/README.zh-CN.md`](skills/claude-repo-memory-setup/README.zh-CN.md) |
 | **Skills** | `claude-run` | 通过双向 `stream-json` 执行有界 Claude Code（`claude -p`）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、后台任务排空、三档沙箱、外置 profile 与 `--list-models`。 | [`skills/claude-run/README.zh-CN.md`](skills/claude-run/README.zh-CN.md) |
 | **Skills** | `codex-run` | 通过 `codex app-server` 执行有界 Codex 任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、防早退子 Agent 排空、外置 profile 与 `--list-models`。 | [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md) |
+| **Skills** | `gemini-image` | 通过 `GEMINI_API_KEY` 调用 Gemini 图像 API（Nano Banana 3）的跨端 Skill 与纯标准库 CLI，支持最高 8K 生图、多图/硬蒙版编辑、可编辑分层矢量 SVG 与纯图放大。 | [`skills/gemini-image/README.zh-CN.md`](skills/gemini-image/README.zh-CN.md) |
 | **Guides** | `google-ai-perks` | 给 AI Agent 直接读取执行的 Google AI Pro / Ultra 订阅福利全量核查、领取、配置与验收指南（Cloud 赠金、Colab GPU 算力、Flow、云盘、YouTube 等）。 | [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md) |
 
 ---
@@ -306,7 +307,29 @@ claude-repo-memory-setup /path/to/repo
 
 与原生 `autoMemoryDirectory` 的对比、fail-closed Git/SVN 边界防护、Skill 显式调用（`/claude-repo-memory-setup` / `$claude-repo-memory-setup`）以及给 Codex / `agy` 的按需查阅片段见 [`skills/claude-repo-memory-setup/README.zh-CN.md`](skills/claude-repo-memory-setup/README.zh-CN.md)。
 
-### 11. 使用 Agent 操作指南（`guides/google-ai-perks`）
+### 11. 安装 Gemini 高清生图与放大工具（`skills/gemini-image`）
+
+要求 Python 3.9+（仅标准库）与 `GEMINI_API_KEY` 环境变量。将 `skills/gemini-image` 复制或软链到目标宿主的 skill 目录（路径同上）：
+
+```bash
+mkdir -p ~/.claude/skills
+cp -R skills/gemini-image ~/.claude/skills/gemini-image
+
+# 推荐工作流：先用免费订阅出 1K 草稿定稿，再用 API 一步放大到 4K
+python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py upscale draft.png --size 4K -o final.png
+
+# 直接生成 2K 原生透明背景 PNG 或可编辑分层矢量 SVG
+python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
+  --size 2K --aspect-ratio 16:9 --background transparent -o icon.png "Minimalist glass prism icon"
+python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
+  --svg --thinking high --size 2K -o diagram.svg "Clean layered badge with text 'NB3'"
+```
+
+> **计费与 Google AI 订阅赠金提示**：本 Skill 通过 `GEMINI_API_KEY` 按量计费（未配置密钥时不会产生调用或费用）。如果你是 Google AI Pro / Ultra 订阅用户，可先将 [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md) 交给你的 Agent，自动领取并配置每月 `$10 / $40 / $100` 的 Google Cloud / Gemini API 赠金后再使用。
+
+更多能力（最多 14 张参考图融合、二值 PNG `--mask` 局部重绘、`--search` 搜索增强、`--thinking` 思考深度与安全防护）见 [`skills/gemini-image/README.zh-CN.md`](skills/gemini-image/README.zh-CN.md)。
+
+### 12. 使用 Agent 操作指南（`guides/google-ai-perks`）
 
 直接把 [`guides/google-ai-perks/google-ai-perks-agent-guide.zh-CN.md`](guides/google-ai-perks/google-ai-perks-agent-guide.zh-CN.md) 交给你的 AI Agent（Antigravity / Claude Code / Codex），让它按指南帮你自动核查、领取并验收 Google AI 订阅福利。详情见 [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md)。
 
@@ -330,6 +353,7 @@ python3 skills/agy-run/tests/test_agy_run.py -v
 python3 skills/claude-repo-memory-setup/tests/test_claude_repo_memory_setup.py -v
 python3 skills/claude-run/tests/test_claude_run.py -v
 python3 skills/codex-run/tests/test_codex_run.py -v
+python3 skills/gemini-image/tests/test_gemini_image.py -v
 ```
 
 ---

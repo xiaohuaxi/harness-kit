@@ -27,6 +27,7 @@ Standalone CLI tools, skills, hooks, agent-executable guides, and reusable build
 | **Skills** | `claude-repo-memory-setup` | Zero-dependency skill and Bash utility to safely move Claude Code's project auto-memory into `<repo>/.agents/memory/` and symlink it back with fail-closed Git/SVN boundary guards. | [`skills/claude-repo-memory-setup/README.md`](skills/claude-repo-memory-setup/README.md) |
 | **Skills** | `claude-run` | Cross-agent skill and pure-stdlib Python runner for bounded `claude -p` (`stream-json`) tasks with `--resume`, live `--steer`, background task draining, three-tier sandboxing, external profiles, and `--list-models`. | [`skills/claude-run/README.md`](skills/claude-run/README.md) |
 | **Skills** | `codex-run` | Cross-agent skill and pure-stdlib Python runner for bounded `codex app-server` tasks with `--resume`, live `--steer`, anti-early-exit subagent draining, external profiles, and `--list-models`. | [`skills/codex-run/README.md`](skills/codex-run/README.md) |
+| **Skills** | `gemini-image` | Cross-agent skill and pure-stdlib Python CLI for Gemini API (Nano Banana 3) image generation, multi-reference/masked editing, layered SVG, and 2K/4K/8K upscaling via `GEMINI_API_KEY`. | [`skills/gemini-image/README.md`](skills/gemini-image/README.md) |
 | **Guides** | `google-ai-perks` | Agent-executable guide to inspect, claim, configure, and verify Google AI Pro / Ultra subscription perks (Cloud credits, Colab GPU CU, Flow, Drive, YouTube, etc.). | [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) |
 
 ---
@@ -306,7 +307,29 @@ claude-repo-memory-setup /path/to/repo
 
 Comparison with native `autoMemoryDirectory`, fail-closed Git/SVN guardrails, explicit skill invocation (`/claude-repo-memory-setup` / `$claude-repo-memory-setup`), and optional `AGENTS.md` snippet for Codex / `agy` are in [`skills/claude-repo-memory-setup/README.md`](skills/claude-repo-memory-setup/README.md).
 
-### 11. Agent Guides (`guides/google-ai-perks`)
+### 11. Gemini Image Generation & Upscaling (`skills/gemini-image`)
+
+Requires Python 3.9+ (stdlib only) and `GEMINI_API_KEY`. Copy or symlink `skills/gemini-image` into your host agent's skill directory (same paths as above):
+
+```bash
+mkdir -p ~/.claude/skills
+cp -R skills/gemini-image ~/.claude/skills/gemini-image
+
+# Recommended workflow: iterate on free 1K subscription drafts, then upscale to 4K
+python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py upscale draft.png --size 4K -o final.png
+
+# Direct 2K transparent PNG or editable layered SVG
+python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
+  --size 2K --aspect-ratio 16:9 --background transparent -o icon.png "Minimalist glass prism icon"
+python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
+  --svg --thinking high --size 2K -o diagram.svg "Clean layered badge with text 'NB3'"
+```
+
+> **Billing & Google AI subscription credits**: This skill bills pay-as-you-go against `GEMINI_API_KEY` (nothing is called if unset). If you subscribe to Google AI Pro or Ultra, point your agent to [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) first to claim and configure your monthly `$10 / $40 / $100` Google Cloud / Gemini API credits.
+
+Full capabilities (up to 14 reference images, binary PNG `--mask` edits, `--search` grounding, `--thinking`, safety guardrails) are in [`skills/gemini-image/README.md`](skills/gemini-image/README.md).
+
+### 12. Agent Guides (`guides/google-ai-perks`)
 
 Point your AI agent (Antigravity / Claude Code / Codex) to [`guides/google-ai-perks/google-ai-perks-agent-guide.md`](guides/google-ai-perks/google-ai-perks-agent-guide.md) and ask it to inspect, claim, configure, and verify your Google AI subscription perks. See [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) for details.
 
@@ -330,6 +353,7 @@ python3 skills/agy-run/tests/test_agy_run.py -v
 python3 skills/claude-repo-memory-setup/tests/test_claude_repo_memory_setup.py -v
 python3 skills/claude-run/tests/test_claude_run.py -v
 python3 skills/codex-run/tests/test_codex_run.py -v
+python3 skills/gemini-image/tests/test_gemini_image.py -v
 ```
 
 ---
