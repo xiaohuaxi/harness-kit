@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run all 14 unittest suites
+      - name: Run all 15 unittest suites
         shell: bash
         run: |
           set -euo pipefail
@@ -48,6 +48,7 @@ jobs:
 
           SUITES=(
             "hooks/agy-agent-depth-guard"
+            "hooks/agy-goal-guard"
             "hooks/agy-skill-recovery"
             "hooks/claude-skill-recovery"
             "hooks/codex-agent-depth-guard"
@@ -69,7 +70,7 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Verify UTF-8 robustness under ASCII locale (runners)
+      - name: Verify UTF-8 robustness under ASCII locale (runners & goal guard)
         shell: bash
         env:
           LC_ALL: C
@@ -80,6 +81,7 @@ jobs:
           mkdir -p "$HOME"
 
           ASCII_SUITES=(
+            "hooks/agy-goal-guard"
             "skills/claude-run/tests"
             "skills/codex-run/tests"
             "skills/agy-run/tests"
