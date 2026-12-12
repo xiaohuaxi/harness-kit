@@ -958,11 +958,16 @@ class AgyStatuslineTests(unittest.TestCase):
                 ("sub_fails_fmt_ok", "G: 7d 20% 5h 5% ↻ 00:35"),
                 ("sub_and_fmt_fail", "G: 7d 20% 5h 5%"),
             ):
+                strftime_body = (
+                    'return "00:35"'
+                    if mode == "sub_fails_fmt_ok"
+                    else 'raise RuntimeError("fault fmt")'
+                )
                 inject = (
                     "class _FaultDt:\n"
-                    "    def __sub__(self, _o): raise TypeError(\"fault sub\")\n"
-                    "    def date(self): raise AttributeError(\"fault date\")\n"
-                    f"    def strftime(self, _f): {'return \"00:35\"' if mode == 'sub_fails_fmt_ok' else 'raise RuntimeError(\"fault fmt\")'}\n"
+                    '    def __sub__(self, _o): raise TypeError("fault sub")\n'
+                    '    def date(self): raise AttributeError("fault date")\n'
+                    f"    def strftime(self, _f): {strftime_body}\n"
                     "def parse_iso_dt(_rt): return _FaultDt()\n"
                 )
                 patched = script_src.replace(
