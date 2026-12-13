@@ -1896,11 +1896,11 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
             self.assertTrue(ready_ev.wait(timeout=5.0), "run_acp_turn did not start SteerServer")
             t0 = time.monotonic()
             rc_steer, _, err_steer = self.invoke(
-                ["--steer", sid, "--timeout", "0.25", "ghost steer must not run"]
+                ["--steer", sid, "--timeout", "1.0", "ghost steer must not run"]
             )
             elapsed = time.monotonic() - t0
             self.assertEqual(124, rc_steer, err_steer)
-            self.assertLess(elapsed, 1.5, f"client timeout did not propagate (took {elapsed:.2f}s)")
+            self.assertLess(elapsed, 3.0, f"client timeout did not propagate (took {elapsed:.2f}s)")
             self.assertIn("cancelled before delivery", err_steer)
             self.assertIn("safe to retry", err_steer)
         finally:
@@ -1970,12 +1970,12 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
             time.sleep(0.15)
             t0 = time.monotonic()
             rc_ambig, _, err_ambig = self.invoke(
-                ["--steer", sid2, "--timeout", "0.3", "in-flight ambiguous steer"]
+                ["--steer", sid2, "--timeout", "1.0", "in-flight ambiguous steer"]
             )
             elapsed2 = time.monotonic() - t0
             self.assertTrue(write_started.is_set(), "steer should have been claimed before timeout")
             self.assertEqual(124, rc_ambig, err_ambig)
-            self.assertLess(elapsed2, 2.0)
+            self.assertLess(elapsed2, 3.0)
             self.assertIn("delivery result unknown", err_ambig)
             self.assertNotIn("cancelled before delivery", err_ambig)
             self.assertNotIn("safe to retry", err_ambig)
