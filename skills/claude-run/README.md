@@ -2,17 +2,17 @@
 
 # claude-run
 
-A cross-agent skill and Python CLI runner that drives local `claude -p` over bidirectional `stream-json` for bounded Claude Code tasks, supporting three-tier sandbox isolation, session `--resume`, live mid-turn `--steer`, background task draining, declarative external profiles, and `--list-models` discovery. Pure Python 3.9+ standard library with zero third-party dependencies.
+A cross-agent skill and Python CLI runner that drives local `claude -p` over bidirectional `stream-json` for bounded Claude Code tasks, supporting three-tier sandbox isolation, session `--resume`, live mid-turn `--steer`, graceful `--cancel`, background task draining, declarative external profiles, and `--list-models` discovery. Pure Python 3.9+ standard library with zero third-party dependencies.
 
 ## Key Features
 
-- **Single-Process Foreground Lifecycle & Background Drain**: Runs `claude -p` in its own process group, publishes `CLAUDE_SESSION_ID=<uuid>` as soon as the session is ready, automatically waits for background Bash or subagent auto-wakeup rounds to finish before exiting, and emits structured `CLAUDE_RUN_META={...}` on `stderr` on exit for start/`--resume` runs (default `--timeout` is `3600`s; `--list-models` defaults to `45`s, `--steer` client wait is capped at `15`s, and neither emits session META).
+- **Single-Process Foreground Lifecycle & Background Drain**: Runs `claude -p` in its own process group, publishes `CLAUDE_SESSION_ID=<uuid>` as soon as the session is ready, automatically waits for background Bash or subagent auto-wakeup rounds to finish before exiting, and emits structured `CLAUDE_RUN_META={...}` on `stderr` on exit for start/`--resume` runs (default `--timeout` is `3600`s; `--list-models` defaults to `45`s, `--steer` and `--cancel` client waits default to `15`s, and none of the three emits session META).
 - **Full Agent Environment Preserved**: Never passes `--bare` or `--restricted`, preserving Claude Code's native rules, skills, hooks, and session loading behavior.
 - **Three-Tier Sandbox & Directory Boundaries**:
   - `read-only` (default): `dontAsk` + 8 write/worktree/schedule tools removed + zero-write path precheck + pre/post workspace snapshot verification across `-C` and all `--add-dir` roots.
   - `--write` (`workspace-write`): `acceptEdits` (governs built-in file edits within `-C` and `--add-dir`) + mandatory fail-closed OS sandbox (`failIfUnavailable: true`, outbound network blocked by default) that primarily constrains Bash and its child processes. Hooks, MCP servers, and built-in `WebFetch` run outside the Bash OS sandbox, and isolation assumes loaded host/project settings have not relaxed sandbox or permission boundaries.
   - `--yolo` (`danger-full-access`): `bypassPermissions` + explicit `sandbox.enabled: false`, while keeping non-interactive mode, locking, anti-recursion, timeout cleanup, and secret redaction.
-- **Session Resume & Live Mid-Turn Steering**: Guards each session with an exclusive `flock` for safe `--resume` (omitting `--profile` inherits the saved profile, explicitly switching to a different profile fails with `resume_profile_mismatch`, and `cwd` and `profile_fingerprint` are pinned) and exposes a per-session Unix domain socket for `--steer`. Plain `--steer` immediately queues guidance to the running session without interrupting the active tool call (the client acceptance ack confirms queue delivery, not that Claude has finished handling it); `--steer --interrupt` is available only for rare cases where a long-running tool is stuck or clearly off-track and immediate abort is required (already-written disk side effects are not rolled back).
+- **Session Resume, Live Steering & Graceful Cancellation**: Guards each session with an exclusive `flock` for safe `--resume` (omitting `--profile` inherits the saved profile, explicitly switching to a different profile fails with `resume_profile_mismatch`, and `cwd` and `profile_fingerprint` are pinned) and exposes a concurrent per-session Unix domain socket for `--steer` and `--cancel`. Plain `--steer` immediately queues guidance to the running session without interrupting the active tool call (the client acceptance ack confirms queue delivery, not that Claude has finished handling it); `--steer --interrupt` is available only for rare cases where a long-running tool is stuck or clearly off-track and immediate abort is required (already-written disk side effects are not rolled back). `--cancel` gracefully stops an active run out-of-band (client exits `0` when accepted or `3` when no active run; cancelled runner exits `143` once process-group cleanup is confirmed, preserves `-o` and initial session metadata for `--resume`, and still runs post-cancel read-only snapshot checks in `read-only` mode).
 - **OAuth Isolation, External Profiles & Guardrails**: Strips conflicting `ANTHROPIC_*` / `CLAUDE_CODE_USE_*` / `CLAUDE_CODE_OAUTH_*` variables and scans `settings.json` in official mode, never enables Fast mode, rejects nested invocations whenever any of `CLAUDE_RUN_ACTIVE`, `CODEX_RUN_ACTIVE`, or `AGY_RUN_ACTIVE` is active (only valid standalone `--list-models` is exempt) while injecting `CLAUDE_RUN_ACTIVE=1` into the child process, and redacts secrets across outputs and metadata. Effort precedence is explicit `-e` > saved `--resume` value > profile `default_effort` > `medium` (always explicitly passed to override local settings).
 
 ## Requirements & Platform Support
@@ -79,6 +79,9 @@ python3 skills/claude-run/scripts/claude_run.py \
 # Hard-interrupt steer (use ONLY when a long-running tool is stuck or clearly off-track)
 python3 skills/claude-run/scripts/claude_run.py \
   --steer /tmp/claude-demo.sid --interrupt "Stop the full build and run only test_auth.py."
+
+# Gracefully cancel an active run (exits 0 when accepted, 3 if no active run)
+python3 skills/claude-run/scripts/claude_run.py --cancel /tmp/claude-demo.sid
 ```
 
 ## External Profiles (`--profile`)

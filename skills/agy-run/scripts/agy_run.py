@@ -35,6 +35,7 @@ import agy_core as core  # noqa: E402
 SESSION_ID_PREFIX = "AGY_SESSION_ID="
 META_PREFIX = "AGY_RUN_META="
 DEFAULT_TIMEOUT = 3600.0
+DEFAULT_CONTROL_TIMEOUT = 15.0
 LIST_MODELS_TIMEOUT = 45.0
 SANDBOX_CHOICES = ("read-only", "workspace-write", "danger-full-access")
 
@@ -1175,7 +1176,24 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                 else {}
             )
 
-            def on_session_ready(session_id, _eff_model, _eff_effort):
+            def on_session_ready(session_id, eff_model, eff_effort):
+                if not resume_id:
+                    init_state = {
+                        "sandbox": sandbox,
+                        "rules": rules,
+                        "cwd": core.fs_to_utf8_text(cwd),
+                        "add_dirs": [core.fs_to_utf8_text(d) for d in add_dirs],
+                        "model": eff_model,
+                        "effort": eff_effort,
+                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    }
+                    try:
+                        core.atomic_write(
+                            Path(root) / "conversations" / f"{session_id}.json",
+                            json.dumps(init_state, ensure_ascii=False, indent=2) + "\n",
+                        )
+                    except OSError as exc:
+                        raise RunError(f"failed to persist initial session state: {exc}") from exc
                 if sid_file:
                     try:
                         core.atomic_write(sid_file, session_id + "\n")
@@ -1264,6 +1282,83 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                 raise
 
             session_id = result["session_id"]
+            if result.get("status") == "cancelled":
+                if ws_before is None and not before_mem:
+                    readonly_check = "not_applicable"
+                else:
+                    with core.signals_ignored():
+                        changed_details = []
+                        check_err = None
+                        try:
+                            changed_details = changes()
+                        except Exception as exc:
+                            check_err = str(exc)
+                    if check_err is not None:
+                        readonly_check = "unverified"
+                        if stderr is not None:
+                            core.write_stderr_utf8(
+                                stderr,
+                                core.sanitize(
+                                    f"agy-run: warning: could not verify workspace/memory state after cancel: {check_err}\n",
+                                    secrets,
+                                ),
+                            )
+                    elif changed_details:
+                        readonly_check = "changed"
+                        if stderr is not None:
+                            core.write_stderr_utf8(
+                                stderr,
+                                core.sanitize(
+                                    "agy-run: warning: before cancel completed, the agent changed "
+                                    + "; ".join(changed_details)
+                                    + "\n",
+                                    secrets,
+                                ),
+                            )
+                    else:
+                        readonly_check = "unchanged"
+
+                cleanup_complete = bool(result.get("cleanup_complete", True))
+                orig_reason = result.get("reason") or "cancelled_by_request"
+                meta_reason = orig_reason if cleanup_complete else "process_group_cleanup_failed"
+                if stderr is not None:
+                    if cleanup_complete:
+                        core.write_stderr_utf8(
+                            stderr,
+                            f"agy-run: cancelled by request (session {session_id})\n",
+                        )
+                    else:
+                        detail = result.get("cleanup_error") or "process group still alive"
+                        core.write_stderr_utf8(
+                            stderr,
+                            core.sanitize(
+                                f"agy-run: error: cancelled by request (session {session_id}), "
+                                f"but process group cleanup failed: {detail}\n",
+                                secrets,
+                            ),
+                        )
+                meta = {
+                    "status": "cancelled",
+                    "reason": meta_reason,
+                    "cleanup_complete": cleanup_complete,
+                    "readonly_check": readonly_check,
+                    "session_id": session_id,
+                    "model": result["model"],
+                    "effort": result["effort"],
+                    "sandbox": sandbox,
+                    "rules": rules,
+                    "add_dirs": [core.fs_to_utf8_text(d) for d in (add_dirs + mem_dirs)],
+                    "tool_calls": len(result["tool_calls"]),
+                    "bg_tasks_drained": result["bg_tasks_drained"],
+                    "tokens": result["turn_usage"],
+                    "seconds": result["seconds"],
+                }
+                if not cleanup_complete:
+                    meta["cancel_reason"] = orig_reason
+                    if result.get("cleanup_error"):
+                        meta["cleanup_error"] = result["cleanup_error"]
+                return None, core.sanitize_json_value(meta, secrets)
+
             with core.signals_ignored():
                 unsandboxed = (
                     unsandboxed_commands(
@@ -1359,7 +1454,7 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
 
 # ---------------------------------------------------------------- CLI entry point
 
-EXIT_CODES = {"timeout": 124, "usage": 2}
+EXIT_CODES = {"timeout": 124, "usage": 2, "not_running": 3}
 
 
 def write_agent_files(directory):
@@ -1379,7 +1474,7 @@ def write_agent_files(directory):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="agy_run.py",
-        description="Run, resume, or live-steer a local agy agent via agy acp.",
+        description="Run, resume, live-steer, or cancel a local agy agent via agy acp.",
     )
     parser.add_argument(
         "task",
@@ -1455,6 +1550,11 @@ def build_parser():
         help="Inject a live mid-turn steer message into an active agy-run session.",
     )
     parser.add_argument(
+        "--cancel",
+        metavar="SESSION_ID_OR_FILE",
+        help="Cancel an active agy-run session by UUID or path to a session-id file.",
+    )
+    parser.add_argument(
         "--prompt-file",
         help="Read the prompt/message from a file instead of positional arg or stdin.",
     )
@@ -1478,7 +1578,11 @@ def build_parser():
         "--timeout",
         type=float,
         default=None,
-        help=f"Timeout in seconds (default: {DEFAULT_TIMEOUT:g}; --list-models default: {LIST_MODELS_TIMEOUT:g}).",
+        help=(
+            f"Timeout in seconds (default: {DEFAULT_TIMEOUT:g}; "
+            f"--list-models default: {LIST_MODELS_TIMEOUT:g}; "
+            f"--steer/--cancel default: {DEFAULT_CONTROL_TIMEOUT:g})."
+        ),
     )
     return parser
 
@@ -1494,6 +1598,8 @@ def validate_cli_args(opts):
         return "Cannot combine positional task and --prompt-file."
     if opts.resume is not None and opts.steer is not None:
         return "Cannot use --resume and --steer together."
+    if opts.cancel is not None and (opts.resume is not None or opts.steer is not None):
+        return "Cannot combine --cancel with --resume or --steer."
     if sum(bool(x) for x in (opts.sandbox is not None, opts.write, opts.yolo)) > 1:
         return "Cannot combine --sandbox, --write, and --yolo."
     if opts.timeout is not None and (not math.isfinite(opts.timeout) or opts.timeout <= 0):
@@ -1512,6 +1618,7 @@ def validate_cli_args(opts):
         opts.no_rules,
         opts.resume is not None,
         opts.steer is not None,
+        opts.cancel is not None,
         opts.session_id_file is not None,
         opts.output is not None,
     ))
@@ -1537,6 +1644,24 @@ def validate_cli_args(opts):
         return (
             "--steer cannot be combined with session configuration options "
             "(-m, -e, -C, --add-dir, -s/--write/--yolo, --no-rules, --session-id-file, -o)."
+        )
+    if opts.cancel is not None and any((
+        opts.task is not None,
+        opts.prompt_file is not None,
+        opts.model is not None,
+        opts.effort is not None,
+        opts.cwd is not None,
+        bool(opts.add_dir),
+        opts.sandbox is not None,
+        opts.write,
+        opts.yolo,
+        opts.no_rules,
+        opts.session_id_file is not None,
+        opts.output is not None,
+    )):
+        return (
+            "--cancel only accepts --timeout; cannot combine with task, --prompt-file, "
+            "or session configuration options."
         )
     return None
 
@@ -1578,6 +1703,32 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
             )
 
         validate_not_nested(env)
+        root = state_dir(env, startup_cwd=startup_cwd)
+
+        if opts.cancel is not None:
+            cancel_timeout = float(opts.timeout) if opts.timeout is not None else DEFAULT_CONTROL_TIMEOUT
+            deadline = time.monotonic() + cancel_timeout
+            sid = core.resolve_session_id_arg(
+                opts.cancel,
+                environment=env,
+                startup_cwd=startup_cwd,
+                wait_timeout=cancel_timeout,
+                missing_kind="not_running",
+            )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise core.AgyError(
+                    f"timed out before cancelling session {sid} after {cancel_timeout:g}s "
+                    "(cancel was not sent; safe to retry)",
+                    kind="timeout",
+                )
+            resp = core.cancel_active_session(root, sid, timeout=rem)
+            out_resp = dict(resp)
+            out_resp.setdefault("message", "cancellation requested; wait for runner process to exit")
+            safe_resp = core.sanitize_json_value(out_resp, secrets)
+            core.write_stdout_utf8(stdout, json.dumps(safe_resp, ensure_ascii=False) + "\n")
+            return 0
+
         message = read_task_input(
             opts.task,
             opts.prompt_file,
@@ -1585,16 +1736,28 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
             environment=env,
             startup_cwd=startup_cwd,
         )
-        root = state_dir(env, startup_cwd=startup_cwd)
 
         if opts.steer is not None:
-            sid = core.resolve_session_id_arg(opts.steer, environment=env, startup_cwd=startup_cwd)
-            steer_timeout = min(opts.timeout, 15.0) if opts.timeout is not None else 15.0
+            steer_timeout = min(opts.timeout, DEFAULT_CONTROL_TIMEOUT) if opts.timeout is not None else DEFAULT_CONTROL_TIMEOUT
+            deadline = time.monotonic() + steer_timeout
+            sid = core.resolve_session_id_arg(
+                opts.steer,
+                environment=env,
+                startup_cwd=startup_cwd,
+                wait_timeout=steer_timeout,
+                missing_kind="error",
+            )
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise core.AgyError(
+                    f"timed out waiting for session ID file before steering session {sid}",
+                    kind="timeout",
+                )
             resp = core.steer_active_session(
                 root,
                 sid,
                 message,
-                timeout=steer_timeout,
+                timeout=rem,
             )
             safe_resp = core.sanitize_json_value(resp, secrets)
             core.write_stdout_utf8(stdout, json.dumps(safe_resp, ensure_ascii=False) + "\n")
@@ -1609,6 +1772,9 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
             startup_cwd=startup_cwd,
         )
     except core.AgyError as exc:
+        if exc.payload is not None:
+            safe_payload = core.sanitize_json_value(exc.payload, secrets)
+            core.write_stdout_utf8(stdout, json.dumps(safe_payload, ensure_ascii=False) + "\n")
         core.write_stderr_utf8(stderr, "agy-run: error: " + core.sanitize(str(exc), secrets) + "\n")
         return EXIT_CODES.get(exc.kind, 1)
     except core.Cancelled as exc:
@@ -1617,6 +1783,10 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+
+    if meta.get("status") == "cancelled":
+        core.write_stderr_utf8(stderr, META_PREFIX + json.dumps(meta, ensure_ascii=False) + "\n")
+        return 143 if meta.get("cleanup_complete", True) else 1
 
     core.write_stdout_utf8(stdout, text if text.endswith("\n") else text + "\n")
     core.write_stderr_utf8(stderr, META_PREFIX + json.dumps(meta, ensure_ascii=False) + "\n")

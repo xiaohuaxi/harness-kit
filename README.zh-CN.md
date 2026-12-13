@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-面向 **Claude Code**、**Codex** 与 **Antigravity（`agy`）** 的独立 CLI 工具、跨端 Skill、安全钩子、Agent 可执行操作指南与可复用组件套件。
+面向 **Claude Code**、**Codex** 与 **Antigravity（`agy`）** 的独立 CLI 工具、跨端 Skill、安全钩子、自定义 Agent 角色、Agent 可执行操作指南与可复用组件套件。
 
 > 本仓库只收录独立自包含、零第三方依赖（仅 Python 标准库 / 系统原生 Bash）的实用模块，可直接按需接入你现有的 Coding Agent 环境，无需照搬整套个人配置文件。
 
@@ -24,11 +24,12 @@
 | **Hooks** | `claude-skill-recovery` | Claude Code 的 fail-open `SessionStart`（`matcher: "compact"`）压缩后 Skill 治理与恢复钩子，补齐原生 `invoked_skills` 缺口并附超 20K 截断预警与双分支状态机，由模型自主决定沿用、`Read` 救回或忽略。 | [`hooks/claude-skill-recovery/README.zh-CN.md`](hooks/claude-skill-recovery/README.zh-CN.md) |
 | **Hooks** | `codex-agent-depth-guard` | Codex CLI 多智能体（`multi_agent_v2`）的严格 fail-closed `PreToolUse` 深度守卫钩子，基于 transcript 权威深度拦截超限 `spawn_agent` 递归委派。 | [`hooks/codex-agent-depth-guard/README.zh-CN.md`](hooks/codex-agent-depth-guard/README.zh-CN.md) |
 | **Hooks** | `codex-skill-recovery` | Codex CLI 的 fail-open `SessionStart`（`compact|resume`）压缩后 Skill 恢复钩子，在硬 token 预算内呈报候选清单与上下文占用，由模型自主决定保留重载或卸载。 | [`hooks/codex-skill-recovery/README.zh-CN.md`](hooks/codex-skill-recovery/README.zh-CN.md) |
-| **Skills** | `agy-run` | 通过 `agy acp` 执行有界 Antigravity（Gemini）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、三档沙箱核验与 `--list-models`。 | [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md) |
+| **Skills** | `agy-run` | 通过 `agy acp` 执行有界 Antigravity（Gemini）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、`--cancel`、三档沙箱核验与 `--list-models`。 | [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md) |
 | **Skills** | `claude-repo-memory-setup` | 零第三方依赖的跨端 Skill 与 Bash 工具，将 Claude Code 默认项目记忆安全迁入 `<repo>/.agents/memory/` 并原位建链回指，附严格 fail-closed Git/SVN 边界防护。 | [`skills/claude-repo-memory-setup/README.zh-CN.md`](skills/claude-repo-memory-setup/README.zh-CN.md) |
-| **Skills** | `claude-run` | 通过双向 `stream-json` 执行有界 Claude Code（`claude -p`）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、后台任务排空、三档沙箱、外置 profile 与 `--list-models`。 | [`skills/claude-run/README.zh-CN.md`](skills/claude-run/README.zh-CN.md) |
-| **Skills** | `codex-run` | 通过 `codex app-server` 执行有界 Codex 任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、防早退子 Agent 排空、外置 profile 与 `--list-models`。 | [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md) |
+| **Skills** | `claude-run` | 通过双向 `stream-json` 执行有界 Claude Code（`claude -p`）任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、`--cancel`、后台任务排空、三档沙箱、外置 profile 与 `--list-models`。 | [`skills/claude-run/README.zh-CN.md`](skills/claude-run/README.zh-CN.md) |
+| **Skills** | `codex-run` | 通过 `codex app-server` 执行有界 Codex 任务的跨端 Skill 与纯标准库 runner，支持 `--resume`、运行中 `--steer`、`--cancel`、防早退子 Agent 排空、外置 profile 与 `--list-models`。 | [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md) |
 | **Skills** | `gemini-image` | 通过 `GEMINI_API_KEY` 调用 Gemini 图像 API（Nano Banana 3）的跨端 Skill 与纯标准库 CLI，支持最高 8K 生图、多图/硬蒙版编辑、可编辑分层矢量 SVG 与纯图放大。 | [`skills/gemini-image/README.zh-CN.md`](skills/gemini-image/README.zh-CN.md) |
+| **Agents** | `codex-runner` | 与模型版本解耦的轻量 Codex CLI（`multi_agent_v2`）自定义子代理角色（`runner`），用于前台执行长耗时命令（如 `agy-run`、`claude-run`、`codex-run`）直至退出并通过 `wait_agent` 唤醒父会话。 | [`agents/codex-runner/README.zh-CN.md`](agents/codex-runner/README.zh-CN.md) |
 | **Guides** | `google-ai-perks` | 给 AI Agent 直接读取执行的 Google AI Pro / Ultra 订阅福利全量核查、领取、配置与验收指南（Cloud 赠金、Colab GPU 算力、Flow、云盘、YouTube 等）。 | [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md) |
 
 ---
@@ -313,7 +314,7 @@ python3 ~/.claude/skills/claude-run/scripts/claude_run.py --list-models
 python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
 ```
 
-完整参数（`--write`、`--yolo`、`--resume`、`--steer`、`--profile`）、沙箱实证范围与架构说明见各自 README：
+完整参数（`--write`、`--yolo`、`--resume`、`--steer`、`--cancel`、`--profile`）、沙箱实证范围与架构说明见各自 README：
 - [`skills/agy-run/README.zh-CN.md`](skills/agy-run/README.zh-CN.md)
 - [`skills/claude-run/README.zh-CN.md`](skills/claude-run/README.zh-CN.md)
 - [`skills/codex-run/README.zh-CN.md`](skills/codex-run/README.zh-CN.md)
@@ -356,7 +357,20 @@ python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
 
 更多能力（最多 14 张参考图融合、二值 PNG `--mask` 局部重绘、`--search` 搜索增强、`--thinking` 思考深度与安全防护）见 [`skills/gemini-image/README.zh-CN.md`](skills/gemini-image/README.zh-CN.md)。
 
-### 13. 使用 Agent 操作指南（`guides/google-ai-perks`）
+### 13. 安装 Codex 自定义执行角色（`agents/codex-runner`）
+
+安装与模型版本解耦的轻量 `runner` 子代理角色（锁定 `low` 思考深度并关闭多余能力），供 Codex `multi_agent_v2` 主会话将外部 CLI（`agy-run`、`claude-run`、`codex-run`）与原生子代理统一纳入 `wait_agent` 完成唤醒，并由父会话经 `.sid` 直连 `--steer` / `--cancel`。请将 `runner.toml` 复制为**普通实体文件**（**切勿建软链**——Codex 在 `spawn_agent` 运行时以 `O_NOFOLLOW` 打开角色文件）：
+
+```bash
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+mkdir -p "$CODEX_DIR/agents"
+cp agents/codex-runner/runner.toml "$CODEX_DIR/agents/runner.toml"
+codex debug prompt-input | grep -F "runner"
+```
+
+完整配合方式、回退方案与验证说明见 [`agents/codex-runner/README.zh-CN.md`](agents/codex-runner/README.zh-CN.md)。
+
+### 14. 使用 Agent 操作指南（`guides/google-ai-perks`）
 
 直接把 [`guides/google-ai-perks/google-ai-perks-agent-guide.zh-CN.md`](guides/google-ai-perks/google-ai-perks-agent-guide.zh-CN.md) 交给你的 AI Agent（Antigravity / Claude Code / Codex），让它按指南帮你自动核查、领取并验收 Google AI 订阅福利。详情见 [`guides/google-ai-perks/README.zh-CN.md`](guides/google-ai-perks/README.zh-CN.md)。
 
@@ -367,6 +381,7 @@ python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
 所有工具、钩子与 Skill 均自带基于 Python `unittest` 的独立测试：
 
 ```bash
+python3 agents/codex-runner/test_runner_role.py -v
 python3 tools/agy-quota-wakeup/test_agy_quota_wakeup.py -v
 python3 tools/agy-statusline/test_agy_statusline.py -v
 python3 tools/claude-statusline/test_claude_statusline.py -v

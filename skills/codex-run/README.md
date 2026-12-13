@@ -2,15 +2,15 @@
 
 # codex-run
 
-A cross-agent skill and Python CLI runner that drives local `codex app-server --stdio` for bounded Codex tasks, supporting thread `--resume`, live mid-turn `--steer`, anti-early-exit subagent draining, external Codex profiles, and `--list-models` discovery.
+A cross-agent skill and Python CLI runner that drives local `codex app-server --stdio` for bounded Codex tasks, supporting thread `--resume`, live mid-turn `--steer`, graceful `--cancel`, anti-early-exit subagent draining, external Codex profiles, and `--list-models` discovery.
 
 ## Key Features
 
 - **Single-Process Foreground Lifecycle**: Blocks until the root turn and any unawaited internal `spawn_agent` descendants finish, letting host agents (Claude Code, Antigravity `agy`, Codex) wake up natively on process exit without polling or orphan daemons.
 - **Anti-Early-Exit Drain & Auto-Continue**: Tracks child/grandchild subagent threads on the shared `app-server` stream; if the root turn ends with active subagents, waits for drain and triggers up to 3 bounded auto-continue turns, appending a visible notice to `stdout`, `stderr`, and `-o`.
-- **Live Mid-Turn Steer & Concurrency Lock**: Exposes a per-thread Unix domain socket (with state-root-hashed `/tmp` fallback, pre-connect ownership/permission verification, and atomic timeout cancellation to prevent ghost steers) for `--steer` (`turn/steer` RPC), and guards each thread with an exclusive `flock` to prevent concurrent `--resume` corruption.
+- **Live Mid-Turn Steer, Graceful Cancel & Concurrency Lock**: Exposes a per-thread Unix domain socket (with bounded worker concurrency, single-lock terminal mutex, state-root-hashed `/tmp` fallback, pre-connect ownership/permission verification, and atomic timeout cancellation to prevent ghost steers) for `--steer` (`turn/steer` RPC) and out-of-band `--cancel` (stops the process group cleanly, exits `143` when cleanup is confirmed, preserves `-o` and initial thread metadata for `--resume`), and guards each thread with an exclusive `flock` to prevent concurrent `--resume` corruption.
 - **External Profiles & Model Discovery (`--list-models`)**: Loads `$CODEX_HOME/<name>.config.toml` via JSON-RPC `thread/start` / `thread/resume` `config` + `modelProvider` (compatible with `codex-cli 0.173+` `app-server` and keeping profile settings off process `argv`), and inspects `$CODEX_HOME/models_cache.json` or profile catalogs with zero third-party dependencies (Python 3.9+ compatible).
-- **Isolation, Unified Anti-Nesting & Redaction**: Runs in a fresh process group with an empty `ZDOTDIR`, non-login shell, excluded secret environment variables, startup-cwd binary normalization, UTF-8-safe I/O under `LC_ALL=C PYTHONUTF8=0`, unified three-runner anti-nesting (`CODEX_RUN_ACTIVE`, `CLAUDE_RUN_ACTIVE`, `AGY_RUN_ACTIVE` across run, `--resume`, and `--steer`; standalone `--list-models` exempt), and output secret redaction.
+- **Isolation, Unified Anti-Nesting & Redaction**: Runs in a fresh process group with an empty `ZDOTDIR`, non-login shell, excluded secret environment variables, startup-cwd binary normalization, UTF-8-safe I/O under `LC_ALL=C PYTHONUTF8=0`, unified three-runner anti-nesting (`CODEX_RUN_ACTIVE`, `CLAUDE_RUN_ACTIVE`, `AGY_RUN_ACTIVE` across run, `--resume`, `--steer`, and `--cancel`; standalone `--list-models` exempt), and output secret redaction.
 
 ## Requirements
 
@@ -61,6 +61,9 @@ python3 skills/codex-run/scripts/codex_run.py \
 # Live-steer a currently running turn
 python3 skills/codex-run/scripts/codex_run.py \
   --steer /tmp/codex-demo.sid "Skip the migration file; focus only on unit tests"
+
+# Gracefully cancel an active run (exits 0 when accepted, 3 if no active run)
+python3 skills/codex-run/scripts/codex_run.py --cancel /tmp/codex-demo.sid
 ```
 
 ## Conditional Behavior Note

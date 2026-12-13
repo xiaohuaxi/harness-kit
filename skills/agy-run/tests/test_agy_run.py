@@ -2087,8 +2087,11 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
             )
             self.assertEqual(124, rc_c2, err_c2)
 
-            # 3. Client 3 queues via raw socket with a short deadline_epoch, keeping socket open
-            #    so we can verify the exact JSON rejection payload from on_socket_request.
+            # 3. Client 3 queues via raw socket with a short deadline_epoch (expires while
+            #    event loop is blocked on Client 1), and Client 4 sends an already-expired
+            #    deadline_epoch (rejected immediately before queueing).
+            c4_box = {}
+
             def run_client3():
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -2108,15 +2111,32 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
                                 break
                             data += chunk
                         c3_box["resp"] = json.loads(data.decode("utf-8").strip())
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s4:
+                        s4.settimeout(3.0)
+                        s4.connect(sock_path)
+                        req4 = {
+                            "action": "steer",
+                            "text": "ALREADY_EXPIRED_STEER",
+                            "timeout": 0.1,
+                            "deadline_epoch": time.time() - 0.05,
+                        }
+                        s4.sendall((json.dumps(req4) + "\n").encode("utf-8"))
+                        data4 = b""
+                        while b"\n" not in data4:
+                            chunk = s4.recv(4096)
+                            if not chunk:
+                                break
+                            data4 += chunk
+                        c4_box["resp"] = json.loads(data4.decode("utf-8").strip())
                 finally:
                     c3_done.set()
 
             t_c3 = threading.Thread(target=run_client3, daemon=True)
             t_c3.start()
-            # Ensure Client 3 has connected & its 0.02s deadline_epoch has elapsed before unblocking.
-            time.sleep(0.08)
+            # Ensure Client 3 & 4 have completed while Client 1 still holds stdin.write.
+            self.assertTrue(c3_done.wait(timeout=5.0), "Client 3/4 did not finish under concurrent SteerServer")
 
-            # 4. Release Client 1 so _serve_loop advances to Client 2 & 3 while turn is still open.
+            # 4. Release Client 1 so the turn finishes cleanly.
             release_write.set()
             t_c1.join(timeout=5.0)
             t_c3.join(timeout=5.0)
@@ -2134,7 +2154,13 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
         self.assertFalse(c3_resp.get("ok"), c3_resp)
         self.assertTrue(c3_resp.get("cancelled"), c3_resp)
         self.assertEqual("not_sent", c3_resp.get("delivery_state"), c3_resp)
-        self.assertIn("timed out before agy-run accepted", str(c3_resp.get("error", "")))
+        self.assertIn("cancelled before delivery", str(c3_resp.get("error", "")))
+
+        c4_resp = c4_box.get("resp") or {}
+        self.assertFalse(c4_resp.get("ok"), c4_resp)
+        self.assertTrue(c4_resp.get("cancelled"), c4_resp)
+        self.assertEqual("not_sent", c4_resp.get("delivery_state"), c4_resp)
+        self.assertIn("timed out before agy-run accepted", str(c4_resp.get("error", "")))
 
         calls = self.fake.calls()
         self.assertEqual(1, len(calls))
@@ -2143,6 +2169,7 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
         self.assertIn("FIRST_VALID_STEER", prompts[1])
         self.assertFalse(any("EXPIRED_QUEUED_STEER" in p for p in prompts), prompts)
         self.assertFalse(any("EXPIRED_RAW_STEER" in p for p in prompts), prompts)
+        self.assertFalse(any("ALREADY_EXPIRED_STEER" in p for p in prompts), prompts)
 
     def test_corrupt_session_meta_and_write_agent_files_error_no_traceback(self):
         state_root = agy_run.ensure_state()
@@ -2373,6 +2400,917 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
                             # os.readlink is 3.8+; Path.readlink is 3.9+
                             self.assertIsInstance(node.value, ast.Name)
                             self.assertEqual("os", node.value.id)
+
+
+class CancelCapabilityTests(BaseTestCase):
+    def test_cancel_active_turn_reaps_process_group_emits_meta_and_releases_lock(self):
+        sid = fa.new_id()
+        secret_val = "cancel-env-" + "sentinel-998877"
+        self.fake.queue(
+            response="never completes",
+            session_id=sid,
+            sleep=30.0,
+            ignore_sigint=True,
+            leave_child=True,
+        )
+        sid_file = self.root / "cancel_active.sid"
+        child_pid_file = self.fake.base / "child.pid"
+        box = {}
+
+        def _run_main():
+            out, err = io.StringIO(), io.StringIO()
+            env = dict(os.environ, MY_CANCEL_SECRET=secret_val)
+            rc = agy_run.main(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "long running task"],
+                stdin=PipeStdin(""),
+                stdout=out,
+                stderr=err,
+                environment=env,
+            )
+            box["res"] = (rc, out.getvalue(), err.getvalue())
+
+        t = threading.Thread(target=_run_main, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while (not sid_file.is_file() or not child_pid_file.exists()) and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file(), "sid file was not published")
+            self.assertTrue(child_pid_file.exists(), "grandchild pid file was not written")
+            cpid = int(child_pid_file.read_text(encoding="utf-8").strip())
+
+            t0 = time.monotonic()
+            c_rc, c_out, c_err = self.invoke(["--cancel", str(sid_file)])
+            cancel_ack_elapsed = time.monotonic() - t0
+            self.assertEqual(0, c_rc, c_err)
+            self.assertLess(cancel_ack_elapsed, 2.0, f"cancel ack should return immediately, took {cancel_ack_elapsed:.2f}s")
+            ack = json.loads(c_out)
+            self.assertTrue(ack["ok"])
+            self.assertEqual("cancel", ack["action"])
+            self.assertEqual("cancelling", ack["state"])
+            self.assertEqual(sid, ack["session_id"])
+            self.assertIn("wait for runner process to exit", ack.get("message", ""))
+            self.assertNotIn(agy_run.META_PREFIX, c_err)
+        finally:
+            t.join(timeout=15.0)
+
+        self.assertFalse(t.is_alive(), "runner thread did not terminate after --cancel")
+        rc_main, out_main, err_main = box["res"]
+        self.assertEqual(143, rc_main, err_main)
+        self.assertEqual("", out_main)
+        self.assertNotIn(secret_val, err_main)
+
+        meta = self.parse_meta(err_main)
+        self.assertEqual("cancelled", meta["status"])
+        self.assertEqual("cancelled_by_request", meta["reason"])
+        self.assertTrue(meta["cleanup_complete"])
+        self.assertEqual("unchanged", meta["readonly_check"])
+        self.assertEqual(sid, meta["session_id"])
+
+        # Grandchild in child process group must be completely reaped
+        with self.assertRaises(ProcessLookupError):
+            os.kill(cpid, 0)
+
+        # Active socket/metadata cleaned up and session lock released
+        state_root = agy_run.state_dir()
+        self.assertFalse((state_root / "active" / f"{sid}.sock").exists())
+        self.assertFalse((state_root / "active" / f"{sid}.json").exists())
+        fd = core.acquire_session_lock(state_root, sid)
+        core.release_session_lock(fd)
+
+    def test_cancel_cleanup_failure_exits_1_without_pipe_close_deadlock(self):
+        # Keep the REAL child process (and stdout/stderr write ends) alive while stop_group
+        # reports cleanup_complete=False so both reader threads remain blocked in readline().
+        # Main thread MUST NOT deadlock on _close_proc_pipes(), must emit META, exit 1,
+        # and release the session lock.
+        sid = fa.new_id()
+        self.fake.queue(response="never", session_id=sid, sleep=30.0, hold_pipes_after_eof=30.0)
+        sid_file = self.root / "cleanup_fail.sid"
+        real_stop_group = core.stop_group
+        leaked_procs = []
+        box = {}
+
+        def _cleanup_leaked():
+            for p in leaked_procs:
+                try:
+                    real_stop_group(p, grace=0.2, raise_on_failure=False)
+                except Exception:
+                    pass
+
+        self.addCleanup(_cleanup_leaked)
+
+        def failing_stop_group(proc, *args, **kwargs):
+            leaked_procs.append(proc)
+            if kwargs.get("raise_on_failure", True):
+                raise core.AgyError("simulated cleanup failure")
+            return False
+
+        def _run_main():
+            with mock.patch.object(core, "stop_group", side_effect=failing_stop_group):
+                box["res"] = self.invoke(
+                    ["--yolo", "-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "slow"]
+                )
+
+        t = threading.Thread(target=_run_main, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file())
+            c_rc, c_out, c_err = self.invoke(["--cancel", sid])
+            self.assertEqual(0, c_rc, c_err)
+            self.assertEqual("cancelling", json.loads(c_out)["state"])
+        finally:
+            t.join(timeout=5.0)
+
+        self.assertFalse(t.is_alive(), "runner deadlocked closing pipes while child held write ends open")
+        self.assertTrue(leaked_procs and leaked_procs[0].poll() is None, "test child should still be alive during exit")
+        rc_main, out_main, err_main = box["res"]
+        self.assertEqual(1, rc_main, err_main)
+        self.assertEqual("", out_main)
+        meta = self.parse_meta(err_main)
+        self.assertEqual("cancelled", meta["status"])
+        self.assertFalse(meta["cleanup_complete"])
+        self.assertEqual("process_group_cleanup_failed", meta["reason"])
+        self.assertEqual("cancelled_by_request", meta.get("cancel_reason"))
+        self.assertEqual("not_applicable", meta["readonly_check"])
+
+        # Session lock must be released even on cleanup failure
+        fd = core.acquire_session_lock(agy_run.state_dir(), sid)
+        core.release_session_lock(fd)
+
+    def test_cancel_preserves_output_file_allows_first_turn_resume_and_does_not_persist_elevated_sandbox(self):
+        sid = fa.new_id()
+        sid_file = self.root / "first_turn.sid"
+        out_file = self.root / "preexisting.out"
+        out_file.write_text("PREEXISTING_OUTPUT_MUST_SURVIVE\n", encoding="utf-8")
+
+        # 1. Start brand-new read-only session with -m hydrogen -e low and cancel mid-first-turn
+        self.fake.queue(response="never written", session_id=sid, sleep=20.0)
+        box1 = {}
+
+        def _run_first():
+            box1["res"] = self.invoke([
+                "-m", "hydrogen", "-e", "low",
+                "-C", self.work, "--no-rules",
+                "--session-id-file", str(sid_file),
+                "-o", str(out_file),
+                "first turn task",
+            ])
+
+        t1 = threading.Thread(target=_run_first, daemon=True)
+        t1.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file())
+            # conversations/<sid>.json must ALREADY exist before .sid publication!
+            saved_initial = self.saved_session(sid)
+            self.assertEqual("read-only", saved_initial["sandbox"])
+            self.assertEqual("gemini-4-hydrogen", saved_initial["model"])
+            self.assertEqual("low", saved_initial["effort"])
+            self.assertFalse(saved_initial["rules"])
+            self.assertEqual(os.path.realpath(self.work), os.path.realpath(saved_initial["cwd"]))
+
+            c_rc, c_out, c_err = self.invoke(["--cancel", str(sid_file)])
+            self.assertEqual(0, c_rc, c_err)
+            self.assertEqual("cancelling", json.loads(c_out)["state"])
+        finally:
+            t1.join(timeout=10.0)
+
+        rc1, out1, err1 = box1["res"]
+        self.assertEqual(143, rc1, err1)
+        self.assertEqual("", out1)
+        self.assertEqual("PREEXISTING_OUTPUT_MUST_SURVIVE\n", out_file.read_text(encoding="utf-8"))
+
+        # 2. --resume after first-turn cancellation succeeds and inherits model/effort/cwd
+        self.fake.queue(response="Resumed cleanly after cancel")
+        rc2, out2, err2 = self.invoke(["--resume", str(sid_file), "continue after cancel"])
+        self.assertEqual(0, rc2, err2)
+        self.assertEqual("Resumed cleanly after cancel\n", out2)
+        meta2 = self.parse_meta(err2)
+        self.assertEqual("gemini-4-hydrogen", meta2["model"])
+        self.assertEqual("low", meta2["effort"])
+        self.assertEqual("read-only", meta2["sandbox"])
+
+        # 3. Elevated --resume (--write) cancelled mid-turn must NOT persist elevated sandbox
+        self.fake.queue(response="never written", sleep=20.0)
+        out_file.write_text("KEEP_BEFORE_ELEVATED_CANCEL\n", encoding="utf-8")
+        box3 = {}
+        state_root = agy_run.state_dir()
+
+        def _run_elevated():
+            box3["res"] = self.invoke([
+                "--resume", str(sid_file),
+                "--write",
+                "-o", str(out_file),
+                "temporary elevated task",
+            ])
+
+        t3 = threading.Thread(target=_run_elevated, daemon=True)
+        t3.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            sock_ready = False
+            while time.monotonic() < deadline:
+                if (state_root / "active" / f"{sid}.json").is_file():
+                    sock_ready = True
+                    break
+                time.sleep(0.03)
+            self.assertTrue(sock_ready, "elevated resume turn did not expose active socket")
+            c3_rc, c3_out, c3_err = self.invoke(["--cancel", sid])
+            self.assertEqual(0, c3_rc, c3_err)
+            self.assertEqual("cancelling", json.loads(c3_out)["state"])
+        finally:
+            t3.join(timeout=10.0)
+
+        rc3, _, err3 = box3["res"]
+        self.assertEqual(143, rc3, err3)
+        self.assertEqual("KEEP_BEFORE_ELEVATED_CANCEL\n", out_file.read_text(encoding="utf-8"))
+        saved_after_elevated = self.saved_session(sid)
+        self.assertEqual("read-only", saved_after_elevated["sandbox"])
+
+    def test_duplicate_cancel_is_idempotent_already_cancelling(self):
+        sid = fa.new_id()
+        self.fake.queue(response="never", session_id=sid, sleep=20.0)
+        sid_file = self.root / "dup_cancel.sid"
+        cleanup_entered = threading.Event()
+        allow_cleanup_finish = threading.Event()
+        real_stop_group = core.stop_group
+        box = {}
+
+        def gated_stop_group(proc, *args, **kwargs):
+            cleanup_entered.set()
+            allow_cleanup_finish.wait(timeout=5.0)
+            return real_stop_group(proc, *args, **kwargs)
+
+        def _run_main():
+            with mock.patch.object(core, "stop_group", side_effect=gated_stop_group):
+                box["res"] = self.invoke(
+                    ["-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "slow"]
+                )
+
+        t = threading.Thread(target=_run_main, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file())
+
+            c1_rc, c1_out, c1_err = self.invoke(["--cancel", sid])
+            self.assertEqual(0, c1_rc, c1_err)
+            ack1 = json.loads(c1_out)
+            self.assertTrue(ack1["ok"])
+            self.assertEqual("cancelling", ack1["state"])
+
+            self.assertTrue(cleanup_entered.wait(timeout=5.0))
+            c2_rc, c2_out, c2_err = self.invoke(["--cancel", sid])
+            self.assertEqual(0, c2_rc, c2_err)
+            ack2 = json.loads(c2_out)
+            self.assertTrue(ack2["ok"])
+            self.assertEqual("cancel", ack2["action"])
+            self.assertEqual("already_cancelling", ack2["state"])
+            self.assertEqual(sid, ack2["session_id"])
+        finally:
+            allow_cleanup_finish.set()
+            t.join(timeout=10.0)
+
+        self.assertEqual(143, box["res"][0], box["res"][2])
+
+    def test_cancel_succeeds_immediately_while_steer_is_blocked(self):
+        sid = fa.new_id()
+        self.fake.queue(
+            response="never",
+            steered_response="never",
+            session_id=sid,
+            wait_for_steer=True,
+            steer_wait_timeout=20.0,
+        )
+        sid_file = self.root / "blocked_steer.sid"
+        write_started = threading.Event()
+        real_popen = subprocess.Popen
+        main_box = {}
+        steer1_box = {}
+        steer2_box = {}
+
+        class BlockingSteerStdin:
+            def __init__(self, inner, proc):
+                self._inner = inner
+                self._proc = proc
+
+            def write(self, data):
+                if "BLOCKING_STEER_1" in data:
+                    write_started.set()
+                    end = time.monotonic() + 5.0
+                    while self._proc.poll() is None and time.monotonic() < end:
+                        time.sleep(0.02)
+                    raise BrokenPipeError("child terminated by cancel")
+                return self._inner.write(data)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def wrapping_popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            p.stdin = BlockingSteerStdin(p.stdin, p)
+            return p
+
+        def _run_main():
+            with mock.patch.object(core.subprocess, "Popen", side_effect=wrapping_popen):
+                main_box["res"] = self.invoke(
+                    ["-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "slow work"]
+                )
+
+        t_main = threading.Thread(target=_run_main, daemon=True)
+        t_main.start()
+        t_s1 = None
+        t_s2 = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file())
+            time.sleep(0.15)
+
+            t_s1 = threading.Thread(
+                target=lambda: steer1_box.setdefault(
+                    "res", self.invoke(["--steer", sid, "--timeout", "4.0", "BLOCKING_STEER_1"])
+                ),
+                daemon=True,
+            )
+            t_s1.start()
+            self.assertTrue(write_started.wait(timeout=5.0), "Steer 1 did not block in stdin.write")
+
+            # Also queue a second steer that sits unclaimed in event_q
+            t_s2 = threading.Thread(
+                target=lambda: steer2_box.setdefault(
+                    "res", self.invoke(["--steer", sid, "--timeout", "4.0", "QUEUED_STEER_2"])
+                ),
+                daemon=True,
+            )
+            t_s2.start()
+            time.sleep(0.1)
+
+            # Cancel MUST NOT be blocked by the in-flight Steer 1 or queued Steer 2!
+            t0 = time.monotonic()
+            c_rc, c_out, c_err = self.invoke(["--cancel", sid, "--timeout", "2.0"])
+            elapsed = time.monotonic() - t0
+            self.assertEqual(0, c_rc, c_err)
+            self.assertLess(elapsed, 1.5, f"--cancel was delayed by blocked steer ({elapsed:.2f}s)")
+            self.assertEqual("cancelling", json.loads(c_out)["state"])
+        finally:
+            if t_s1 is not None:
+                t_s1.join(timeout=10.0)
+            if t_s2 is not None:
+                t_s2.join(timeout=10.0)
+            t_main.join(timeout=10.0)
+
+        self.assertEqual(143, main_box["res"][0], main_box["res"][2])
+        self.assertEqual(1, steer2_box["res"][0], steer2_box["res"][2])
+        self.assertIn("session cancelling", steer2_box["res"][2])
+        self.assertNotEqual(0, steer1_box["res"][0])
+
+    def test_cancel_not_running_sid_short_wait_already_finishing_and_legacy_compat(self):
+        # 1. Finished session UUID -> exit 3 immediately
+        finished_sid = fa.new_id()
+        self.fake.queue(response="Finished cleanly", session_id=finished_sid)
+        rc_done, _, err_done = self.invoke(["-C", self.work, "--no-rules", "quick"])
+        self.assertEqual(0, rc_done, err_done)
+
+        t0 = time.monotonic()
+        rc_fin, _, err_fin = self.invoke(["--cancel", finished_sid])
+        self.assertEqual(3, rc_fin, err_fin)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 2. Non-existent UUID -> exit 3 immediately (must NOT wait 3s)
+        t0 = time.monotonic()
+        rc_uuid, _, err_uuid = self.invoke(["--cancel", fa.new_id()])
+        self.assertEqual(3, rc_uuid, err_uuid)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 3. Non-existent .sid path -> short wait then exit 3 (must NOT say "invalid session UUID")
+        missing_sid_file = self.root / "missing.sid"
+        t0 = time.monotonic()
+        rc_path, _, err_path = self.invoke(["--cancel", str(missing_sid_file), "--timeout", "0.35"])
+        elapsed_wait = time.monotonic() - t0
+        self.assertEqual(3, rc_path, err_path)
+        self.assertGreaterEqual(elapsed_wait, 0.25)
+        self.assertLess(elapsed_wait, 2.0)
+        self.assertNotIn("invalid session UUID", err_path)
+
+        # Also verify --steer on missing path gives clear path error (not "invalid session UUID")
+        rc_st_miss, _, err_st_miss = self.invoke(["--steer", str(missing_sid_file), "--timeout", "0.25", "hi"])
+        self.assertEqual(1, rc_st_miss)
+        self.assertNotIn("invalid session UUID", err_st_miss)
+        self.assertIn("not ready", err_st_miss)
+
+        # Invalid non-path/non-UUID, directory path, and bad-content .sid file -> exit 1
+        rc_bad1, _, err_bad1 = self.invoke(["--cancel", "not-a-uuid"])
+        self.assertEqual(1, rc_bad1)
+        self.assertIn("invalid session UUID or path", err_bad1)
+
+        rc_bad2, _, err_bad2 = self.invoke(["--cancel", self.work])
+        self.assertEqual(1, rc_bad2)
+        self.assertIn("directory", err_bad2)
+
+        secret_file_body = "TOP_SECRET_FILE_CONTENT_DO_NOT_ECHO_987654"
+        corrupt_sid = self.root / "bad_content.sid"
+        corrupt_sid.write_text(secret_file_body + "\n", encoding="utf-8")
+        for argv in (
+            ["--cancel", str(corrupt_sid)],
+            ["--steer", str(corrupt_sid), "nudge"],
+            ["--resume", str(corrupt_sid), "continue"],
+        ):
+            with self.subTest(invalid_sid_argv=argv[0]):
+                rc_bad3, out_bad3, err_bad3 = self.invoke(argv)
+                self.assertEqual(1, rc_bad3)
+                self.assertIn("valid session UUID", err_bad3)
+                self.assertIn(str(corrupt_sid), err_bad3)
+                self.assertNotIn(secret_file_body, err_bad3)
+                self.assertNotIn(secret_file_body, out_bad3)
+
+        empty_sid = self.root / "empty.sid"
+        empty_sid.write_text("   \n", encoding="utf-8")
+        rc_empty, _, err_empty = self.invoke(["--cancel", str(empty_sid)])
+        self.assertEqual(1, rc_empty)
+        self.assertIn("is empty", err_empty)
+
+        # 4. .sid startup gap short wait succeeds when file appears shortly after --cancel starts
+        late_sid = fa.new_id()
+        late_sid_file = self.root / "delayed_start.sid"
+        self.fake.queue(response="never", session_id=late_sid, sleep=20.0)
+        late_main_box = {}
+
+        def _delayed_start():
+            time.sleep(0.25)
+            late_main_box["res"] = self.invoke(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(late_sid_file), "delayed"]
+            )
+
+        t_late = threading.Thread(target=_delayed_start, daemon=True)
+        t_late.start()
+        try:
+            c_late_rc, c_late_out, c_late_err = self.invoke(["--cancel", str(late_sid_file), "--timeout", "5.0"])
+            self.assertEqual(0, c_late_rc, c_late_err)
+            self.assertEqual("cancelling", json.loads(c_late_out)["state"])
+            self.assertEqual(late_sid, json.loads(c_late_out)["session_id"])
+        finally:
+            t_late.join(timeout=10.0)
+        self.assertEqual(143, late_main_box["res"][0], late_main_box["res"][2])
+
+        # 5. already_finishing rejects cancel (exit 3) and protects completed -o write
+        fin_sid = fa.new_id()
+        fin_out = self.root / "finished.out"
+        self.fake.queue(response="Completed final answer", session_id=fin_sid)
+        fin_entered = threading.Event()
+        allow_fin_exit = threading.Event()
+        real_stop_group = core.stop_group
+        fin_box = {}
+
+        def paused_finish_stop(proc, *args, **kwargs):
+            fin_entered.set()
+            allow_fin_exit.wait(timeout=5.0)
+            return real_stop_group(proc, *args, **kwargs)
+
+        def _run_finishing():
+            with mock.patch.object(core, "stop_group", side_effect=paused_finish_stop):
+                fin_box["res"] = self.invoke(
+                    ["-C", self.work, "--no-rules", "-o", str(fin_out), "quick answer"]
+                )
+
+        t_fin = threading.Thread(target=_run_finishing, daemon=True)
+        t_fin.start()
+        try:
+            self.assertTrue(fin_entered.wait(timeout=5.0), "turn did not enter finishing state")
+            c_fin_rc, c_fin_out, c_fin_err = self.invoke(["--cancel", fin_sid])
+            self.assertEqual(3, c_fin_rc, c_fin_err)
+            self.assertIn("already finishing", c_fin_err)
+            fin_payload = json.loads(c_fin_out)
+            self.assertFalse(fin_payload["ok"])
+            self.assertEqual("cancel", fin_payload["action"])
+            self.assertEqual("already_finishing", fin_payload["state"])
+            self.assertEqual(fin_sid, fin_payload["session_id"])
+            self.assertTrue(fin_payload.get("error"))
+        finally:
+            allow_fin_exit.set()
+            t_fin.join(timeout=10.0)
+
+        self.assertEqual(0, fin_box["res"][0], fin_box["res"][2])
+        self.assertEqual("Completed final answer\n", fin_out.read_text(encoding="utf-8"))
+
+        # 6. Legacy server returning "invalid steer request action" -> clear exit 1 error
+        legacy_sid = fa.new_id()
+        state_root = agy_run.ensure_state()
+        legacy_srv = core.SteerServer(
+            state_root,
+            legacy_sid,
+            lambda _req: {"ok": False, "error": "invalid steer request action"},
+        )
+        try:
+            legacy_srv.start()
+            rc_leg, _, err_leg = self.invoke(["--cancel", legacy_sid])
+        finally:
+            legacy_srv.close()
+        self.assertEqual(1, rc_leg)
+        self.assertIn("older version that does not support --cancel", err_leg)
+
+        # 7. Socket security validation failure for --cancel returns exit 1 (not 3)
+        sec_sid = fa.new_id()
+        active_dir = state_root / "active"
+        tampered_meta = active_dir / f"{sec_sid}.json"
+        tampered_meta.write_text(json.dumps({"socket_path": str(self.root / "evil.sock")}), encoding="utf-8")
+        try:
+            rc_sec, _, err_sec = self.invoke(["--cancel", sec_sid])
+        finally:
+            tampered_meta.unlink()
+        self.assertEqual(1, rc_sec)
+        self.assertIn("does not match expected state root", err_sec)
+
+    def test_cancel_cli_exclusions_anti_nesting_and_no_stdin_block(self):
+        sid = fa.new_id()
+        pf = self.root / "prompt.md"
+        pf.write_text("prompt text\n", encoding="utf-8")
+
+        # 1. Exhaustive static mutual exclusions + invalid --timeout -> exit 2
+        for bad_argv in (
+            ["--cancel", sid, "--resume", sid],
+            ["--cancel", sid, "--steer", sid],
+            ["--cancel", sid, "--list-models"],
+            ["--cancel", sid, "--install-agents"],
+            ["--cancel", sid, "--write-agent-files", str(self.root / "out-agents")],
+            ["--cancel", sid, "--no-rules"],
+            ["--cancel", sid, "extra task"],
+            ["--cancel", sid, "--prompt-file", str(pf)],
+            ["--cancel", sid, "-m", "carbon"],
+            ["--cancel", sid, "-e", "high"],
+            ["--cancel", sid, "-C", self.work],
+            ["--cancel", sid, "--add-dir", self.work],
+            ["--cancel", sid, "-s", "read-only"],
+            ["--cancel", sid, "--write"],
+            ["--cancel", sid, "--yolo"],
+            ["--cancel", sid, "--session-id-file", str(self.root / "a.sid")],
+            ["--cancel", sid, "--thread-id-file", str(self.root / "b.sid")],
+            ["--cancel", sid, "--conversation-file", str(self.root / "c.sid")],
+            ["--cancel", sid, "-o", str(self.root / "out.txt")],
+            ["--cancel", sid, "--timeout=0"],
+            ["--cancel", sid, "--timeout=-2"],
+            ["--cancel", sid, "--timeout=nan"],
+            ["--cancel", sid, "--timeout=inf"],
+            ["--cancel", sid, "--timeout=-inf"],
+        ):
+            with self.subTest(bad_argv=bad_argv):
+                rc, _, _ = self.invoke(bad_argv)
+                self.assertEqual(2, rc, f"expected exit 2 for {bad_argv}")
+
+        # 2. Three-runner anti-nesting blocks --cancel with exit 1 (while static exit 2 runs first)
+        for marker in ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE"):
+            with self.subTest(marker=marker):
+                with mock.patch.dict(os.environ, {marker: "1"}):
+                    rc_nest, _, err_nest = self.invoke(["--cancel", sid])
+                    self.assertEqual(1, rc_nest, err_nest)
+                    self.assertIn(marker, err_nest)
+                    self.assertIn("Refusing nested", err_nest)
+
+                    rc_usage, _, _ = self.invoke(["--cancel", sid, "--write"])
+                    self.assertEqual(2, rc_usage)
+
+        # 3. Real subprocess --cancel with an OPEN stdin pipe (never closed) must NOT block
+        fresh_state = self.root / "fresh-cancel-state"
+        env_fresh = dict(os.environ, AGY_RUN_STATE_DIR=str(fresh_state))
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPTS_DIR / "agy_run.py"), "--cancel", sid],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env_fresh,
+        )
+        try:
+            # Deliberately keep proc.stdin open without writing or closing!
+            rc_pipe = proc.wait(timeout=5.0)
+            out_pipe = proc.stdout.read()
+            err_pipe = proc.stderr.read()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if proc.stdin:
+                proc.stdin.close()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            proc.wait()
+
+        self.assertEqual(3, rc_pipe, err_pipe)
+        self.assertEqual("", out_pipe)
+        self.assertNotIn(agy_run.META_PREFIX, err_pipe)
+        self.assertFalse(fresh_state.exists(), "--cancel must not create state directory")
+
+    def test_cancel_readonly_and_memory_mutation_warns_and_keeps_exit_143(self):
+        # 1. Read-only mode: agent mutates workspace before cancel -> stderr warning + META readonly_check="changed", exit 143
+        sid1 = fa.new_id()
+        dirty_file = Path(self.work) / "mutated_before_cancel.txt"
+        sid_file1 = self.root / "ro_dirty.sid"
+        self.fake.queue(
+            response="never",
+            session_id=sid1,
+            shell=[f"echo dirty > {dirty_file}"],
+            sleep=20.0,
+        )
+        box1 = {}
+
+        def _run_ro():
+            box1["res"] = self.invoke(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(sid_file1), "readonly dirty"]
+            )
+
+        t1 = threading.Thread(target=_run_ro, daemon=True)
+        t1.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file1.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file1.is_file())
+            c1_rc, _, c1_err = self.invoke(["--cancel", sid1])
+            self.assertEqual(0, c1_rc, c1_err)
+        finally:
+            t1.join(timeout=10.0)
+
+        rc1, out1, err1 = box1["res"]
+        self.assertEqual(143, rc1, err1)
+        self.assertEqual("", out1)
+        self.assertIn("mutated_before_cancel.txt", err1)
+        self.assertIn("warning:", err1)
+        self.assertTrue(dirty_file.is_file(), "cancel must not auto-rollback workspace changes")
+        meta1 = self.parse_meta(err1)
+        self.assertEqual("cancelled", meta1["status"])
+        self.assertEqual("cancelled_by_request", meta1["reason"])
+        self.assertTrue(meta1["cleanup_complete"])
+        self.assertEqual("changed", meta1["readonly_check"])
+
+        # 2. Write mode with Claude project memory modified before cancel -> warning + readonly_check="changed", exit 143
+        dirty_file.unlink()
+        mem_dir = Path(self.work) / ".agents" / "memory"
+        mem_dir.mkdir(parents=True)
+        mem_file = mem_dir / "MEMORY.md"
+        mem_file.write_text("# Memory\n", encoding="utf-8")
+
+        sid2 = fa.new_id()
+        sid_file2 = self.root / "mem_dirty.sid"
+        self.fake.queue(
+            response="never",
+            session_id=sid2,
+            shell=[f"echo mutated >> {mem_file}"],
+            sleep=20.0,
+        )
+        box2 = {}
+
+        def _run_mem():
+            box2["res"] = self.invoke(
+                ["--write", "-C", self.work, "--session-id-file", str(sid_file2), "write with mem"]
+            )
+
+        t2 = threading.Thread(target=_run_mem, daemon=True)
+        t2.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file2.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file2.is_file())
+            c2_rc, _, c2_err = self.invoke(["--cancel", sid2])
+            self.assertEqual(0, c2_rc, c2_err)
+        finally:
+            t2.join(timeout=10.0)
+
+        rc2, out2, err2 = box2["res"]
+        self.assertEqual(143, rc2, err2)
+        self.assertEqual("", out2)
+        self.assertIn("Claude's project memory", err2)
+        self.assertIn("warning:", err2)
+        meta2 = self.parse_meta(err2)
+        self.assertEqual("cancelled", meta2["status"])
+        self.assertEqual("changed", meta2["readonly_check"])
+
+    def test_watchdog_timeout_racing_with_final_message_returns_124_not_cancelled(self):
+        sid = fa.new_id()
+        self.fake.queue(response="Just finished at timeout edge", session_id=sid)
+        real_inspect = core.inspect_transcript_drain
+
+        def slow_inspect(*args, **kwargs):
+            # Hold inside handle_acp_message right before `return True` until the real
+            # watchdog timer fires (setting turn_phase="failed" and watchdog_fired).
+            time.sleep(0.55)
+            return real_inspect(*args, **kwargs)
+
+        with mock.patch.object(core, "inspect_transcript_drain", side_effect=slow_inspect):
+            rc, out, err = self.invoke(
+                ["-C", self.work, "--no-rules", "--timeout", "0.35", "race watchdog"]
+            )
+        self.assertEqual(124, rc, err)
+        self.assertEqual("", out)
+        self.assertIn("did not finish", err)
+        self.assertNotIn("cancelled_by_request", err)
+        self.assertNotIn(agy_run.META_PREFIX, err)
+
+    def test_exception_exit_and_cancel_acceptance_race_both_orders(self):
+        # Order A: --cancel acquires state_lock BEFORE main thread raises an exception ->
+        # client gets exit 0 (cancelling) and main process MUST return 143 + cancelled META.
+        sid_a = fa.new_id()
+        self.fake.queue(response="irrelevant", session_id=sid_a)
+        in_handler_a = threading.Event()
+        cancel_acked_a = threading.Event()
+        box_a = {}
+
+        def failing_after_cancel(*args, **kwargs):
+            in_handler_a.set()
+            cancel_acked_a.wait(timeout=5.0)
+            raise core.AgyError("late exception after cancel won lock")
+
+        def _run_a():
+            with mock.patch.object(core, "inspect_transcript_drain", side_effect=failing_after_cancel):
+                box_a["res"] = self.invoke(["-C", self.work, "--no-rules", "order a"])
+
+        t_a = threading.Thread(target=_run_a, daemon=True)
+        t_a.start()
+        try:
+            self.assertTrue(in_handler_a.wait(timeout=5.0), "Order A did not reach handler")
+            c_rc_a, c_out_a, c_err_a = self.invoke(["--cancel", sid_a])
+            self.assertEqual(0, c_rc_a, c_err_a)
+            self.assertEqual("cancelling", json.loads(c_out_a)["state"])
+            cancel_acked_a.set()
+        finally:
+            cancel_acked_a.set()
+            t_a.join(timeout=10.0)
+
+        rc_a, out_a, err_a = box_a["res"]
+        self.assertEqual(143, rc_a, err_a)
+        self.assertEqual("", out_a)
+        meta_a = self.parse_meta(err_a)
+        self.assertEqual("cancelled", meta_a["status"])
+        self.assertEqual("cancelled_by_request", meta_a["reason"])
+        self.assertTrue(meta_a["cleanup_complete"])
+
+        # Order B: main thread raises and acquires state_lock BEFORE --cancel arrives ->
+        # client gets exit 3 (already_finishing JSON) and main process exits 1 with original error.
+        sid_b = fa.new_id()
+        self.fake.queue(response="irrelevant", session_id=sid_b)
+        in_err_cleanup_b = threading.Event()
+        cancel_done_b = threading.Event()
+        real_stop_group = core.stop_group
+        box_b = {}
+
+        def boom_before_cancel(*args, **kwargs):
+            raise core.AgyError("boom before cancel")
+
+        def paused_err_stop(proc, *args, **kwargs):
+            in_err_cleanup_b.set()
+            cancel_done_b.wait(timeout=5.0)
+            return real_stop_group(proc, *args, **kwargs)
+
+        def _run_b():
+            with mock.patch.object(core, "inspect_transcript_drain", side_effect=boom_before_cancel):
+                with mock.patch.object(core, "stop_group", side_effect=paused_err_stop):
+                    box_b["res"] = self.invoke(["-C", self.work, "--no-rules", "order b"])
+
+        t_b = threading.Thread(target=_run_b, daemon=True)
+        t_b.start()
+        try:
+            self.assertTrue(in_err_cleanup_b.wait(timeout=5.0), "Order B did not enter error cleanup")
+            c_rc_b, c_out_b, c_err_b = self.invoke(["--cancel", sid_b])
+            self.assertEqual(3, c_rc_b, c_err_b)
+            payload_b = json.loads(c_out_b)
+            self.assertFalse(payload_b["ok"])
+            self.assertEqual("already_finishing", payload_b["state"])
+            cancel_done_b.set()
+        finally:
+            cancel_done_b.set()
+            t_b.join(timeout=10.0)
+
+        rc_b, out_b, err_b = box_b["res"]
+        self.assertEqual(1, rc_b, err_b)
+        self.assertEqual("", out_b)
+        self.assertIn("boom before cancel", err_b)
+        self.assertNotIn(agy_run.META_PREFIX, err_b)
+
+    def test_cancel_timeout_exit_codes_post_send_1_vs_pre_send_124(self):
+        state_root = agy_run.ensure_state()
+
+        # 1. Post-send timeout waiting for ack -> exit 1 (outcome unknown)
+        sid_post = fa.new_id()
+        release_srv = threading.Event()
+
+        def slow_ack_handler(_req):
+            release_srv.wait(timeout=5.0)
+            return {"ok": True, "action": "cancel", "state": "cancelling", "session_id": sid_post}
+
+        srv = core.SteerServer(state_root, sid_post, slow_ack_handler)
+        try:
+            srv.start()
+            rc_post, out_post, err_post = self.invoke(["--cancel", sid_post, "--timeout", "0.2"])
+        finally:
+            release_srv.set()
+            srv.close()
+        self.assertEqual(1, rc_post, err_post)
+        self.assertEqual("", out_post)
+        self.assertIn("request was sent", err_post)
+        self.assertIn("outcome is unknown", err_post)
+
+        # 2. Pre-send connect timeout -> exit 124 (not sent, safe to retry)
+        sid_pre = fa.new_id()
+        srv2 = core.SteerServer(
+            state_root,
+            sid_pre,
+            lambda _req: {"ok": True, "action": "cancel", "state": "cancelling", "session_id": sid_pre},
+        )
+        try:
+            srv2.start()
+            with mock.patch("socket.socket.connect", side_effect=socket.timeout("simulated connect timeout")):
+                rc_pre, out_pre, err_pre = self.invoke(["--cancel", sid_pre, "--timeout", "0.5"])
+        finally:
+            srv2.close()
+        self.assertEqual(124, rc_pre, err_pre)
+        self.assertEqual("", out_pre)
+        self.assertIn("cancel was not sent", err_pre)
+
+    def test_32_hex_uuid_without_hyphens_supported_for_cancel_and_resume(self):
+        sid = fa.new_id()
+        hex_sid = sid.replace("-", "")
+        self.assertEqual(32, len(hex_sid))
+        self.assertEqual(sid, core.resolve_session_id_arg(hex_sid))
+
+        # 1. Cancel active session using 32-char hex UUID without hyphens
+        sid_file = self.root / "hex_uuid.sid"
+        self.fake.queue(response="never", session_id=sid, sleep=20.0)
+        box = {}
+
+        def _run_hex():
+            box["res"] = self.invoke(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "hex cancel"]
+            )
+
+        t = threading.Thread(target=_run_hex, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not sid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file())
+            c_rc, c_out, c_err = self.invoke(["--cancel", hex_sid])
+            self.assertEqual(0, c_rc, c_err)
+            ack = json.loads(c_out)
+            self.assertEqual("cancelling", ack["state"])
+            self.assertEqual(sid, ack["session_id"])
+        finally:
+            t.join(timeout=10.0)
+        self.assertEqual(143, box["res"][0], box["res"][2])
+
+        # 2. Resume using 32-char hex UUID without hyphens
+        self.fake.queue(response="Resumed via 32-hex UUID")
+        r_rc, r_out, r_err = self.invoke(["--resume", hex_sid, "continue via hex"])
+        self.assertEqual(0, r_rc, r_err)
+        self.assertEqual("Resumed via 32-hex UUID\n", r_out)
+
+    def test_watchdog_killing_child_during_stdin_write_broken_pipe_returns_124_not_1(self):
+        sid = fa.new_id()
+        self.fake.queue(response="never", session_id=sid, sleep=20.0)
+        real_popen = subprocess.Popen
+        broke_pipe = []
+
+        class WatchdogBrokenPipeStdin:
+            def __init__(self, inner, proc):
+                self._inner = inner
+                self._proc = proc
+
+            def write(self, data):
+                if '"session/prompt"' in data:
+                    end = time.monotonic() + 5.0
+                    while self._proc.poll() is None and time.monotonic() < end:
+                        time.sleep(0.02)
+                    broke_pipe.append(True)
+                    raise BrokenPipeError("broken pipe after watchdog killed child")
+                return self._inner.write(data)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def wrapping_popen(*args, **kwargs):
+            p = real_popen(*args, **kwargs)
+            p.stdin = WatchdogBrokenPipeStdin(p.stdin, p)
+            return p
+
+        with mock.patch.object(core.subprocess, "Popen", side_effect=wrapping_popen):
+            rc, out, err = self.invoke(
+                ["-C", self.work, "--no-rules", "--timeout", "0.35", "trigger watchdog during write"]
+            )
+        self.assertEqual([True], broke_pipe)
+        self.assertEqual(124, rc, err)
+        self.assertEqual("", out)
+        self.assertIn("did not finish", err)
+        self.assertNotIn("cancelled_by_request", err)
+        self.assertNotIn(agy_run.META_PREFIX, err)
 
 
 if __name__ == "__main__":

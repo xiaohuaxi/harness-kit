@@ -2,17 +2,17 @@
 
 # agy-run
 
-通过本地 **Antigravity CLI（`agy`）** 的 `agy acp` 协议执行、续跑与中途纠偏有界 agent 任务（支持 Gemini 及其他 `agy` 托管模型）。纯 Python 3.9+ 标准库实现，零第三方依赖。
+通过本地 **Antigravity CLI（`agy`）** 的 `agy acp` 协议执行、续跑、中途纠偏或取消有界 agent 任务（支持 Gemini 及其他 `agy` 托管模型）。纯 Python 3.9+ 标准库实现，零第三方依赖。
 
 ## 核心能力
 
 - **前台阻塞收敛**：以独立进程组驱动 `agy acp`，会话建立即发布 `AGY_SESSION_ID=<uuid>`，自动等待超 10 秒转入内部后台的 `run_command` 唤醒轮完全收敛，退出时在 `stderr` 末行输出结构化 `AGY_RUN_META={...}`。
-- **会话续跑与实时纠偏**：支持 `--resume <uuid-or-file>` 接续已完成会话，支持通过本地 Unix domain socket 执行 `--steer <uuid-or-file>` 向运行中的会话即时注入新指令，无需杀进程重跑。
+- **会话续跑、实时纠偏与优雅取消**：支持 `--resume <uuid-or-file>` 接续已完成会话，支持通过本地 Unix domain socket 执行 `--steer <uuid-or-file>` 向运行中的会话即时注入新指令，也支持 `--cancel <uuid-or-file>` 带外优雅中止活跃运行（确认进程组清理后主进程退出 `143`，不覆写 `-o`，保留初始会话元数据以便后续 `--resume`）。
 - **三档沙箱与纵深校验**：
   - `read-only`（默认）：开放读文件、内置联网搜索与 `--sandbox` 命令，启动前执行状态/输出目录零写入路径隔离预检（`-C` 包含默认状态目录时可通过 `AGY_RUN_STATE_DIR` 覆盖），配合跑前/跑后工作区零改动快照与 `BypassSandbox` 核验。
   - `--write`（`workspace-write`）：开放工作区内编辑与 `--sandbox` 命令，配合跑后工作区外写入检查与 `BypassSandbox` 核验。
   - `--yolo`（`danger-full-access`）：解除终端沙箱并开放 `generate_image` 生图，仍阻拦三家嵌套委派（`CLAUDE_RUN_ACTIVE` / `CODEX_RUN_ACTIVE` / `AGY_RUN_ACTIVE`）及 `claude`、`codex` 调用。
-- **无头安全护栏**：即时拒绝交互权限弹窗，检测到 `IsDaemon: true` 守护命令即中止判败，禁用内置通用 subagent 与 MCP 工具，统一拦截三家嵌套委派（仅参数合法的独立 `--list-models`/`--install-agents`/`--write-agent-files` 豁免），剥离 `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` 保持订阅登录，对输出与错误做常见凭据脱敏，并返回标准退出码（`0` 成功、`1` 失败、`2` 参数错误、`124` 超时、`130` `SIGINT`、`143` `SIGTERM`）。
+- **无头安全护栏**：即时拒绝交互权限弹窗，检测到 `IsDaemon: true` 守护命令即中止判败，禁用内置通用 subagent 与 MCP 工具，统一拦截三家嵌套委派（仅参数合法的独立 `--list-models`/`--install-agents`/`--write-agent-files` 豁免），剥离 `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` 保持订阅登录，对输出与错误做常见凭据脱敏，并返回标准退出码（`0` 成功、`1` 失败、`2` 参数错误、`3` `--cancel` 无活跃运行、`124` 超时、`130` `SIGINT`、`143` `SIGTERM` / 已取消）。
 
 ## 前提要求与平台支持
 
@@ -21,7 +21,7 @@
   - 可执行文件查找顺序：`AGY_BIN` → `PATH` → `~/.local/bin/agy` → `/usr/local/bin/agy` → `/opt/homebrew/bin/agy`。
   - 代理桥接：若未设置 `HTTP_PROXY` / `HTTPS_PROXY` 而设置了 `ALL_PROXY` / `all_proxy`，脚本会自动桥接到 `HTTP_PROXY` 与 `HTTPS_PROXY`（解决 WSL2 下 Go `net/http` 忽略 `ALL_PROXY` 的问题）。
 - **沙箱实证范围说明**：
-  - POSIX runner 本体（ACP 状态机、`--list-models`、`--install-agents`、`--resume`、`--steer`、后台命令排空、工作区快照、越界写检测、`BypassSandbox` 核验及防递归护栏）在 macOS、Linux 与 WSL2 均可运行。
+  - POSIX runner 本体（ACP 状态机、`--list-models`、`--install-agents`、`--resume`、`--steer`、`--cancel`、后台命令排空、工作区快照、越界写检测、`BypassSandbox` 核验及防递归护栏）在 macOS、Linux 与 WSL2 均可运行。
   - `--sandbox` 终端系统级隔离（`read-only` 与 `--write`）目前已在 **macOS Seatbelt** 上完成实测验证；在 Linux 与 WSL2 上，系统级终端隔离能力取决于宿主 `agy` 版本自身的 `--sandbox` 实现，但 `agy-run` 自带的快照、越界写、`BypassSandbox` 与防递归校验在所有 POSIX 平台均生效。
 
 ## 安装方式
@@ -73,11 +73,12 @@ python3 <skill-dir>/scripts/agy_run.py -m <model> --no-rules -C /path/to/media "
 python3 <skill-dir>/scripts/agy_run.py -m <model> --no-rules --yolo -C /path/to/out "生成极简图标并保存到 icon.png。"
 ```
 
-续跑已完成会话或向活跃会话实时纠偏：
+续跑已完成会话、向活跃会话实时纠偏或取消活跃运行：
 
 ```bash
 python3 <skill-dir>/scripts/agy_run.py --resume /tmp/agy-demo.sid "继续排查 token 刷新链路。"
 python3 <skill-dir>/scripts/agy_run.py --steer /tmp/agy-demo.sid "只聚焦服务端中间件逻辑。"
+python3 <skill-dir>/scripts/agy_run.py --cancel /tmp/agy-demo.sid
 ```
 
 ## 条件特性说明

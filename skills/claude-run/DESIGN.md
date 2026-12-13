@@ -130,10 +130,10 @@ skills/claude-run/
 | `-C, --cwd` | 目录路径 / `None`（新会话默认 `os.getcwd()`） | 校验存在且为目录，按 `os.path.realpath` 规范化；`--resume` 省略时继承保存值。 |
 | `--add-dir` | 可重复字符串 / `[]` | `action="append"`，每项校验存在且为目录并按 `realpath` 规范化去重排序。 |
 | `-s, --sandbox` / `--write` / `--yolo` | 三档枚举 / `None`（新会话默认 `read-only`） | 三种写法任选 ≥2 个即互斥报错（exit `2`）；`--resume` 省略时继承保存值。 |
-| `--resume` / `--steer` | UUID 或 `.sid` 文件路径 | 两者互斥（exit `2`）；按 `uuid.UUID()` 解析并统一规范化为 `str(uuid.UUID(val))`（小写标准格式），失败且为已存在文件时以 UTF-8 读取去首尾空白再按 `uuid.UUID()` 校验规范化。 |
+| `--resume` / `--steer` / `--cancel` | UUID 或 `.sid` 文件路径 | 三者互斥（exit `2`）；按 `uuid.UUID()` 解析并统一规范化为 `str(uuid.UUID(val))`（小写标准格式），失败且为已存在文件时以 UTF-8 读取去首尾空白再按 `uuid.UUID()` 校验规范化；对 `--steer`/`--cancel` 传入尚不存在的文件路径时，先在 `min(3s, 剩余超时)` 内短等 `.sid` 落盘再判无活跃运行。 |
 | `--session-id-file` | 文件路径 | 隐藏兼容别名（`argparse.SUPPRESS`）：`--thread-id-file`、`--conversation-file`。新会话确认就绪后原子写 `<uuid>\n`（`0600`）。三档均禁止与 `-o` 重合或指向状态目录内部。 |
 | `-o, --output` | 文件路径 | 仅在最终完整收敛且跑后校验全通过后原子写最终回复（UTF-8、末尾保证 `\n`、`0600`）；失败绝不覆写既有文件。三档均禁止与 `--session-id-file` 重合或指向状态目录内部。 |
-| `--timeout` | `float` / 默认 `3600.0`（`--list-models` 默认 `45.0`） | 必须为有限正数（`math.isfinite(x) and x > 0`），否则 exit `2`；涵盖启动、握手、执行、后台收尾与跑后快照全程。 |
+| `--timeout` | `float` / 默认 `3600.0`（`--list-models` 默认 `45.0`，`--steer`/`--cancel` 默认 `15.0`） | 必须为有限正数（`math.isfinite(x) and x > 0`），否则 exit `2`；涵盖启动、握手、执行、后台收尾与跑后快照全程。 |
 | `--list-models` | flag | 独立只读模式（仅允许配合 `--profile` 与 `--timeout`），不读 stdin、豁免三家防递归标记、不碰状态目录。 |
 | `--profile` | `^[A-Za-z0-9_-]+\Z` | 指定用户级外置 profile 名称。 |
 | **`--interrupt`** *(Claude 专属)* | flag | 仅允许与 `--steer` 联用（单独传或配 `--resume` 等均报 exit `2`），触发 `control_request(interrupt)` 硬打断并原地转向。**`SKILL.md` 与 `--help` 必须强提示：默认一律使用普通 `--steer`，仅在长耗时工具卡死或明显跑偏确需立刻中止时才使用 `--interrupt`。** |
@@ -143,11 +143,11 @@ skills/claude-run/
 
 **参数互斥规则（统一返回 exit `2`，先于防递归检查之外的运行步骤执行；注意合法独立 `--list-models` 豁免防递归，但带非法互斥参数的 `--list-models` 仍报 exit `2`）**：
 - `task` 与 `--prompt-file` 同传；
-- `--resume` 与 `--steer` 同传；
+- `--resume`、`--steer`、`--cancel` 任选 ≥2 个；
 - `-s/--sandbox`、`--write`、`--yolo` 任选 ≥2 个；
 - `--interrupt` 未与 `--steer` 联用；
-- `--steer` 与会话运行配置覆盖参数（`-m`、`-e`、`-C`、`--add-dir`、`-s`/`--write`/`--yolo`、`--profile`、`--max-turns`、`--session-id-file`、`-o`）联用；
-- `--list-models` 与 `task`、`--prompt-file`、`-m`/`--model`、`-e`/`--effort`、`--resume`、`--steer`、`--interrupt`、`--max-turns`、`-s`/`--write`/`--yolo`、`-C`、`--add-dir`、`-o`、`--session-id-file` 联用（仅允许搭配 `--profile` 与 `--timeout`）；
+- `--steer` 或 `--cancel` 与会话运行配置覆盖参数（`-m`、`-e`、`-C`、`--add-dir`、`-s`/`--write`/`--yolo`、`--profile`、`--max-turns`、`--session-id-file`、`-o`）联用；`--cancel` 亦禁止与 `task` 或 `--prompt-file` 联用；
+- `--list-models` 与 `task`、`--prompt-file`、`-m`/`--model`、`-e`/`--effort`、`--resume`、`--steer`、`--cancel`、`--interrupt`、`--max-turns`、`-s`/`--write`/`--yolo`、`-C`、`--add-dir`、`-o`、`--session-id-file` 联用（仅允许搭配 `--profile` 与 `--timeout`）；
 - `--timeout <= 0` 或非有限数、`--max-turns <= 0`、非法 `-e/--effort` 枚举值。
 
 ### 4.2 `--list-models` 实现路径
@@ -159,23 +159,24 @@ skills/claude-run/
 
 | 退出码 | 语义 |
 | :---: | --- |
-| `0` | 任务完整收敛且跑后核查通过；或 `--list-models` / `--steer` 成功完成 |
-| `1` | 运行失败：防递归拦截、认证/路由冲突、锁冲突、路径隔离冲突、`sandbox_required_unavailable`、只读工作区被修改、快照扫描不完整/超限、协议归属异常或损坏帧、Hook 丢弃 steer、异常 EOF/崩溃、空回复、`error_max_turns`、`--steer` 目标未就绪/已结束/无活进程/投递未知、TTY 缺输入 |
+| `0` | 任务完整收敛且跑后核查通过；或 `--list-models` / `--steer` / `--cancel`（受理 `cancelling` 或幂等 `already_cancelling`）成功完成 |
+| `1` | 运行失败：防递归拦截、认证/路由冲突、锁冲突、路径隔离冲突、`sandbox_required_unavailable`、只读工作区被修改、快照扫描不完整/超限、协议归属异常或损坏帧、Hook 丢弃 steer、异常 EOF/崩溃、空回复、`error_max_turns`、`--steer` 目标未就绪/已结束/无活进程/投递未知、`--cancel` 控制/安全/发包后回执超时（结果未知）或进程组未确认清零（`cleanup_complete: false`）、TTY 缺输入 |
 | `2` | CLI 参数解析、枚举/值域校验或互斥冲突错误 |
-| `124` | 宿主 `--timeout`、握手独立超时或 `--list-models` 超时 |
+| `3` | `--cancel` 目标无活跃运行（`already_finishing` 并向 `stdout` 保留结构化 JSON、缺失 socket 或短等后仍缺 `.sid` 文件） |
+| `124` | 宿主 `--timeout`、握手独立超时、`--list-models` 超时或 `--steer`/`--cancel` 发包前超时 |
 | `130` | 宿主收到 `SIGINT`（`128 + 2`） |
-| `143` | 宿主收到 `SIGTERM`（`128 + 15`） |
+| `143` | 宿主收到 `SIGTERM`（`128 + 15`）或经 `--cancel` 确认进程组清理后优雅取消 |
 
 ### 4.4 输出契约与 `CLAUDE_RUN_META` Schema
 
 - **`stdout` 与 `-o/--output`**：
   - 正常任务：**仅在最终完整收敛且跑后核查全通过后**输出最终根回复纯文本（经 `sanitize()` 脱敏、显式 UTF-8、末尾保证单换行 `\n`），并原子写入 `-o`（`0600`）。任何失败路径均不向 `stdout` 吐半截草稿，且**绝不覆写既有 `-o` 文件**。
-  - `--steer`：向 `stdout` 输出单行 UTF-8 JSON 响应。
+  - `--steer` / `--cancel`：向 `stdout` 输出单行 UTF-8 JSON 响应。
 - **`stderr`**：
   - 会话就绪锚点（仅在首个 `system/init` 校验 `session_id` 通过后发一次，立即 flush）：`CLAUDE_SESSION_ID=<uuid>`。
   - 低频关键里程碑（如进入后台排空、硬打断转向）：`[claude-run] ...`。
   - 噪音过滤：提取错误诊断时仅静默忽略**精确匹配**已知无害诊断行（如 `^\[claude-code:unrecognized_model\]`）的 `stderr` 行，绝不将其误判为错误或污染报错信息。
-  - 结束元数据（**触发边界**：参数解析与静态互斥校验通过后的所有正常启动与 `--resume` 调用，无论成功还是防递归/锁冲突/快照失败/超时/信号退出，退出前均单行输出并 flush；参数错 exit `2`、`--list-models` 与 `--steer` 不输出）：`CLAUDE_RUN_META={...}`：
+  - 结束元数据（**触发边界**：参数解析与静态互斥校验通过后的所有正常启动与 `--resume` 调用，无论成功还是防递归/锁冲突/快照失败/超时/信号/优雅取消退出，退出前均单行输出并 flush；参数错 exit `2`、`--list-models`、`--steer` 与 `--cancel` 客户端不输出）：`CLAUDE_RUN_META={...}`：
 
 ```json
 {
@@ -236,7 +237,7 @@ skills/claude-run/
 - **stdout 读取线程（严格协议流，零容忍损坏帧）**：按原始字节块读取并经 `codecs.getincrementaldecoder("utf-8")("strict")` 增量解码再按 `\n` 切帧（确保分片的多字节 UTF-8 / CJK 字符不断字、不乱码）。遇到 EOF 时必须调用 `decoder.decode(b"", final=True)` 检查末尾截断字节，并检查缓冲区是否存在未以 `\n` 结尾的残余尾帧。
   - **噪音 vs 损坏帧明确分界**：`stdout` 承载机器协议流，任何非 UTF-8 字节、`UnicodeDecodeError`、半行 JSON、非法 JSON 语法、顶层非 JSON object（`dict`）、尾帧截断或缺少必需协议结构的帧，一律封装为 `protocol_error` 事件投递 `event_q` 并判任务失败（exit `1`，保留旧 `-o`），**绝不当作“杂行”静默忽略**。
 - **stderr 排空线程（容错排空）**：持续读尽子进程 `stderr`，强制使用增量 UTF-8 + `errors="replace"` 解码写入有界环形缓冲（防止子进程输出非法 UTF-8 字节崩掉排空线程引发管道死锁），提取错误摘要时仅精确过滤已知无害诊断（如 `^\[claude-code:unrecognized_model\]`）。
-- **`SteerServer` 线程**：监听本地 Unix Socket，单连接 I/O 超时 `5.0s`（`--interrupt` 等待回执上限对齐客户端，如 `10.0s`），单消息上限 `1 MiB`（超限立即拒收）。每个请求携带单调 `deadline` 与 `abandoned` 取消标记；若服务端等待 `reply_q` 超时退出，先原子置位 `abandoned` 再向客户端返回状态未知/超时，主循环消费 `event_q` 前先检查 `abandoned` 与 `deadline`，已放弃的请求绝不投递给 `StdinWriter`。
+- **`SteerServer` 线程**：监听本地 Unix Socket，采用有界并发 worker 线程（`Semaphore(16)`）防止阻塞中的 `--steer` 堵住 `--cancel`，并由单一锁保护终态三态机（`active` / `cancelling` / `finishing`）保证正常收尾与 `--cancel` 严格互斥；单连接 I/O 超时 `5.0s`（`--interrupt` 等待回执上限对齐客户端，如 `10.0s`），单消息上限 `1 MiB`（超限立即拒收）。每个请求携带单调 `deadline` 与 `abandoned` 取消标记；若服务端等待 `reply_q` 超时退出，先原子置位 `abandoned` 再向客户端返回状态未知/超时，主循环消费 `event_q` 前先检查 `abandoned` 与 `deadline`，已放弃的请求绝不投递给 `StdinWriter`。收到 `{"action": "cancel"}` 时服务端立即原子抢占并回执 `{"ok": true, "action": "cancel", "state": "cancelling" | "already_cancelling", ...}`（已进入 `finishing` 则回 `{"ok": false, "action": "cancel", "state": "already_finishing", ...}`），主进程收到取消事件后立即回收子进程组、保留 `-o` 与初始 `sessions/<uuid>.json`、在 `read-only` 模式下仍执行跑后只读快照核查（将结果写入 `CLAUDE_RUN_META.readonly_check` 并在检测到改动或扫描不完整时向 `stderr` 输出告警），最后输出 `CLAUDE_RUN_META`（`status: "cancelled"`、`reason: "cancelled_by_request"`、`cleanup_complete`）并在确认清理后退出 `143`（未确认时以 `cleanup_complete: false`、`reason: "process_group_cleanup_failed"` 退出 `1`）。
 - **Watchdog 定时器与 wakeup 机制**：单调时钟 `deadline` 同时驱动主循环等待超时与独立 Watchdog；Watchdog 到点除投递 `timeout` 事件外，若主循环因异常未在宽限内响应仍可直接触发取消回调回收已登记进程组，确保任何场景永不挂死。信号处理绝不在 handler 内操作 `queue.Queue` 或锁（详见 §8.2）。
 
 **架构上严格分离三个时点**：
@@ -484,7 +485,7 @@ stateDiagram-v2
   ACTIVE_MARKERS = ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE")
   ```
   只要任一环境变量存在且为非空真值（`val.strip().lower() not in ("", "0", "false", "no")`），立即拒绝并返回 exit `1`（错误信息点明命中的标记名；正常/resume 调用按 §4.4 输出 `CLAUDE_RUN_META`）。
-- **唯一豁免**：**仅合法的独立 `--list-models` 豁免**；普通启动、`--resume` 与 `--steer` 均受拦截。
+- **唯一豁免**：**仅合法的独立 `--list-models` 豁免**；普通启动、`--resume`、`--steer` 与 `--cancel` 均受拦截。
 - **子进程注入与不可篡改**：通过 `Popen(..., env=child_env)` 为子进程强制注入 `CLAUDE_RUN_ACTIVE=1`，且 `--profile` 的 `unset_env` 与 `env` **均不得清除或覆盖**该变量。实测已确认该变量可原样穿透 macOS Seatbelt 沙箱到达内部 `Bash` 子进程；Linux `bwrap` 沙箱穿透及跨家入口拦截纳入 Layer 3 E05 必过发布门槛。
 - **跨家对齐范围**：本仓内 `codex-run` 与 `agy-run` 入口同步对齐检查同一 `ACTIVE_MARKERS` 集合（若分批合入，按仓内提交分别记录完成范围）。
 - **边界声明**：该机制用于防范意外嵌套递归调用；`--yolo` 模式拥有完整用户权限，不宣称对抗性隔离。

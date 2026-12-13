@@ -2,17 +2,17 @@
 
 # agy-run
 
-Run, resume, or live-steer bounded agent tasks (Gemini and other `agy`-hosted models) through local **Antigravity CLI (`agy`)** over `agy acp`. Pure Python 3.9+ standard library with zero third-party dependencies.
+Run, resume, live-steer, or cancel bounded agent tasks (Gemini and other `agy`-hosted models) through local **Antigravity CLI (`agy`)** over `agy acp`. Pure Python 3.9+ standard library with zero third-party dependencies.
 
 ## What It Does
 
 - **Foreground-blocking convergence**: Drives `agy acp` in its own process group, publishes `AGY_SESSION_ID=<uuid>` as soon as the session starts, automatically waits for >10s background `run_command` wakeup rounds to converge, and emits structured `AGY_RUN_META={...}` on exit.
-- **Resume and live steering**: Supports `--resume <uuid-or-file>` for follow-up turns and `--steer <uuid-or-file>` over a local Unix domain socket to redirect an active turn without killing the process.
+- **Resume, live steering, and graceful cancellation**: Supports `--resume <uuid-or-file>` for follow-up turns, `--steer <uuid-or-file>` over a local Unix domain socket to redirect an active turn without killing the process, and `--cancel <uuid-or-file>` to gracefully stop an active run out-of-band (exiting `143` once cleanup is confirmed, preserving `-o` and initial session metadata for `--resume`).
 - **Three-tier sandbox enforcement**:
   - `read-only` (default): read-only tools + `--sandbox` commands + zero-write state/output path isolation precheck (override state root via `AGY_RUN_STATE_DIR` if `-C` contains the default state directory) + pre/post zero-change workspace snapshot and `BypassSandbox` checks.
   - `--write` (`workspace-write`): workspace edits + `--sandbox` commands + post-run outside-workspace write and `BypassSandbox` checks.
   - `--yolo` (`danger-full-access`): full tools (including `generate_image`) without terminal sandboxing, while still blocking nested cross-runner invocations (`CLAUDE_RUN_ACTIVE` / `CODEX_RUN_ACTIVE` / `AGY_RUN_ACTIVE`), `claude`, and `codex` calls.
-- **Headless safety guardrails**: Immediately denies interactive permission requests, aborts on `IsDaemon: true` commands, disables built-in subagents/MCP tools, blocks nested delegated runs (only valid standalone `--list-models`, `--install-agents`, and `--write-agent-files` are exempt), strips `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` so runs stay on subscription auth, redacts common secrets from output/errors, and returns standard exit codes (`0` ok, `1` error, `2` usage, `124` timeout, `130` `SIGINT`, `143` `SIGTERM`).
+- **Headless safety guardrails**: Immediately denies interactive permission requests, aborts on `IsDaemon: true` commands, disables built-in subagents/MCP tools, blocks nested delegated runs (only valid standalone `--list-models`, `--install-agents`, and `--write-agent-files` are exempt), strips `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` so runs stay on subscription auth, redacts common secrets from output/errors, and returns standard exit codes (`0` ok, `1` error, `2` usage, `3` `--cancel` no active run, `124` timeout, `130` `SIGINT`, `143` `SIGTERM` / cancelled).
 
 ## Prerequisites & Platform Support
 
@@ -21,7 +21,7 @@ Run, resume, or live-steer bounded agent tasks (Gemini and other `agy`-hosted mo
   - Binary discovery order: `AGY_BIN` → `PATH` → `~/.local/bin/agy` → `/usr/local/bin/agy` → `/opt/homebrew/bin/agy`.
   - Proxy bridging: if `HTTP_PROXY` / `HTTPS_PROXY` are unset while `ALL_PROXY` / `all_proxy` is set, `agy-run` bridges `ALL_PROXY` to `HTTP_PROXY` and `HTTPS_PROXY` (avoiding Go `net/http` ignoring `ALL_PROXY` on WSL2).
 - **Sandbox verification scope**:
-  - The POSIX runner itself (ACP loop, `--list-models`, `--install-agents`, `--resume`, `--steer`, background drain, workspace snapshot, outside-write check, `BypassSandbox` inspection, and anti-recursion guards) works across macOS, Linux, and WSL2.
+  - The POSIX runner itself (ACP loop, `--list-models`, `--install-agents`, `--resume`, `--steer`, `--cancel`, background drain, workspace snapshot, outside-write check, `BypassSandbox` inspection, and anti-recursion guards) works across macOS, Linux, and WSL2.
   - Terminal `--sandbox` OS-level isolation (`read-only` and `--write`) has been **empirically verified on macOS Seatbelt**. On Linux and WSL2, OS-level terminal isolation depends on the host `agy` build's `--sandbox` implementation; `agy-run`'s own snapshot, outside-write, `BypassSandbox`, and anti-recursion checks still run on all POSIX hosts.
 
 ## Installation
@@ -73,11 +73,12 @@ python3 <skill-dir>/scripts/agy_run.py -m <model> --no-rules -C /path/to/media "
 python3 <skill-dir>/scripts/agy_run.py -m <model> --no-rules --yolo -C /path/to/out "Generate a minimalist icon and save to icon.png."
 ```
 
-Resume a completed session or live-steer an active one:
+Resume a completed session, live-steer an active one, or cancel an active run:
 
 ```bash
 python3 <skill-dir>/scripts/agy_run.py --resume /tmp/agy-demo.sid "Now check the token refresh path."
 python3 <skill-dir>/scripts/agy_run.py --steer /tmp/agy-demo.sid "Focus only on server-side middleware."
+python3 <skill-dir>/scripts/agy_run.py --cancel /tmp/agy-demo.sid
 ```
 
 ## Conditional Features

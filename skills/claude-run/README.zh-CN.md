@@ -2,17 +2,17 @@
 
 # claude-run
 
-跨 Agent 的 Claude Code 执行器与 Skill，通过双向 `stream-json` 协议驱动本地 `claude -p` 执行有界任务，支持三档沙箱隔离、会话续跑（`--resume`）、运行中实时纠偏（`--steer`）、后台任务排空、声明式外置 profile 以及 `--list-models` 模型查询。纯 Python 3.9+ 标准库实现，零第三方依赖。
+跨 Agent 的 Claude Code 执行器与 Skill，通过双向 `stream-json` 协议驱动本地 `claude -p` 执行有界任务，支持三档沙箱隔离、会话续跑（`--resume`）、运行中实时纠偏（`--steer`）、优雅取消（`--cancel`）、后台任务排空、声明式外置 profile 以及 `--list-models` 模型查询。纯 Python 3.9+ 标准库实现，零第三方依赖。
 
 ## 核心特性
 
-- **单进程前台收敛与后台排空**：以独立进程组运行 `claude -p`，会话就绪即输出 `CLAUDE_SESSION_ID=<uuid>`，自动等待后台 Bash 或后台子代理的自动唤醒收尾轮完全收敛后退出，并在启动/`--resume` 退出时于 `stderr` 末行输出结构化 `CLAUDE_RUN_META={...}`（启动/`--resume` 默认 `--timeout` 为 `3600`s，`--list-models` 默认 `45`s，`--steer` 客户端等待上限 `15`s，后两者不输出会话 META）。
+- **单进程前台收敛与后台排空**：以独立进程组运行 `claude -p`，会话就绪即输出 `CLAUDE_SESSION_ID=<uuid>`，自动等待后台 Bash 或后台子代理的自动唤醒收尾轮完全收敛后退出，并在启动/`--resume` 退出时于 `stderr` 末行输出结构化 `CLAUDE_RUN_META={...}`（启动/`--resume` 默认 `--timeout` 为 `3600`s，`--list-models` 默认 `45`s，`--steer` 与 `--cancel` 客户端默认等待 `15`s，后三者不输出会话 META）。
 - **完整保留 Agent 环境**：绝不传入 `--bare` 或 `--restricted`，沿用 Claude Code 原生的规则、Skill、Hook 与会话加载行为。
 - **三档沙箱与目录边界**：
   - `read-only`（默认）：`dontAsk` + 摘除 8 个写/工作树/调度工具 + 无写入路径隔离预检 + 覆盖 `-C` 与全部 `--add-dir` 的跑前/跑后零改动快照核查。
   - `--write`（`workspace-write`）：`acceptEdits`（管控 `-C` 与 `--add-dir` 内的内置文件编辑）+ 强制 fail-closed 系统沙箱（`failIfUnavailable: true`，默认阻断出站网络），主要约束 Bash 及其子进程。Hooks、MCP 与内置 `WebFetch` 位于 Bash 系统沙箱之外，且默认信任已加载的宿主/项目配置未放宽沙箱或权限边界。
   - `--yolo`（`danger-full-access`）：`bypassPermissions` + 显式关闭沙箱（`sandbox.enabled: false`），同时保留非交互模式、互斥锁、防递归、超时进程组回收与密钥脱敏。
-- **会话续跑与实时纠偏**：每个会话通过独占 `flock` 保护并发安全，支持 `--resume`（省略 `--profile` 自动继承原 profile，显式切换不同 profile 报 `resume_profile_mismatch`，并锁定 `cwd` 与 `profile_fingerprint`）与基于 Unix Domain Socket 的运行中 `--steer`。默认普通 `--steer` 会立即向运行中的会话队列投递纠偏消息而不中断当前工具调用（客户端收到接收确认不代表 Claude 已完成处理）；仅在极少数长耗时工具卡死或明显跑偏确需立刻中止的场景下才使用 `--steer --interrupt`（已落盘的副作用无法回滚）。
+- **会话续跑、实时纠偏与优雅取消**：每个会话通过独占 `flock` 保护并发安全，支持 `--resume`（省略 `--profile` 自动继承原 profile，显式切换不同 profile 报 `resume_profile_mismatch`，并锁定 `cwd` 与 `profile_fingerprint`）与基于并发 Unix Domain Socket 的运行中 `--steer` 和 `--cancel`。默认普通 `--steer` 会立即向运行中的会话队列投递纠偏消息而不中断当前工具调用（客户端收到接收确认不代表 Claude 已完成处理）；仅在极少数长耗时工具卡死或明显跑偏确需立刻中止的场景下才使用 `--steer --interrupt`（已落盘的副作用无法回滚）。`--cancel` 用于带外优雅中止活跃运行（客户端受理退出 `0`、无活跃运行退出 `3`；被取消主进程确认进程组清理后退出 `143`，保留 `-o` 与初始会话元数据供后续 `--resume`，且 `read-only` 模式下仍执行跑后只读快照核查）。
 - **OAuth 隔离、外置 Profile 与核心护栏**：官方模式下剥离冲突的 `ANTHROPIC_*` / `CLAUDE_CODE_USE_*` / `CLAUDE_CODE_OAUTH_*` 环境变量并预检 `settings.json`，绝不开启 Fast 模式，当 `CLAUDE_RUN_ACTIVE`、`CODEX_RUN_ACTIVE` 或 `AGY_RUN_ACTIVE` 任一标记生效时拒绝嵌套调用（仅合法独立 `--list-models` 豁免）并向子进程注入 `CLAUDE_RUN_ACTIVE=1`，并对输出与元数据中的敏感凭据做脱敏处理。Effort 优先级依次为：显式 `-e` > `--resume` 保存值 > profile `default_effort` > `medium`（始终显式传参以覆盖本机设置）。
 
 ## 环境要求与平台支持
@@ -79,6 +79,9 @@ python3 skills/claude-run/scripts/claude_run.py \
 # 硬打断转向（仅在长耗时工具卡死或明显跑偏确需立刻中止时使用）
 python3 skills/claude-run/scripts/claude_run.py \
   --steer /tmp/claude-demo.sid --interrupt "中止全量构建，改为只跑 test_auth.py。"
+
+# 优雅取消活跃运行（受理退出 0，无活跃运行退出 3）
+python3 skills/claude-run/scripts/claude_run.py --cancel /tmp/claude-demo.sid
 ```
 
 ## 外置 Profile 配置（`--profile`）

@@ -86,9 +86,10 @@ AGY_FALLBACK_DIRS = (Path("/usr/local/bin"), Path("/opt/homebrew/bin"))
 class AgyError(Exception):
     """A user-facing failure; ``kind`` selects the process exit code."""
 
-    def __init__(self, message, kind="error"):
+    def __init__(self, message, kind="error", payload=None):
         super().__init__(message)
         self.kind = kind
+        self.payload = payload
 
 
 class Cancelled(BaseException):
@@ -321,6 +322,10 @@ def agy_env(extra=None, environment=None, startup_cwd=None):
     return env
 
 
+SID_WAIT_CAP_SECONDS = 3.0
+SID_WAIT_POLL_SECONDS = 0.1
+
+
 def validate_session_id(value):
     try:
         return str(uuid.UUID(str(value).strip()))
@@ -328,25 +333,73 @@ def validate_session_id(value):
         raise AgyError(f"invalid session UUID: {value!r}") from exc
 
 
-def resolve_session_id_arg(value, environment=None, startup_cwd=None):
+def _read_session_id_path(path, candidate_display):
+    if path.is_dir():
+        raise AgyError(f"session ID path is a directory, not a file: {candidate_display}")
+    if not path.is_file():
+        raise AgyError(f"session ID path is not a regular file: {candidate_display}")
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as exc:
+        raise AgyError(f"failed to read session ID file {fs_to_utf8_text(path)}: {exc}") from exc
+    if not content:
+        raise AgyError(f"session ID file {candidate_display} is empty (expected a valid session UUID)")
+    try:
+        return str(uuid.UUID(content))
+    except ValueError as exc:
+        raise AgyError(
+            f"session ID file {candidate_display} does not contain a valid session UUID"
+        ) from exc
+
+
+def resolve_session_id_arg(
+    value,
+    environment=None,
+    startup_cwd=None,
+    wait_timeout=0.0,
+    missing_kind="error",
+):
     candidate = str(value or "").strip()
     if not candidate:
-        raise AgyError("invalid session UUID: ''")
-    try:
-        return str(uuid.UUID(candidate))
-    except ValueError:
-        pass
+        raise AgyError("invalid session UUID or path: ''")
+    if "/" not in candidate and "\\" not in candidate:
+        try:
+            return str(uuid.UUID(candidate))
+        except ValueError:
+            pass
+
     expanded = expand_path_with_env(candidate, environment=environment, base_dir=startup_cwd)
     path = Path(expanded)
-    if path.is_dir():
-        raise AgyError(f"session ID path is a directory, not a file: {fs_to_utf8_text(candidate)}")
-    if path.is_file():
-        try:
-            content = path.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError as exc:
-            raise AgyError(f"failed to read session ID file {fs_to_utf8_text(path)}: {exc}") from exc
-        return validate_session_id(content)
-    return validate_session_id(candidate)
+    cand_disp = fs_to_utf8_text(candidate)
+    looks_like_path = (
+        os.path.lexists(expanded)
+        or "/" in candidate
+        or "\\" in candidate
+        or candidate.startswith("~")
+        or candidate.startswith(".")
+        or candidate.lower().endswith(".sid")
+    )
+    if not looks_like_path:
+        raise AgyError(f"invalid session UUID or path: {cand_disp!r}")
+
+    if os.path.lexists(expanded):
+        return _read_session_id_path(path, cand_disp)
+
+    wait_sec = float(wait_timeout or 0.0)
+    if math.isfinite(wait_sec) and wait_sec > 0.0:
+        deadline = time.monotonic() + min(SID_WAIT_CAP_SECONDS, wait_sec)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            time.sleep(min(SID_WAIT_POLL_SECONDS, rem))
+            if os.path.lexists(expanded):
+                return _read_session_id_path(path, cand_disp)
+
+    raise AgyError(
+        f"session ID file not ready or no active session found at {cand_disp}",
+        kind=missing_kind,
+    )
 
 
 def atomic_write(path, text):
@@ -423,27 +476,33 @@ def group_alive(pgid):
         return True
 
 
-def _close_proc_pipes(proc):
+def _close_proc_pipes(proc, skip_streams=()):
+    skip_ids = {id(s) for s in skip_streams if s is not None}
     for stream in (proc.stdin, proc.stdout, proc.stderr):
-        if stream is not None:
+        if stream is not None and id(stream) not in skip_ids:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError):
                 pass
 
 
-def stop_group(proc, grace=STOP_GRACE):
-    """SIGINT first, then SIGTERM, then SIGKILL across the child session group."""
+def stop_group(proc, grace=STOP_GRACE, pgid=None, raise_on_failure=True, close_pipes=True):
+    """SIGINT first, then SIGTERM, then SIGKILL across the child session group.
+
+    Returns True when the child and its process group have exited, False otherwise
+    (when ``raise_on_failure=False``).
+    """
     if proc is None:
-        return
+        return True
     try:
-        try:
-            pgid = os.getpgid(proc.pid)
-        except (ProcessLookupError, PermissionError):
-            pgid = proc.pid
+        if pgid is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+            except (ProcessLookupError, PermissionError):
+                pgid = proc.pid
         for sig, wait in ((signal.SIGINT, grace), (signal.SIGTERM, 3.0), (signal.SIGKILL, 5.0)):
             if proc.poll() is not None and not group_alive(pgid):
-                return
+                return True
             try:
                 os.killpg(pgid, sig)
             except (ProcessLookupError, PermissionError):
@@ -451,21 +510,24 @@ def stop_group(proc, grace=STOP_GRACE):
             deadline = time.monotonic() + wait
             while time.monotonic() < deadline:
                 if proc.poll() is not None and not group_alive(pgid):
-                    return
+                    return True
                 time.sleep(0.05)
         try:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
             pass
-        if group_alive(pgid):
+        cleaned = proc.poll() is not None and not group_alive(pgid)
+        if not cleaned and raise_on_failure:
             raise AgyError(f"could not stop agy process group {pgid}")
+        return cleaned
     finally:
         try:
             if proc.poll() is not None:
                 proc.wait(timeout=0.1)
         except Exception:
             pass
-        _close_proc_pipes(proc)
+        if close_pipes:
+            _close_proc_pipes(proc)
 
 
 class signals_ignored:
@@ -715,6 +777,7 @@ class SteerServer:
         self._server = None
         self._thread = None
         self._closed = False
+        self._conn_sem = threading.Semaphore(16)
 
     def _bind_candidate(self, sock_path):
         sp = str(sock_path)
@@ -738,7 +801,7 @@ class SteerServer:
                 os.chmod(sp, 0o600)
             except OSError:
                 pass
-            srv.listen(4)
+            srv.listen(8)
             srv.settimeout(0.2)
             return srv
         except Exception:
@@ -822,30 +885,81 @@ class SteerServer:
         while not self._closed and self._server is not None:
             try:
                 conn, _ = self._server.accept()
-            except socket.timeout:
+            except (socket.timeout, TimeoutError):
                 continue
             except OSError:
                 break
+            if self._closed or not self._conn_sem.acquire(blocking=False):
+                try:
+                    if not self._closed:
+                        conn.sendall(
+                            (
+                                json.dumps(
+                                    {
+                                        "ok": False,
+                                        "error": "too many concurrent steer/cancel connections",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                if self._closed:
+                    break
+                continue
+            worker = threading.Thread(
+                target=self._handle_conn,
+                args=(conn,),
+                name="agy-steer-conn",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except Exception:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _handle_conn(self, conn):
+        try:
             with conn:
                 try:
                     conn.settimeout(5.0)
                     raw = b""
-                    while len(raw) < 1024 * 1024:
+                    too_large = False
+                    while True:
                         chunk = conn.recv(65536)
                         if not chunk:
                             break
                         raw += chunk
                         if b"\n" in raw:
                             break
-                    req = json.loads(raw.decode("utf-8", errors="replace").strip())
-                    resp = self.handler(req)
+                        if len(raw) >= 1024 * 1024:
+                            too_large = True
+                            break
+                    if too_large:
+                        resp = {"ok": False, "error": "request exceeds 1 MiB limit"}
+                    else:
+                        req = json.loads(raw.decode("utf-8", errors="replace").strip())
+                        resp = self.handler(req)
                 except Exception as exc:
                     resp = {"ok": False, "error": str(exc)}
                 safe_resp = sanitize_json_value(resp, self.secrets)
                 try:
+                    conn.settimeout(5.0)
                     conn.sendall((json.dumps(safe_resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 except OSError:
                     pass
+        finally:
+            self._conn_sem.release()
 
     def close(self):
         self._closed = True
@@ -876,14 +990,7 @@ class SteerServer:
             self._lock_fd = None
 
 
-def steer_active_session(state_dir, session_id, message, timeout=10.0):
-    """Deliver a live steer message to a running agy_run.py process."""
-    session_id = validate_session_id(session_id)
-    if not message or not message.strip():
-        raise AgyError("steer message cannot be empty")
-    timeout_val = float(timeout)
-    if not math.isfinite(timeout_val) or timeout_val <= 0:
-        raise AgyError("steer timeout must be a finite positive number", kind="usage")
+def _resolve_active_socket(state_dir, session_id, missing_kind="error", not_found_message=None):
     state_dir = Path(state_dir)
     meta_file = state_dir / "active" / f"{session_id}.json"
 
@@ -922,18 +1029,27 @@ def steer_active_session(state_dir, session_id, message, timeout=10.0):
         if ep not in ordered_cands:
             ordered_cands.append(ep)
 
-    sock_file = None
     for cand in ordered_cands:
         if os.path.lexists(str(cand)):
             _validate_socket_endpoint(cand)
-            sock_file = cand
-            break
+            return cand
 
-    if sock_file is None:
-        raise AgyError(
-            f"no active agy-run turn found for session {session_id} (socket not present); "
-            "use --resume instead"
-        )
+    msg = not_found_message or (
+        f"no active agy-run turn found for session {session_id} (socket not present); "
+        "use --resume instead"
+    )
+    raise AgyError(msg, kind=missing_kind)
+
+
+def steer_active_session(state_dir, session_id, message, timeout=10.0):
+    """Deliver a live steer message to a running agy_run.py process."""
+    session_id = validate_session_id(session_id)
+    if not message or not message.strip():
+        raise AgyError("steer message cannot be empty")
+    timeout_val = float(timeout)
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise AgyError("steer timeout must be a finite positive number", kind="usage")
+    sock_file = _resolve_active_socket(state_dir, session_id, missing_kind="error")
     deadline = time.monotonic() + timeout_val
     sent = False
     try:
@@ -1018,6 +1134,124 @@ def steer_active_session(state_dir, session_id, message, timeout=10.0):
             else "error"
         )
         raise AgyError(f"steer rejected for session {session_id}: {err or 'unknown error'}", kind=kind)
+    return resp
+
+
+def cancel_active_session(state_dir, session_id, timeout=15.0):
+    """Request cancellation of a running agy_run.py process over its control socket."""
+    session_id = validate_session_id(session_id)
+    timeout_val = float(timeout)
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise AgyError("cancel timeout must be a finite positive number", kind="usage")
+    sock_file = _resolve_active_socket(
+        state_dir,
+        session_id,
+        missing_kind="not_running",
+        not_found_message=f"no active agy-run turn found for session {session_id} (socket not present)",
+    )
+    deadline = time.monotonic() + timeout_val
+    sent = False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out before connecting to active turn socket")
+            sock.settimeout(rem)
+            sock.connect(str(sock_file))
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise socket.timeout("timed out before sending cancel request")
+            margin = min(0.5, rem * 0.35) if rem > 0.04 else rem * 0.5
+            server_budget = max(0.005, rem - margin)
+            deadline_epoch = time.time() + server_budget
+            payload = (
+                json.dumps(
+                    {
+                        "action": "cancel",
+                        "timeout": round(server_budget, 4),
+                        "deadline_epoch": deadline_epoch,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            sock.settimeout(rem)
+            sock.sendall(payload.encode("utf-8"))
+            sent = True
+            raw = b""
+            while len(raw) < 1024 * 1024:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("timed out waiting for cancel response")
+                sock.settimeout(rem)
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if b"\n" in raw:
+                    break
+    except socket.timeout as exc:
+        if sent:
+            raise AgyError(
+                f"timed out waiting for cancel response from session {session_id} after {timeout_val:g}s "
+                "(request was sent; cancellation outcome is unknown — check runner process)",
+                kind="error",
+            ) from exc
+        raise AgyError(
+            f"timed out connecting to active turn socket for session {session_id} after {timeout_val:g}s "
+            "(cancel was not sent; safe to retry)",
+            kind="timeout",
+        ) from exc
+    except OSError as exc:
+        if sent:
+            raise AgyError(
+                f"lost connection waiting for cancel response from session {session_id}: {exc} "
+                "(request was sent; cancellation outcome is unknown — check runner process)"
+            ) from exc
+        if exc.errno in (errno.ENOENT, errno.ECONNREFUSED):
+            raise AgyError(
+                f"no active agy-run turn found for session {session_id} (socket not accepting connections: {exc})",
+                kind="not_running",
+            ) from exc
+        raise AgyError(
+            f"failed to connect to active turn socket for session {session_id}: {exc}"
+        ) from exc
+    if not raw.strip():
+        raise AgyError(
+            f"empty response from active turn socket for session {session_id} "
+            "(request was sent; cancellation outcome is unknown)"
+        )
+    try:
+        resp = json.loads(raw.decode("utf-8", errors="replace").strip())
+    except ValueError as exc:
+        raise AgyError(
+            f"invalid response from active turn socket for session {session_id}: {exc}"
+        ) from exc
+    if not isinstance(resp, dict):
+        raise AgyError(f"invalid response from active turn socket for session {session_id}: expected JSON object")
+    if not resp.get("ok"):
+        state = resp.get("state")
+        err = str(resp.get("error") or "")
+        if state == "already_finishing":
+            out_payload = dict(resp)
+            out_payload.setdefault("ok", False)
+            out_payload.setdefault("action", "cancel")
+            out_payload.setdefault("state", "already_finishing")
+            out_payload.setdefault("session_id", session_id)
+            out_payload.setdefault("error", err or "turn already finishing or finished")
+            raise AgyError(
+                f"session {session_id} is already finishing or finished: "
+                f"{err or 'turn already finishing or finished'}",
+                kind="not_running",
+                payload=out_payload,
+            )
+        err_lower = err.lower()
+        if "invalid steer request action" in err_lower or "unknown action" in err_lower:
+            raise AgyError("target runner is an older version that does not support --cancel")
+        raise AgyError(f"cancel rejected for session {session_id}: {err or 'unknown error'}")
+    state = resp.get("state")
+    if state not in ("cancelling", "already_cancelling"):
+        raise AgyError(f"unexpected cancel response state for session {session_id}: {state!r}")
     return resp
 
 
@@ -1467,12 +1701,86 @@ def run_acp_turn(
 
     event_q = queue.Queue()
     early_steers = []
+    pending_steers = []
+    pending_steers_lock = threading.Lock()
+    state_lock = threading.Lock()
+    turn_phase = "running"  # running -> cancelling -> cancelled | running -> finishing -> completed/failed
+    cancel_reason = None
+    cancel_requested = threading.Event()
     loop_closed = threading.Event()
+
     proc = None
+    proc_pgid = None
+    reader_entries = []
     steer_server = None
     watchdog = None
     watchdog_fired = threading.Event()
+    watchdog_won = False
     next_rpc_id = 10
+
+    session_id = resume_session_id
+    effective_model = model
+    effective_effort = effort
+    turn_usage = {}
+    tools_by_id = {}
+    tool_order = []
+    wakeup_tool_calls = []
+    drained_bg_tasks = set()
+
+    cleanup_lock = threading.Lock()
+    cleanup_started = False
+    cleanup_done_ev = threading.Event()
+    cleanup_ok = True
+    cleanup_error = None
+
+    def _run_cleanup(grace=STOP_GRACE):
+        nonlocal cleanup_ok, cleanup_error
+        try:
+            if proc is not None:
+                ok = stop_group(
+                    proc,
+                    grace=grace,
+                    pgid=proc_pgid,
+                    raise_on_failure=False,
+                    close_pipes=False,
+                )
+                cleanup_ok = bool(ok)
+                if not ok:
+                    cleanup_error = f"could not stop agy process group {proc_pgid}"
+            else:
+                cleanup_ok = True
+        except Exception as exc:
+            cleanup_ok = False
+            cleanup_error = str(exc)
+        finally:
+            cleanup_done_ev.set()
+
+    def trigger_cleanup_async(grace=STOP_GRACE):
+        nonlocal cleanup_started
+        with cleanup_lock:
+            if cleanup_started:
+                return
+            cleanup_started = True
+        t = threading.Thread(
+            target=_run_cleanup,
+            args=(grace,),
+            name="agy-pg-cleanup",
+            daemon=True,
+        )
+        t.start()
+
+    def ensure_cleaned_up(grace=STOP_GRACE):
+        nonlocal cleanup_started
+        should_run_here = False
+        with cleanup_lock:
+            if not cleanup_started:
+                cleanup_started = True
+                should_run_here = True
+        if should_run_here:
+            _run_cleanup(grace=grace)
+        else:
+            cleanup_done_ev.wait()
+        return cleanup_ok, cleanup_error
 
     def send_rpc(payload):
         if proc is None or proc.stdin is None:
@@ -1480,43 +1788,109 @@ def run_acp_turn(
         try:
             proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             proc.stdin.flush()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise AgyError(f"failed to write to agy acp stdin: {exc}") from exc
 
-    def drain_pending_steers():
-        finished_resp = {
+    def drain_pending_steers(error_msg="turn already finished; use --resume instead"):
+        rejected_resp = {
             "ok": False,
             "cancelled": True,
             "delivery_state": "not_sent",
-            "error": "turn already finished; use --resume instead",
+            "error": error_msg,
         }
-        for sreq in early_steers:
+        with pending_steers_lock:
+            reqs = list(pending_steers)
+            pending_steers.clear()
+        for sreq in reqs:
             if sreq.try_claim():
-                sreq.reply(finished_resp)
-        early_steers.clear()
-        while True:
-            try:
-                ev = event_q.get_nowait()
-            except queue.Empty:
-                break
-            if ev[0] == "steer":
-                sreq = ev[1]
-                if sreq.try_claim():
-                    sreq.reply(finished_resp)
+                sreq.reply(rejected_resp)
+
+    def finish_cancelled():
+        nonlocal turn_phase
+        drain_pending_steers("session cancelling")
+        if watchdog is not None:
+            watchdog.cancel()
+        with signals_ignored():
+            cleanup_ok_val, cleanup_err_val = ensure_cleaned_up()
+        with state_lock:
+            turn_phase = "cancelled"
+        return {
+            "status": "cancelled",
+            "reason": cancel_reason or "cancelled_by_request",
+            "cleanup_complete": bool(cleanup_ok_val),
+            "cleanup_error": cleanup_err_val,
+            "response": "",
+            "session_id": session_id,
+            "model": effective_model,
+            "effort": effective_effort,
+            "turn_usage": turn_usage,
+            "tool_calls": [tools_by_id[tid] for tid in tool_order] + wakeup_tool_calls,
+            "bg_tasks_drained": len(drained_bg_tasks),
+            "seconds": round(time.monotonic() - started, 1),
+        }
 
     def on_socket_request(req):
-        if not isinstance(req, dict) or req.get("action") != "steer":
+        nonlocal turn_phase, cancel_reason
+        if not isinstance(req, dict):
+            return {"ok": False, "cancelled": True, "delivery_state": "not_sent", "error": "invalid steer request action"}
+        action = req.get("action")
+        if action == "cancel":
+            with state_lock:
+                if turn_phase == "running":
+                    turn_phase = "cancelling"
+                    cancel_reason = "cancelled_by_request"
+                    cancel_requested.set()
+                    loop_closed.set()
+                    resp = {
+                        "ok": True,
+                        "action": "cancel",
+                        "state": "cancelling",
+                        "session_id": session_id,
+                    }
+                    should_trigger = True
+                elif turn_phase in ("cancelling", "cancelled"):
+                    resp = {
+                        "ok": True,
+                        "action": "cancel",
+                        "state": "already_cancelling",
+                        "session_id": session_id,
+                    }
+                    should_trigger = False
+                else:
+                    resp = {
+                        "ok": False,
+                        "action": "cancel",
+                        "state": "already_finishing",
+                        "session_id": session_id,
+                        "error": "turn already finishing or finished",
+                    }
+                    should_trigger = False
+            if should_trigger:
+                event_q.put(("cancel", "cancelled_by_request"))
+                drain_pending_steers("session cancelling")
+                trigger_cleanup_async()
+            return resp
+
+        if action != "steer":
             return {"ok": False, "cancelled": True, "delivery_state": "not_sent", "error": "invalid steer request action"}
         raw_text = req.get("text")
         if not isinstance(raw_text, str) or not raw_text.strip():
             return {"ok": False, "cancelled": True, "delivery_state": "not_sent", "error": "empty steer message"}
-        if loop_closed.is_set():
-            return {
-                "ok": False,
-                "cancelled": True,
-                "delivery_state": "not_sent",
-                "error": "turn already finished; use --resume instead",
-            }
+        with state_lock:
+            if turn_phase in ("cancelling", "cancelled"):
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "delivery_state": "not_sent",
+                    "error": "session cancelling",
+                }
+            if turn_phase != "running" or loop_closed.is_set():
+                return {
+                    "ok": False,
+                    "cancelled": True,
+                    "delivery_state": "not_sent",
+                    "error": "turn already finished; use --resume instead",
+                }
         raw_deadline = req.get("deadline_epoch")
         raw_timeout = req.get("timeout")
         has_deadline = (
@@ -1552,8 +1926,20 @@ def run_acp_turn(
         claim_wait = max(0.0, server_budget - grace)
         wait_until = time.monotonic() + claim_wait
         sreq = SteerRequest(raw_text.strip(), deadline=wait_until)
+        with pending_steers_lock:
+            pending_steers.append(sreq)
         event_q.put(("steer", sreq))
-        if loop_closed.is_set() and sreq.try_claim():
+        with state_lock:
+            phase_now = turn_phase
+            closed_now = loop_closed.is_set()
+        if phase_now in ("cancelling", "cancelled") and sreq.try_claim():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "delivery_state": "not_sent",
+                "error": "session cancelling",
+            }
+        if (phase_now != "running" or closed_now) and sreq.try_claim():
             return {
                 "ok": False,
                 "cancelled": True,
@@ -1588,13 +1974,18 @@ def run_acp_turn(
                 }
 
     def on_watchdog():
-        watchdog_fired.set()
-        if proc is not None:
-            try:
-                stop_group(proc)
-            except Exception:
-                pass
-        event_q.put(("timeout", ""))
+        nonlocal turn_phase, watchdog_won
+        should_trigger = False
+        with state_lock:
+            watchdog_fired.set()
+            if turn_phase == "running":
+                turn_phase = "failed"
+                watchdog_won = True
+                loop_closed.set()
+                should_trigger = True
+        if should_trigger:
+            trigger_cleanup_async()
+            event_q.put(("timeout", ""))
 
     held = signals_held()
     try:
@@ -1613,6 +2004,7 @@ def run_acp_turn(
                     errors="replace",
                     bufsize=1,
                 )
+                proc_pgid = proc.pid
             except FileNotFoundError:
                 pass
         held.release()
@@ -1623,8 +2015,8 @@ def run_acp_turn(
         watchdog.daemon = True
         watchdog.start()
 
-        _start_reader(proc.stdout, "stdout", event_q)
-        _start_reader(proc.stderr, "stderr", event_q)
+        reader_entries.append((proc.stdout, _start_reader(proc.stdout, "stdout", event_q)))
+        reader_entries.append((proc.stderr, _start_reader(proc.stderr, "stderr", event_q)))
 
         stderr_lines = []
 
@@ -1782,24 +2174,22 @@ def run_acp_turn(
         if on_session_ready is not None:
             on_session_ready(session_id, effective_model, effective_effort)
 
+        if cancel_requested.is_set():
+            return finish_cancelled()
+
         # 5. Send initial prompt and run main event + background-drain loop
         transcript_start = count_complete_lines(brain_transcript_path(session_id, environment))
 
         in_flight_prompts = []
         superseded_prompts = set()
         current_chunks = []
-        tools_by_id = {}
-        tool_order = []
         denied_calls = []
-        turn_usage = {}
         queued_steers = []
         waiting_bg_drain = False
         bg_grace_until = 0.0
         untracked_in_prog_cmds = []
         bg_announced = set()
-        drained_bg_tasks = set()
         final_wakeup_text = None
-        wakeup_tool_calls = []
         stdout_eof = False
 
         def mark_in_progress_commands_drained():
@@ -1972,12 +2362,16 @@ def run_acp_turn(
 
         done = False
         for buffered in buffered_stdout:
+            if cancel_requested.is_set():
+                break
             if handle_acp_message(buffered):
                 done = True
                 break
         buffered_stdout.clear()
 
         while not done:
+            if cancel_requested.is_set():
+                break
             if watchdog_fired.is_set() or time.monotonic() >= deadline:
                 raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout")
 
@@ -1993,7 +2387,8 @@ def run_acp_turn(
                     )
                 if drain_state["converged"]:
                     # Brief settle re-check to ensure transcript flush is complete
-                    time.sleep(0.1)
+                    if cancel_requested.wait(0.1):
+                        break
                     drain_state = inspect_transcript_drain(session_id, transcript_start, environment)
                     if drain_state["converged"]:
                         waiting_bg_drain = False
@@ -2023,6 +2418,8 @@ def run_acp_turn(
             try:
                 item = event_q.get(timeout=0.1)
             except queue.Empty:
+                if cancel_requested.is_set():
+                    break
                 if stdout_eof and proc.poll() is not None:
                     detail = "".join(stderr_lines).strip()
                     raise AgyError(
@@ -2032,6 +2429,8 @@ def run_acp_turn(
                 continue
 
             tag = item[0]
+            if tag == "cancel" or cancel_requested.is_set():
+                break
             if tag == "timeout":
                 raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout")
             if tag == "stderr":
@@ -2046,6 +2445,14 @@ def run_acp_turn(
                 sreq = item[1]
                 if not sreq.try_claim():
                     continue
+                if cancel_requested.is_set():
+                    sreq.reply({
+                        "ok": False,
+                        "cancelled": True,
+                        "delivery_state": "not_sent",
+                        "error": "session cancelling",
+                    })
+                    break
                 steer_text = sreq.text
                 if not steer_text:
                     sreq.reply({"ok": False, "error": "empty steer message"})
@@ -2057,6 +2464,14 @@ def run_acp_turn(
                     try:
                         new_pid = send_prompt_rpc("[Caller steer]\n" + steer_text)
                     except Exception as exc:
+                        if cancel_requested.is_set():
+                            sreq.reply({
+                                "ok": False,
+                                "cancelled": True,
+                                "delivery_state": "unknown",
+                                "error": "session cancelling",
+                            })
+                            break
                         sreq.reply({
                             "ok": False,
                             "cancelled": False,
@@ -2092,8 +2507,24 @@ def run_acp_turn(
                 if handle_acp_message(msg):
                     done = True
 
-        loop_closed.set()
-        drain_pending_steers()
+        # Atomic terminal transition: distinguish running -> finishing vs cancelling vs failed (e.g. watchdog)
+        with state_lock:
+            if turn_phase == "running":
+                turn_phase = "finishing"
+                loop_closed.set()
+                terminal_state = "finishing"
+            elif turn_phase in ("cancelling", "cancelled"):
+                terminal_state = "cancelling"
+            else:
+                terminal_state = "failed"
+        if terminal_state == "cancelling":
+            return finish_cancelled()
+        if terminal_state == "failed":
+            if watchdog_fired.is_set() or time.monotonic() >= deadline:
+                raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout")
+            raise AgyError("agy turn failed before completion")
+
+        drain_pending_steers("turn already finished; use --resume instead")
 
         # Clean shutdown of ACP server
         try:
@@ -2102,7 +2533,9 @@ def run_acp_turn(
         except OSError:
             pass
         with signals_ignored():
-            stop_group(proc)
+            cleanup_ok_val, cleanup_err_val = ensure_cleaned_up()
+        if not cleanup_ok_val:
+            raise AgyError(cleanup_err_val or f"could not stop agy process group {proc_pgid}")
 
         # Post-turn stream & tool validations
         all_tool_calls = [tools_by_id[tid] for tid in tool_order] + wakeup_tool_calls
@@ -2143,7 +2576,11 @@ def run_acp_turn(
             detail = "".join(stderr_lines).strip()
             raise AgyError("agy returned an empty answer" + (f": {clip(detail, 500)}" if detail else ""))
 
+        with state_lock:
+            turn_phase = "completed"
+
         return {
+            "status": "completed",
             "response": response,
             "session_id": session_id,
             "model": effective_model,
@@ -2154,26 +2591,57 @@ def run_acp_turn(
             "seconds": round(time.monotonic() - started, 1),
         }
 
-    except BaseException:
+    except BaseException as exc:
+        with state_lock:
+            won_cancel = turn_phase in ("cancelling", "cancelled")
+            won_timeout = watchdog_won or (
+                watchdog_fired.is_set() and turn_phase == "running"
+            )
+            if not won_cancel and turn_phase in ("running", "finishing"):
+                turn_phase = "failed"
+                loop_closed.set()
+        if won_cancel:
+            return finish_cancelled()
         if proc is not None:
             with signals_ignored():
-                stop_group(proc)
+                ensure_cleaned_up()
+        if (
+            won_timeout
+            and not isinstance(exc, (Cancelled, KeyboardInterrupt, SystemExit))
+            and not (isinstance(exc, AgyError) and exc.kind in ("timeout", "sigint", "sigterm"))
+        ):
+            raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout") from exc
         raise
     finally:
-        loop_closed.set()
-        drain_pending_steers()
+        with state_lock:
+            if turn_phase == "running":
+                turn_phase = "failed"
+            loop_closed.set()
+            is_cancelled_phase = turn_phase in ("cancelling", "cancelled")
+        drain_msg = (
+            "session cancelling"
+            if is_cancelled_phase
+            else "turn already finished; use --resume instead"
+        )
+        drain_pending_steers(drain_msg)
         if watchdog is not None:
             watchdog.cancel()
         try:
             if proc is not None:
                 with signals_ignored():
-                    stop_group(proc)
+                    cleaned_ok, _ = ensure_cleaned_up()
+                skip_streams = []
+                for stream, rt in reader_entries:
+                    rt.join(timeout=0.5 if cleaned_ok else 0.1)
+                    if rt.is_alive():
+                        skip_streams.append(stream)
+                _close_proc_pipes(proc, skip_streams=skip_streams)
         finally:
             try:
                 if steer_server is not None:
                     steer_server.close()
             finally:
-                drain_pending_steers()
+                drain_pending_steers(drain_msg)
                 if pre_lock_fd is not None and not caller_owns_lock:
                     release_session_lock(pre_lock_fd)
 

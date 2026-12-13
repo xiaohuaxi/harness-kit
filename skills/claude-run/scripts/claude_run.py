@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yolo", action="store_true", default=False, help="Shorthand for --sandbox danger-full-access (unsandboxed, bypassPermissions).")
     p.add_argument("--resume", default=None, help="Resume a managed session by UUID or .sid file path.")
     p.add_argument("--steer", default=None, help="Send a live mid-turn steer message to an active session (UUID or .sid file path).")
+    p.add_argument("--cancel", default=None, help="Cancel an active session by UUID or .sid file path.")
     p.add_argument("--interrupt", action="store_true", default=False, help="Requires --steer. Hard-interrupt the active turn before injecting the steer message. CAUTION: default to plain --steer; only use --interrupt when a long-running tool is stuck or clearly off-track and immediate abort is required.")
     p.add_argument("--session-id-file", default=None, help="Atomically write the session UUID to this file once the session is ready.")
     p.add_argument("--thread-id-file", dest="session_id_file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -50,6 +51,8 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
     checks = (
         (args.task is not None and args.prompt_file is not None, "positional task and --prompt-file are mutually exclusive"),
         (args.resume is not None and args.steer is not None, "--resume and --steer are mutually exclusive"),
+        (args.cancel is not None and args.resume is not None, "--cancel and --resume are mutually exclusive"),
+        (args.cancel is not None and args.steer is not None, "--cancel and --steer are mutually exclusive"),
         (int(args.sandbox is not None) + int(bool(args.write)) + int(bool(args.yolo)) >= 2, "-s/--sandbox, --write, and --yolo are mutually exclusive"),
         (args.interrupt and args.steer is None, "--interrupt can only be used together with --steer"),
         (args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0), "--timeout must be a finite positive number"),
@@ -57,7 +60,7 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         (
             args.list_models and any((
                 args.task is not None, args.prompt_file is not None, args.model is not None, args.effort is not None,
-                args.resume is not None, args.steer is not None, args.interrupt, args.max_turns is not None,
+                args.resume is not None, args.steer is not None, args.cancel is not None, args.interrupt, args.max_turns is not None,
                 args.sandbox is not None, args.write, args.yolo, args.cwd is not None,
                 bool(args.add_dir), args.output is not None, args.session_id_file is not None,
             )),
@@ -68,8 +71,19 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
                 args.model is not None, args.effort is not None, args.cwd is not None, bool(args.add_dir),
                 args.sandbox is not None, args.write, args.yolo, args.profile is not None,
                 args.max_turns is not None, args.session_id_file is not None, args.output is not None, args.list_models,
+                args.cancel is not None,
             )),
             "--steer cannot be combined with session configuration options (-m, -e, -C, --add-dir, -s/--write/--yolo, --profile, --max-turns, --session-id-file, -o)",
+        ),
+        (
+            args.cancel is not None and any((
+                args.task is not None, args.prompt_file is not None,
+                args.model is not None, args.effort is not None, args.cwd is not None, bool(args.add_dir),
+                args.sandbox is not None, args.write, args.yolo, args.profile is not None,
+                args.max_turns is not None, args.session_id_file is not None, args.output is not None,
+                args.list_models, args.resume is not None, args.steer is not None, args.interrupt,
+            )),
+            "--cancel only accepts --timeout; cannot combine with task, --prompt-file, or session options",
         ),
     )
     for bad, msg in checks:
@@ -151,9 +165,12 @@ def _run_steer(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str, 
         core.check_not_nested(env)
         timeout = args.timeout if args.timeout is not None else core.STEER_CLIENT_MAX_TIMEOUT
         deadline = time.monotonic() + timeout
-        sig_ctrl.set_raise_mode(True)
-        session_id = core.resolve_session_id_arg(args.steer, environment=env, startup_cwd=startup_cwd)
         sig_ctrl.set_raise_mode(False)
+        session_id = core.resolve_session_id_arg(
+            args.steer, environment=env, startup_cwd=startup_cwd,
+            wait_missing_path=True, deadline=deadline, signal_ctrl=sig_ctrl,
+            missing_exit_code=core.EXIT_ERROR, missing_reason="session_id_file_not_ready",
+        )
         message = read_prompt_input(args, stdin_stream=stdin_stream, startup_cwd=startup_cwd, env=env, deadline=deadline, signal_ctrl=sig_ctrl)
         sig_ctrl.check_cancelled()
         resp = core.steer_active_session(
@@ -163,9 +180,84 @@ def _run_steer(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str, 
         core.write_stdout_utf8(json.dumps(resp, ensure_ascii=False) + "\n", stream=stdout_stream)
         return core.EXIT_OK
     except (core.CancelledSignal, core.ClaudeRunError) as exc:
+        secrets = core.collect_secret_values(parent_env=env)
         if isinstance(exc, core.ClaudeRunError) and exc.payload is not None:
-            core.write_stdout_utf8(json.dumps(exc.payload, ensure_ascii=False) + "\n", stream=stdout_stream)
-        return _handle_simple_mode_error(exc, "--steer", (), stderr_stream)
+            safe_payload = core.sanitize_json_value(exc.payload, secrets)
+            core.write_stdout_utf8(json.dumps(safe_payload, ensure_ascii=False) + "\n", stream=stdout_stream)
+        return _handle_simple_mode_error(exc, "--steer", secrets, stderr_stream)
+
+
+def _run_cancel(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str, sig_ctrl: core.SignalController, stdout_stream: Any = None, stderr_stream: Any = None) -> int:
+    try:
+        core.check_not_nested(env)
+        timeout = args.timeout if args.timeout is not None else core.CANCEL_CLIENT_DEFAULT_TIMEOUT
+        deadline = time.monotonic() + timeout
+        sig_ctrl.set_raise_mode(False)
+        session_id = core.resolve_session_id_arg(
+            args.cancel, environment=env, startup_cwd=startup_cwd,
+            wait_missing_path=True, deadline=deadline, signal_ctrl=sig_ctrl,
+            missing_exit_code=core.EXIT_NO_ACTIVE, missing_reason="no_active_session",
+        )
+        sig_ctrl.check_cancelled()
+        resp = core.cancel_active_session(
+            core.resolve_state_dir(env, startup_cwd=startup_cwd), session_id,
+            timeout=timeout, deadline=deadline, signal_ctrl=sig_ctrl,
+        )
+        out_resp = dict(resp)
+        out_resp.setdefault("message", "cancellation requested; wait for runner process to exit")
+        core.write_stdout_utf8(json.dumps(out_resp, ensure_ascii=False) + "\n", stream=stdout_stream)
+        return core.EXIT_OK
+    except (core.CancelledSignal, core.ClaudeRunError) as exc:
+        secrets = core.collect_secret_values(parent_env=env)
+        if isinstance(exc, core.ClaudeRunError) and exc.payload is not None:
+            safe_payload = core.sanitize_json_value(exc.payload, secrets)
+            core.write_stdout_utf8(json.dumps(safe_payload, ensure_ascii=False) + "\n", stream=stdout_stream)
+        return _handle_simple_mode_error(exc, "--cancel", secrets, stderr_stream)
+
+
+def _run_cancel_readonly_check(
+    plan: Optional[Dict[str, Any]],
+    pre_snapshot: Optional[Dict[str, Dict[str, Any]]],
+    meta: Dict[str, Any],
+    secrets: Sequence[str],
+    stderr_stream: Any,
+    sig_ctrl: core.SignalController,
+) -> None:
+    """Bounded, cancel-safe post-cancellation read-only workspace snapshot check.
+
+    Emits a warning to stderr and sets meta['readonly_check'], without auto-rollback
+    or altering the cancellation exit code.
+    """
+    if not plan or plan.get("sandbox") != "read-only":
+        meta["readonly_check"] = "not_applicable"
+        return
+    if pre_snapshot is None:
+        meta["readonly_check"] = "unverified"
+        return
+    try:
+        with sig_ctrl.defer():
+            snap_dl = time.monotonic() + core.READONLY_CANCEL_SNAPSHOT_TIMEOUT
+            post_snap = core.snapshot_workspace(plan["protected_roots"], deadline=snap_dl, signal_ctrl=None)
+            diffs = core.diff_snapshots(pre_snapshot, post_snap)
+    except (core.ClaudeRunError, core.TimeoutFailure, OSError, Exception) as exc:
+        meta["readonly_check"] = "unverified"
+        with suppress(OSError, core.TimeoutFailure):
+            core.write_stderr_utf8(
+                "claude-run: WARNING: read-only workspace snapshot could not be verified after cancellation: %s\n" % core.sanitize(str(exc), secrets),
+                stream=stderr_stream,
+                deadline=time.monotonic() + core.STDERR_FAIL_WRITE_TIMEOUT,
+            )
+        return
+    if diffs:
+        meta["readonly_check"] = "changed"
+        with suppress(OSError, core.TimeoutFailure):
+            core.write_stderr_utf8(
+                "claude-run: WARNING: read-only workspace was mutated before cancellation: %s\n" % core.sanitize("; ".join(diffs), secrets),
+                stream=stderr_stream,
+                deadline=time.monotonic() + core.STDERR_FAIL_WRITE_TIMEOUT,
+            )
+    else:
+        meta["readonly_check"] = "unchanged"
 
 
 def _resolve_locked_plan(
@@ -227,7 +319,7 @@ def _finalize_and_publish(
     state_dir: str, session_id: str, sid_file: Optional[str], out_file: Optional[str],
     pre_snapshot: Optional[Dict[str, Dict[str, Any]]], start_time: float, deadline: float,
     sig_ctrl: core.SignalController, stdout_stream: Any, stderr_stream: Any,
-    meta_emitted: List[bool],
+    meta_emitted: List[bool], cancel_ro_checked: List[bool],
 ) -> int:
     secrets = plan["secrets"]
     if outcome.resolved_model:
@@ -238,14 +330,38 @@ def _finalize_and_publish(
         "session_tokens": dict(outcome.session_tokens) if outcome.session_tokens is not None else None,
         "cost_usd": None if plan["profile_name"] is not None else outcome.cost_usd,
         "sandbox_verified": outcome.sandbox_verified,
+        "cleanup_complete": outcome.cleanup_complete,
     })
+    if outcome.status == "cancelled":
+        _run_cancel_readonly_check(plan, pre_snapshot, meta, secrets, stderr_stream, sig_ctrl)
+        cancel_ro_checked[0] = True
+        meta["status"], meta["reason"], meta["error"] = outcome.status, outcome.reason, outcome.error
+        if outcome.error:
+            with suppress(OSError, core.TimeoutFailure):
+                core.write_stderr_utf8(
+                    "claude-run: %s\n" % core.sanitize(outcome.error, secrets),
+                    stream=stderr_stream,
+                    deadline=time.monotonic() + core.STDERR_FAIL_WRITE_TIMEOUT,
+                )
+        return outcome.exit_code
     sig_ctrl.check_cancelled()
     if outcome.status == "ok" and plan["sandbox"] == "read-only":
         assert pre_snapshot is not None
-        diffs = core.diff_snapshots(pre_snapshot, core.snapshot_workspace(plan["protected_roots"], deadline=deadline, signal_ctrl=sig_ctrl))
+        try:
+            diffs = core.diff_snapshots(pre_snapshot, core.snapshot_workspace(plan["protected_roots"], deadline=deadline, signal_ctrl=sig_ctrl))
+        except (core.ClaudeRunError, core.TimeoutFailure):
+            meta["readonly_check"] = "unverified"
+            raise
         if diffs:
+            meta["readonly_check"] = "changed"
             outcome.status, outcome.reason, outcome.exit_code = "error", "readonly_workspace_mutated", core.EXIT_ERROR
             outcome.error = "Read-only workspace was mutated during execution: %s" % "; ".join(diffs)
+        else:
+            meta["readonly_check"] = "unchanged"
+    elif plan["sandbox"] != "read-only":
+        meta["readonly_check"] = "not_applicable"
+    else:
+        meta["readonly_check"] = "unverified"
     sig_ctrl.check_cancelled()
     if outcome.status == "ok" and outcome.exit_code == core.EXIT_OK:
         if sid_file is not None and out_file is not None and core.paths_alias(sid_file, out_file):
@@ -383,15 +499,20 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
         "sandbox": _explicit_cli_sandbox(args) or core.DEFAULT_SANDBOX, "cwd": None, "add_dirs": [],
         "num_turns": 0, "bg_tasks_drained": 0, "steers_applied": 0,
         "tokens": {"input": 0, "cache_creation": 0, "cache_read": 0, "output": 0, "thinking": 0, "total": 0},
-        "session_tokens": None, "cost_usd": None, "seconds": 0.0, "sandbox_verified": None, "error": None,
+        "session_tokens": None, "cost_usd": None, "seconds": 0.0, "sandbox_verified": None,
+        "cleanup_complete": None, "readonly_check": "not_applicable", "error": None,
     }
     secrets: List[str] = []
     lock_fd: Optional[int] = None
     steer_server: Optional[core.SteerServer] = None
+    runner: Optional[core.ClaudeSessionRunner] = None
+    plan: Optional[Dict[str, Any]] = None
+    pre_snapshot: Optional[Dict[str, Dict[str, Any]]] = None
     state_dir: Optional[str] = None
     session_id: Optional[str] = None
     exit_code = core.EXIT_ERROR
     meta_emitted = [False]
+    cancel_ro_checked = [False]
     err_stderr_deadline: Optional[float] = None
 
     def _err_stderr_dl() -> float:
@@ -473,18 +594,24 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
                 state_dir, session_id, runner.handle_steer_socket,
                 secrets=secrets, sandbox=plan["sandbox"], protected_roots=plan["protected_roots"],
                 sid_file=sid_file, out_file=out_file,
+                cancel_handler=runner.handle_cancel_socket,
             )
             sock_holder["path"] = steer_server.start()
 
             outcome = runner.run()
-            steer_server.close()
-            steer_server = None
-            core.remove_active_meta(state_dir, session_id)
-            exit_code = _finalize_and_publish(outcome, plan, meta, state_dir, session_id, sid_file, out_file, pre_snapshot, start_time, deadline, sig_ctrl, stdout_stream, stderr_stream, meta_emitted)
+            exit_code = _finalize_and_publish(outcome, plan, meta, state_dir, session_id, sid_file, out_file, pre_snapshot, start_time, deadline, sig_ctrl, stdout_stream, stderr_stream, meta_emitted, cancel_ro_checked)
+            runner.mark_finished(completed=(exit_code == core.EXIT_OK))
         except (core.CancelledSignal, core.ClaudeRunError, Exception) as exc:
+            if runner is not None:
+                runner.mark_finished(completed=False)
+                if meta["cleanup_complete"] is None:
+                    meta["cleanup_complete"] = runner.outcome.cleanup_complete
             rb_err = getattr(exc, "rollback_error", None)
             err_dl = _err_stderr_dl()
             if isinstance(exc, core.CancelledSignal):
+                if not cancel_ro_checked[0] and plan is not None:
+                    _run_cancel_readonly_check(plan, pre_snapshot, meta, secrets, stderr_stream, sig_ctrl)
+                    cancel_ro_checked[0] = True
                 err_msg = "Cancelled by signal %d." % exc.signum
                 if rb_err:
                     err_msg += " Rollback failed: %s" % rb_err
@@ -535,6 +662,8 @@ def main(argv: Optional[Sequence[str]] = None, environment: Optional[Dict[str, s
     try:
         if args.list_models:
             return _run_list_models(args, env, startup_cwd, sig_ctrl, stdout_stream, stderr_stream)
+        if args.cancel is not None:
+            return _run_cancel(args, env, startup_cwd, sig_ctrl, stdout_stream, stderr_stream)
         if args.steer is not None:
             return _run_steer(args, env, startup_cwd, sig_ctrl, stdin_stream, stdout_stream, stderr_stream)
         return _run_session(args, env, startup_cwd, sig_ctrl, stdin_stream, stdout_stream, stderr_stream)

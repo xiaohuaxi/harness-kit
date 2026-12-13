@@ -453,6 +453,9 @@ for raw_line in sys.stdin:
                 "id": rid,
                 "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 60, "outputTokens": 12, "totalTokens": 72}}}},
             }})
+
+if spec.get("hold_pipes_after_eof"):
+    time.sleep(spec["hold_pipes_after_eof"])
 """
 
 

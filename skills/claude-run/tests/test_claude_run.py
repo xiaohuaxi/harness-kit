@@ -1147,6 +1147,248 @@ class TestLayer1Unit(unittest.TestCase):
         self.assertIsNone(r_stat.outcome.session_tokens)
         self.assertIsNone(r_stat.outcome.cost_usd)
 
+    # U34: --cancel CLI exclusions, recursion guard, target resolution, legacy compat, and terminal state machine
+    def test_u34_cancel_cli_exclusions_recursion_target_resolution_and_state_machine(self) -> None:
+        u = str(uuid.uuid4())
+        parser = cli.build_parser()
+        self.assertIn("--cancel", parser.format_help())
+
+        # Valid --cancel combinations
+        a_ok = parser.parse_args(["--cancel", u])
+        cli.validate_args(parser, a_ok)
+        self.assertEqual(a_ok.cancel, u)
+        a_ok_t = parser.parse_args(["--cancel", u, "--timeout", "5.5"])
+        cli.validate_args(parser, a_ok_t)
+        self.assertEqual(a_ok_t.timeout, 5.5)
+
+        # All static mutual exclusions -> exit 2, no META
+        bad_cancel_cases: List[List[str]] = [
+            ["--cancel", u, "--resume", u],
+            ["--cancel", u, "--steer", u],
+            ["--cancel", u, "--interrupt"],
+            ["--cancel", u, "--list-models"],
+            ["--cancel", u, "--max-turns", "2"],
+            ["--cancel", u, "--profile", "ext"],
+            ["--cancel", u, "positional-task"],
+            ["--cancel", u, "--prompt-file", "/tmp/p.txt"],
+            ["--cancel", u, "-m", "opus"],
+            ["--cancel", u, "-e", "high"],
+            ["--cancel", u, "-C", self.ws],
+            ["--cancel", u, "--add-dir", self.ws],
+            ["--cancel", u, "-s", "read-only"],
+            ["--cancel", u, "--write"],
+            ["--cancel", u, "--yolo"],
+            ["--cancel", u, "--session-id-file", "/tmp/a.sid"],
+            ["--cancel", u, "--thread-id-file", "/tmp/a.sid"],
+            ["--cancel", u, "--conversation-file", "/tmp/a.sid"],
+            ["--cancel", u, "-o", "/tmp/out.txt"],
+            ["--cancel", u, "--timeout", "0"],
+            ["--cancel", u, "--timeout", "-1"],
+            ["--cancel", u, "--timeout", "nan"],
+            ["--cancel", u, "--timeout", "inf"],
+            ["--cancel", u, "--timeout", "abc"],
+        ]
+        for argv in bad_cancel_cases:
+            rc, _out, err = self._run_main_captured(argv)
+            self.assertEqual(rc, core.EXIT_USAGE, "Expected exit 2 for %r, got %d (%s)" % (argv, rc, err))
+            self.assertNotIn(core.META_PREFIX, err)
+
+        # Three-way recursion guard blocks --cancel with exit 1, no state_dir creation, no META
+        for marker in ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE"):
+            fresh_state = os.path.join(self.root, "cancel-no-state-" + marker)
+            rc, _out, err = self._run_main_captured(
+                ["--cancel", u],
+                env={marker: "1", "CLAUDE_RUN_STATE_DIR": fresh_state},
+            )
+            self.assertEqual(rc, core.EXIT_ERROR)
+            self.assertIn(marker, err)
+            self.assertFalse(os.path.exists(fresh_state))
+            self.assertNotIn(core.META_PREFIX, err)
+            # Invalid flag combination still exits 2 before recursion guard
+            rc_bad, _ob, _eb = self._run_main_captured(["--cancel", u, "--write"], env={marker: "1"})
+            self.assertEqual(rc_bad, core.EXIT_USAGE)
+
+        # Target resolution: neither UUID nor path -> immediate exit 1
+        rc_inv, _oi, err_inv = self._run_main_captured(["--cancel", "not-a-uuid-at-all"])
+        self.assertEqual(rc_inv, core.EXIT_ERROR)
+        self.assertIn("Invalid session UUID or file path", err_inv)
+
+        # Existing directory / bad content .sid -> immediate exit 1 (does not wait)
+        t0_bad = time.monotonic()
+        rc_dir, _od, err_dir = self._run_main_captured(["--cancel", self.ws])
+        self.assertEqual(rc_dir, core.EXIT_ERROR)
+        self.assertLess(time.monotonic() - t0_bad, 1.0)
+        self.assertIn("directory", err_dir)
+
+        bad_sid = os.path.join(self.root, "corrupt.sid")
+        with open(bad_sid, "wb") as fh:
+            fh.write(b"garbage-content\n")
+        t0_corrupt = time.monotonic()
+        rc_corrupt, out_corrupt, err_corrupt = self._run_main_captured(["--cancel", bad_sid])
+        self.assertEqual(rc_corrupt, core.EXIT_ERROR)
+        self.assertLess(time.monotonic() - t0_corrupt, 1.0)
+        self.assertIn("valid UUID", err_corrupt)
+        self.assertIn("corrupt.sid", err_corrupt)
+        self.assertNotIn("garbage-content", out_corrupt)
+        self.assertNotIn("garbage-content", err_corrupt)
+
+        # Sensitive file mistakenly passed as .sid to --resume/--steer/--cancel must NEVER echo file content
+        secret_sentinel = "SYNTHETIC_SENSITIVE_FILE_CONTENT_9f8e7d6c5b4a"
+        secret_sid = os.path.join(self.root, "not_actually_sid.txt")
+        with open(secret_sid, "wb") as fh:
+            fh.write((secret_sentinel + "\n").encode("utf-8"))
+        for mode_argv in (
+            ["--cancel", secret_sid],
+            ["--steer", secret_sid, "steer msg"],
+            ["--resume", secret_sid, "resume prompt"],
+        ):
+            rc_sec, out_sec, err_sec = self._run_main_captured(mode_argv)
+            self.assertEqual(rc_sec, core.EXIT_ERROR, "Expected exit 1 for %r" % (mode_argv,))
+            self.assertIn("not_actually_sid.txt", err_sec)
+            self.assertNotIn(secret_sentinel, out_sec, "Secret file content leaked to stdout for %r" % (mode_argv,))
+            self.assertNotIn(secret_sentinel, err_sec, "Secret file content leaked to stderr for %r" % (mode_argv,))
+
+        # Missing explicit .sid path -> short-waits min(3.0, remaining_timeout) then:
+        # --cancel returns exit 3, --steer returns exit 1 with clear file-not-ready error (NOT "Invalid session UUID")
+        missing_sid = os.path.join(self.root, "never_created.sid")
+        rc_cm, _ocm, err_cm = self._run_main_captured(["--cancel", missing_sid, "--timeout", "0.25"])
+        self.assertEqual(rc_cm, core.EXIT_NO_ACTIVE)
+        self.assertNotIn("Invalid session UUID", err_cm)
+        self.assertNotIn(core.META_PREFIX, err_cm)
+
+        rc_sm, _osm, err_sm = self._run_main_captured(["--steer", missing_sid, "--timeout", "0.25", "hi"])
+        self.assertEqual(rc_sm, core.EXIT_ERROR)
+        self.assertNotIn("Invalid session UUID", err_sm)
+
+        # Legacy server without cancel_handler -> translated clear error & exit 1
+        core.ensure_state_dirs(self.state)
+        legacy_sid = str(uuid.uuid4())
+        legacy_srv = core.SteerServer(self.state, legacy_sid, lambda _r: {"ok": True})
+        legacy_srv.start()
+        try:
+            rc_leg, _ol, err_leg = self._run_main_captured(["--cancel", legacy_sid])
+            self.assertEqual(rc_leg, core.EXIT_ERROR)
+            self.assertIn("target runner is an older version that does not support --cancel", err_leg)
+        finally:
+            legacy_srv.close()
+
+        # Unsafe socket endpoint (regular file / foreign active_meta) -> exit 1
+        bad_sock_sid = str(uuid.uuid4())
+        fake_sock = core.preferred_socket_path(self.state, bad_sock_sid)
+        with open(fake_sock, "wb") as fh:
+            fh.write(b"not-a-socket")
+        try:
+            rc_ns, _ons, err_ns = self._run_main_captured(["--cancel", bad_sock_sid])
+            self.assertEqual(rc_ns, core.EXIT_ERROR)
+            self.assertIn("Unsafe steer socket", err_ns)
+        finally:
+            os.unlink(fake_sock)
+
+        core.save_active_meta(self.state, bad_sock_sid, os.path.join(self.root, "foreign.sock"))
+        try:
+            rc_for, _ofor, err_for = self._run_main_captured(["--cancel", bad_sock_sid])
+            self.assertEqual(rc_for, core.EXIT_ERROR)
+            self.assertIn("does not match expected state root", err_for)
+        finally:
+            core.remove_active_meta(self.state, bad_sock_sid)
+
+        # Terminal mutex state machine: running -> cancelling -> already_cancelling & steer rejected
+        sig = core.SignalController()
+        r_cancel = core.ClaudeSessionRunner(
+            ["/bin/true"], self.ws, {}, u, "read-only", None, "hi",
+            time.monotonic() + 30.0, sig, (), lambda _m: None,
+        )
+        ack1 = r_cancel.handle_cancel_socket({"action": "cancel"})
+        self.assertEqual(ack1, {"ok": True, "action": "cancel", "state": "cancelling", "session_id": u})
+        ack2 = r_cancel.handle_cancel_socket({"action": "cancel"})
+        self.assertEqual(ack2, {"ok": True, "action": "cancel", "state": "already_cancelling", "session_id": u})
+        st_rej = r_cancel.handle_steer_socket(core.SteerRequest("s1", "hello", False, time.monotonic() + 5.0))
+        self.assertFalse(st_rej["ok"])
+        self.assertIn("session cancelling", st_rej["error"])
+
+        # Legacy server returning "unknown action" also translates cleanly -> exit 1
+        unk_sid = str(uuid.uuid4())
+        unk_srv = core.SteerServer(
+            self.state, unk_sid, lambda _r: {"ok": True},
+            cancel_handler=lambda _obj: {"ok": False, "error": "unknown action: cancel"},
+        )
+        unk_srv.start()
+        try:
+            rc_unk, _ou, err_unk = self._run_main_captured(["--cancel", unk_sid])
+            self.assertEqual(rc_unk, core.EXIT_ERROR)
+            self.assertIn("target runner is an older version that does not support --cancel", err_unk)
+        finally:
+            unk_srv.close()
+
+        # Client connect timeout before send -> exit 124
+        to_sid = str(uuid.uuid4())
+        to_srv = core.SteerServer(self.state, to_sid, lambda _r: {"ok": True}, cancel_handler=lambda _o: {"ok": True, "action": "cancel", "state": "cancelling", "session_id": to_sid})
+        to_srv.start()
+        try:
+            with mock.patch("socket.socket.connect", side_effect=socket.timeout("timed out")):
+                rc_to, _oto, err_to = self._run_main_captured(["--cancel", to_sid, "--timeout", "0.5"])
+            self.assertEqual(rc_to, core.EXIT_TIMEOUT)
+            self.assertNotIn(core.META_PREFIX, err_to)
+        finally:
+            to_srv.close()
+
+        # Client timeout AFTER send while waiting for ack -> exit 1 + delivery_unknown JSON
+        ack_to_sid = str(uuid.uuid4())
+        release_hang = threading.Event()
+
+        def _slow_cancel_handler(_obj: Dict[str, Any]) -> Dict[str, Any]:
+            release_hang.wait(timeout=3.0)
+            return {"ok": True, "action": "cancel", "state": "cancelling", "session_id": ack_to_sid}
+
+        ack_to_srv = core.SteerServer(self.state, ack_to_sid, lambda _r: {"ok": True}, cancel_handler=_slow_cancel_handler)
+        ack_to_srv.start()
+        try:
+            rc_ack_to, out_ack_to, err_ack_to = self._run_main_captured(["--cancel", ack_to_sid, "--timeout", "0.25"])
+            self.assertEqual(rc_ack_to, core.EXIT_ERROR)
+            j_ack_to = json.loads(out_ack_to.strip())
+            self.assertFalse(j_ack_to["ok"])
+            self.assertTrue(j_ack_to.get("delivery_unknown"))
+            self.assertNotIn(core.META_PREFIX, err_ack_to)
+        finally:
+            release_hang.set()
+            ack_to_srv.close()
+
+        # Terminal mutex: running -> finishing -> already_finishing
+        r_fin = core.ClaudeSessionRunner(
+            ["/bin/true"], self.ws, {}, u, "read-only", None, "hi",
+            time.monotonic() + 30.0, sig, (), lambda _m: None,
+        )
+        with r_fin._terminal_lock:
+            r_fin._lifecycle_phase = "finishing"
+            r_fin.accepting_steers = False
+        ack_fin = r_fin.handle_cancel_socket({"action": "cancel"})
+        self.assertFalse(ack_fin["ok"])
+        self.assertEqual(ack_fin["state"], "already_finishing")
+
+        # Terminal mutex race: cancel wins before _finalize_on_eof transitions to finishing -> abandons reply
+        r_race = core.ClaudeSessionRunner(
+            ["/bin/true"], self.ws, {}, u, "read-only", None, "hi",
+            time.monotonic() + 30.0, sig, (), lambda _m: None,
+        )
+        init_u = str(uuid.uuid4())
+        rec_init = core.MessageRecord("initial", init_u, "hi", "initial")
+        rec_init.status = "answered"
+        r_race.ledger[init_u] = rec_init
+        r_race.initial_wire_uuid = init_u
+        r_race.handshake_verified = r_race.init_verified = r_race.outcome.session_ready_published = True
+        r_race.state = core.STATE_CLOSING
+        r_race.candidate_reply = "MUST_NOT_PUBLISH"
+        r_race.proc = mock.Mock()
+        r_race.proc.poll.return_value = 0
+        r_race.pgid = None
+        ack_race = r_race.handle_cancel_socket({"action": "cancel"})
+        self.assertEqual(ack_race["state"], "cancelling")
+        r_race._finalize_on_eof()
+        self.assertEqual(r_race.outcome.status, "cancelled")
+        self.assertEqual(r_race.outcome.reason, "cancelled_by_request")
+        self.assertEqual(r_race.outcome.exit_code, core.EXIT_SIGTERM)
+        self.assertIsNone(r_race.outcome.reply_text)
+
 
 # ---------------------------------------------------------------- Layer 2: Integration Tests (I01-I29)
 
@@ -3857,6 +4099,407 @@ class TestLayer2Integration(unittest.TestCase):
             rc_lm_to = cli.main(argv=["--list-models", "--timeout", "0.35"], environment=self._env(), stdout_stream=out_lm_to, stderr_stream=err_lm_to)
         self.assertEqual(rc_lm_to, 124)
         self.assertEqual(out_lm_to.getvalue_text(), "")
+
+    # I36: Active --cancel terminates runner (143), reaps grandchild, preserves -o, allows first-turn --resume,
+    # refuses escalating --resume persistence on cancel, and reports cleanup failure (exit 1)
+    def test_i36_cancel_active_resume_preserve_output_and_no_escalation(self) -> None:
+        # (a) Active run with grandchild + pre-existing -o -> --cancel succeeds (0), runner exits 143, -o preserved,
+        #     META complete & redacted, grandchild reaped, and first-turn cancelled session can be resumed!
+        ready_f = self._b("i36_ready")
+        gc_pid_f = self._b("i36_gc.pid")
+        sid_f = os.path.join(self.root, "i36.sid")
+        out_f = os.path.join(self.root, "i36_out.txt")
+        core.atomic_write_text(out_f, "SACRED_PREEXISTING_OUTPUT\n")
+
+        self.fake.set_spec({
+            "scenario": "basic",
+            "ready_file": ready_f,
+            "sleep_seconds": 30.0,
+            "grandchild": {"pid_file": gc_pid_f, "ignore_sigterm": True, "sleep_seconds": 60.0},
+        })
+        proc = _spawn_cli_subprocess(["-C", self.ws, "--session-id-file", sid_f, "-o", out_f, "long task"], env=self._env())
+        try:
+            self.assertTrue(_wait_for_file(ready_f) and _wait_for_file(gc_pid_f) and _wait_for_file(sid_f))
+            sid = core.read_file_utf8(sid_f).strip()
+            cp_c = _run_cli_subprocess(["--cancel", sid_f], env=self._env())
+            self.assertEqual(cp_c.returncode, 0, cp_c.stderr.decode("utf-8", "replace"))
+            c_json = json.loads(cp_c.stdout.decode("utf-8").strip())
+            self.assertTrue(c_json["ok"])
+            self.assertEqual(c_json["action"], "cancel")
+            self.assertEqual(c_json["state"], "cancelling")
+            self.assertEqual(c_json["session_id"], sid)
+            self.assertIn("wait for runner process to exit", c_json.get("message", ""))
+            self.assertNotIn(core.META_PREFIX, cp_c.stderr.decode("utf-8", "replace"))
+
+            out, err = proc.communicate(timeout=12.0)
+            err_s = err.decode("utf-8", "replace")
+            self.assertEqual(proc.returncode, 143, err_s)
+            self.assertEqual(out, b"")
+            self.assertEqual(core.read_file_utf8(out_f), "SACRED_PREEXISTING_OUTPUT\n")
+            self.assertTrue(_wait_for_pid_dead(int(core.read_file_utf8(gc_pid_f).strip())))
+            self.assertFalse(os.path.exists(core.preferred_socket_path(self.state, sid)))
+            self.assertFalse(os.path.exists(core.active_meta_path(self.state, sid)))
+            meta = _parse_meta(err_s)
+            self.assertIsNotNone(meta)
+            assert meta is not None
+            self.assertEqual(meta["status"], "cancelled")
+            self.assertEqual(meta["reason"], "cancelled_by_request")
+            self.assertTrue(meta["cleanup_complete"])
+            self.assertEqual(meta["readonly_check"], "unchanged")
+        finally:
+            _cleanup_proc(proc)
+
+        # (b) First-turn cancelled session can be resumed cleanly!
+        self.fake.set_spec({"scenario": "basic", "reply": "RESUMED_AFTER_FIRST_CANCEL"})
+        cp_res = _run_cli_subprocess(["--resume", sid_f, "-o", out_f, "continue after cancel"], env=self._env())
+        self.assertEqual(cp_res.returncode, 0, cp_res.stderr.decode("utf-8", "replace"))
+        self.assertEqual(cp_res.stdout.decode("utf-8"), "RESUMED_AFTER_FIRST_CANCEL\n")
+        self.assertEqual(core.read_file_utf8(out_f), "RESUMED_AFTER_FIRST_CANCEL\n")
+
+        # (c) Escalated --resume (--write + --add-dir) cancelled mid-run MUST NOT persist escalated sandbox/add_dirs
+        ready_esc = self._b("i36_esc_ready")
+        self.fake.set_spec({"scenario": "basic", "ready_file": ready_esc, "sleep_seconds": 30.0})
+        proc_esc = _spawn_cli_subprocess(
+            ["--resume", sid_f, "--write", "--add-dir", self.extra_dir, "-o", out_f, "escalated work"],
+            env=self._env(),
+        )
+        try:
+            self.assertTrue(_wait_for_file(ready_esc))
+            cp_c2 = _run_cli_subprocess(["--cancel", sid], env=self._env())
+            self.assertEqual(cp_c2.returncode, 0, cp_c2.stderr.decode("utf-8", "replace"))
+            out_e, err_e = proc_esc.communicate(timeout=12.0)
+            err_es = err_e.decode("utf-8", "replace")
+            self.assertEqual(proc_esc.returncode, 143, err_es)
+            self.assertEqual(out_e, b"")
+            self.assertEqual(core.read_file_utf8(out_f), "RESUMED_AFTER_FIRST_CANCEL\n")
+            meta_e = _parse_meta(err_es)
+            self.assertIsNotNone(meta_e)
+            assert meta_e is not None
+            self.assertEqual(meta_e["status"], "cancelled")
+            self.assertEqual(meta_e["reason"], "cancelled_by_request")
+            self.assertTrue(meta_e["cleanup_complete"])
+            self.assertEqual(meta_e["readonly_check"], "not_applicable")
+            saved_after = core.load_session_meta(self.state, sid)
+            assert saved_after is not None
+            self.assertEqual(saved_after["sandbox"], "read-only")
+            self.assertEqual(saved_after["add_dirs"], [])
+        finally:
+            _cleanup_proc(proc_esc)
+
+        # (d) Unconfirmed process-group cleanup on --cancel -> runner exits 1 with cleanup_complete=False & process_group_cleanup_failed
+        ready_cf = self._b("i36_cf_ready")
+        sid_cf = os.path.join(self.root, "i36_cf.sid")
+        out_cf = os.path.join(self.root, "i36_cf.txt")
+        core.atomic_write_text(out_cf, "KEEP_CF_OUT\n")
+        self.fake.set_spec({"scenario": "basic", "ready_file": ready_cf, "sleep_seconds": 30.0})
+        orig_stop = core.stop_process_group
+
+        def _fail_stop(proc_obj: Any, pgid: Any = None, *a: Any, **kw: Any) -> Tuple[bool, bool]:
+            orig_stop(proc_obj, pgid, *a, **kw)
+            return (True, False)
+
+        out_s_cf, err_s_cf = _MemBytesStream(), _MemBytesStream()
+        rc_box: List[int] = []
+
+        def _run_host_cf() -> None:
+            with mock.patch.object(core, "stop_process_group", side_effect=_fail_stop):
+                rc_box.append(cli.main(
+                    argv=["-C", self.ws, "--session-id-file", sid_cf, "-o", out_cf, "cf task"],
+                    environment=self._env(), stdout_stream=out_s_cf, stderr_stream=err_s_cf,
+                ))
+
+        t_cf = threading.Thread(target=_run_host_cf, daemon=True)
+        t_cf.start()
+        try:
+            self.assertTrue(_wait_for_file(ready_cf) and _wait_for_file(sid_cf))
+            cp_c_cf = _run_cli_subprocess(["--cancel", sid_cf], env=self._env())
+            self.assertEqual(cp_c_cf.returncode, 0, cp_c_cf.stderr.decode("utf-8", "replace"))
+            t_cf.join(timeout=12.0)
+            self.assertFalse(t_cf.is_alive())
+            self.assertEqual(rc_box, [core.EXIT_ERROR])
+            self.assertEqual(out_s_cf.getvalue_text(), "")
+            self.assertEqual(core.read_file_utf8(out_cf), "KEEP_CF_OUT\n")
+            meta_cf = _parse_meta(err_s_cf.getvalue_text())
+            self.assertIsNotNone(meta_cf)
+            assert meta_cf is not None
+            self.assertEqual(meta_cf["status"], "cancelled")
+            self.assertEqual(meta_cf["reason"], "process_group_cleanup_failed")
+            self.assertFalse(meta_cf["cleanup_complete"])
+            self.assertIn("cancelled_by_request", meta_cf.get("error") or "")
+        finally:
+            t_cf.join(timeout=5.0)
+
+    # I37: Repeat --cancel is idempotent (already_cancelling) & --cancel is NOT blocked by hanging --steer
+    def test_i37_cancel_repeat_idempotent_and_unblocked_by_hanging_steer(self) -> None:
+        # (a) Duplicate --cancel while child ignores SIGTERM (gives ~3s window before SIGKILL) -> 2nd returns exit 0 + already_cancelling
+        ready_dup = self._b("i37_dup_ready")
+        sig_sent = self._b("i37_dup_sigterm")
+        sid_dup = os.path.join(self.root, "i37_dup.sid")
+        self.fake.set_spec({
+            "scenario": "basic",
+            "ready_file": ready_dup,
+            "sleep_seconds": 30.0,
+            "sigterm_sentinel": sig_sent,
+            "exit_on_sigterm": False,
+        })
+        proc_dup = _spawn_cli_subprocess(["-C", self.ws, "--session-id-file", sid_dup, "dup cancel"], env=self._env())
+        try:
+            self.assertTrue(_wait_for_file(ready_dup) and _wait_for_file(sid_dup))
+            cp1 = _run_cli_subprocess(["--cancel", sid_dup], env=self._env())
+            self.assertEqual(cp1.returncode, 0, cp1.stderr.decode("utf-8", "replace"))
+            j1 = json.loads(cp1.stdout.decode("utf-8").strip())
+            self.assertEqual(j1["state"], "cancelling")
+
+            cp2 = _run_cli_subprocess(["--cancel", sid_dup], env=self._env())
+            self.assertEqual(cp2.returncode, 0, cp2.stderr.decode("utf-8", "replace"))
+            j2 = json.loads(cp2.stdout.decode("utf-8").strip())
+            self.assertTrue(j2["ok"])
+            self.assertEqual(j2["state"], "already_cancelling")
+
+            _out, err = proc_dup.communicate(timeout=12.0)
+            self.assertEqual(proc_dup.returncode, 143, err.decode("utf-8", "replace"))
+            self.assertTrue(os.path.exists(sig_sent))
+            meta_dup = _parse_meta(err.decode("utf-8", "replace"))
+            assert meta_dup is not None
+            self.assertEqual(meta_dup["status"], "cancelled")
+            self.assertEqual(meta_dup["reason"], "cancelled_by_request")
+            self.assertTrue(meta_dup["cleanup_complete"])
+        finally:
+            _cleanup_proc(proc_dup)
+
+        # (b) Blocking --steer --interrupt (fake hangs interrupt ACK) -> --cancel fast-path succeeds immediately & unblocks steer
+        ready_hang = self._b("i37_hang_ready")
+        sid_hang = os.path.join(self.root, "i37_hang.sid")
+        self.fake.set_spec({
+            "scenario": "hard_interrupt",
+            "interrupt_mode": "hang_ack",
+            "hang_seconds": 30.0,
+            "ready_file": ready_hang,
+        })
+        proc_host = _spawn_cli_subprocess(["-C", self.ws, "--session-id-file", sid_hang, "u1"], env=self._env())
+        try:
+            self.assertTrue(_wait_for_file(ready_hang) and _wait_for_file(sid_hang))
+            proc_steer = _spawn_cli_subprocess(["--steer", sid_hang, "--interrupt", "--timeout", "12.0", "blocked steer"], env=self._env())
+            try:
+                # Wait until fake received interrupt frame so we know steer is actively blocking in SteerServer worker
+                dl_rx = time.monotonic() + 5.0
+                while time.monotonic() < dl_rx:
+                    if any(f.get("type") == "control_request" and (f.get("request") or {}).get("subtype") == "interrupt" for f in self.fake.rx_frames(0)):
+                        break
+                    time.sleep(0.02)
+                self.assertIsNone(proc_steer.poll(), "Steer must still be blocking before --cancel")
+
+                t0_cancel = time.monotonic()
+                cp_cancel = _run_cli_subprocess(["--cancel", sid_hang], env=self._env(), timeout=5.0)
+                cancel_elapsed = time.monotonic() - t0_cancel
+                self.assertEqual(cp_cancel.returncode, 0, cp_cancel.stderr.decode("utf-8", "replace"))
+                self.assertLess(cancel_elapsed, 2.0, "--cancel must not be blocked behind hanging steer")
+                jc = json.loads(cp_cancel.stdout.decode("utf-8").strip())
+                self.assertEqual(jc["state"], "cancelling")
+
+                out_h, err_h = proc_host.communicate(timeout=10.0)
+                self.assertEqual(proc_host.returncode, 143, err_h.decode("utf-8", "replace"))
+                self.assertEqual(out_h, b"")
+                meta_h = _parse_meta(err_h.decode("utf-8", "replace"))
+                assert meta_h is not None
+                self.assertEqual(meta_h["status"], "cancelled")
+                self.assertEqual(meta_h["reason"], "cancelled_by_request")
+                self.assertTrue(meta_h["cleanup_complete"])
+
+                out_st, err_st = proc_steer.communicate(timeout=5.0)
+                self.assertEqual(proc_steer.returncode, 1)
+                st_resp = json.loads(out_st.decode("utf-8").strip())
+                self.assertFalse(st_resp["ok"])
+                self.assertIn("session cancelling", st_resp.get("error", ""))
+            finally:
+                _cleanup_proc(proc_steer)
+        finally:
+            _cleanup_proc(proc_host)
+
+    # I38: Exit 3 for finished/nonexistent UUID/missing .sid, .sid short-wait success,
+    # already_finishing preserves -o, and --cancel never blocks on open stdin pipe
+    def test_i38_cancel_no_active_sid_wait_already_finishing_and_no_stdin_block(self) -> None:
+        # (a) Non-existent UUID -> exit 3; open stdin pipe with no EOF does NOT block --cancel
+        r_pipe, w_pipe = os.pipe()
+        t0_pipe = time.monotonic()
+        proc_c_pipe = subprocess.Popen(
+            [sys.executable, CLAUDE_RUN_SCRIPT, "--cancel", str(uuid.uuid4())],
+            cwd=self.ws, env=self._env(), stdin=r_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        os.close(r_pipe)
+        try:
+            out_p, err_p = proc_c_pipe.communicate(timeout=5.0)
+            self.assertEqual(proc_c_pipe.returncode, core.EXIT_NO_ACTIVE, err_p.decode("utf-8", "replace"))
+            self.assertLess(time.monotonic() - t0_pipe, 2.5)
+            self.assertNotIn(core.META_PREFIX, err_p.decode("utf-8", "replace"))
+        finally:
+            with suppress(OSError):
+                os.close(w_pipe)
+            _cleanup_proc(proc_c_pipe)
+
+        # (b) Finished session -> exit 3 (by both UUID and .sid file)
+        sid_done = os.path.join(self.root, "i38_done.sid")
+        self.fake.set_spec({"scenario": "basic", "reply": "DONE_ALREADY"})
+        cp_done = _run_cli_subprocess(["-C", self.ws, "--session-id-file", sid_done, "quick"], env=self._env())
+        self.assertEqual(cp_done.returncode, 0)
+        done_uuid = core.read_file_utf8(sid_done).strip()
+        for target in (done_uuid, sid_done):
+            cp_c_done = _run_cli_subprocess(["--cancel", target], env=self._env())
+            self.assertEqual(cp_c_done.returncode, core.EXIT_NO_ACTIVE, cp_c_done.stderr.decode("utf-8", "replace"))
+
+        # (c) Missing .sid path that appears within the 3s short-wait window -> succeeds!
+        ready_sw = self._b("i38_sw_ready")
+        sid_sw = os.path.join(self.root, "i38_delayed.sid")
+        self.fake.set_spec({"scenario": "basic", "ready_file": ready_sw, "sleep_seconds": 30.0})
+        proc_sw = _spawn_cli_subprocess(["-C", self.ws, "delayed sid"], env=self._env())
+        try:
+            self.assertTrue(_wait_for_file(ready_sw))
+            active_dir = os.path.join(self.state, "active")
+            socks = [f for f in os.listdir(active_dir) if f.endswith(".sock")]
+            self.assertEqual(len(socks), 1)
+            real_sid = socks[0][:-len(".sock")]
+
+            def _write_sid_later() -> None:
+                time.sleep(0.25)
+                core.atomic_write_text(sid_sw, real_sid + "\n")
+
+            writer_th = threading.Thread(target=_write_sid_later, daemon=True)
+            writer_th.start()
+            cp_sw_c = _run_cli_subprocess(["--cancel", sid_sw], env=self._env(), timeout=8.0)
+            writer_th.join(timeout=3.0)
+            self.assertEqual(cp_sw_c.returncode, 0, cp_sw_c.stderr.decode("utf-8", "replace"))
+            self.assertEqual(json.loads(cp_sw_c.stdout.decode("utf-8").strip())["state"], "cancelling")
+            _o_sw, err_sw = proc_sw.communicate(timeout=10.0)
+            self.assertEqual(proc_sw.returncode, 143, err_sw.decode("utf-8", "replace"))
+        finally:
+            _cleanup_proc(proc_sw)
+
+        # (d) already_finishing: cancel arrives after runner transitioned to finishing (during post-snapshot) ->
+        #     cancel returns exit 3 + state=="already_finishing", and runner still publishes -o & exits 0!
+        sid_fin = os.path.join(self.root, "i38_fin.sid")
+        out_fin = os.path.join(self.root, "i38_fin.txt")
+        core.atomic_write_text(out_fin, "OLD_FIN\n")
+        self.fake.set_spec({"scenario": "basic", "reply": "FINAL_PROTECTED_RESULT"})
+        in_post_evt = threading.Event()
+        release_post_evt = threading.Event()
+        snap_calls = [0]
+        orig_snap = core.snapshot_workspace
+
+        def _pause_post_snap(*a: Any, **kw: Any) -> Dict[str, Dict[str, Tuple[Any, ...]]]:
+            snap_calls[0] += 1
+            if snap_calls[0] == 2:
+                in_post_evt.set()
+                release_post_evt.wait(timeout=8.0)
+            return orig_snap(*a, **kw)
+
+        out_s_fin, err_s_fin = _MemBytesStream(), _MemBytesStream()
+        rc_fin: List[int] = []
+
+        def _run_fin_host() -> None:
+            with mock.patch.object(core, "snapshot_workspace", side_effect=_pause_post_snap):
+                rc_fin.append(cli.main(
+                    argv=["-C", self.ws, "--session-id-file", sid_fin, "-o", out_fin, "finish race"],
+                    environment=self._env(), stdout_stream=out_s_fin, stderr_stream=err_s_fin,
+                ))
+
+        t_fin = threading.Thread(target=_run_fin_host, daemon=True)
+        t_fin.start()
+        try:
+            self.assertTrue(in_post_evt.wait(timeout=8.0))
+            cp_c_fin = _run_cli_subprocess(["--cancel", sid_fin], env=self._env(), timeout=5.0)
+            release_post_evt.set()
+            t_fin.join(timeout=8.0)
+            self.assertEqual(cp_c_fin.returncode, core.EXIT_NO_ACTIVE, cp_c_fin.stderr.decode("utf-8", "replace"))
+            j_fin = json.loads(cp_c_fin.stdout.decode("utf-8").strip())
+            self.assertFalse(j_fin["ok"])
+            self.assertEqual(j_fin["state"], "already_finishing")
+            self.assertEqual(rc_fin, [core.EXIT_OK])
+            self.assertEqual(out_s_fin.getvalue_text(), "FINAL_PROTECTED_RESULT\n")
+            self.assertEqual(core.read_file_utf8(out_fin), "FINAL_PROTECTED_RESULT\n")
+        finally:
+            release_post_evt.set()
+            t_fin.join(timeout=5.0)
+
+    # I39: Read-only cancellation snapshot check (changed warns & keeps exit 143 without rollback; unverified warns & keeps 143)
+    def test_i39_cancel_readonly_snapshot_changed_and_unverified(self) -> None:
+        # (a) Read-only workspace mutated before --cancel -> stderr WARNING, META readonly_check=="changed",
+        #     exit stays 143, mutation is NOT auto-rolled back
+        target_file = os.path.join(self.ws, "guarded.txt")
+        core.atomic_write_text(target_file, "INITIAL_GUARDED\n")
+        ready_mut = self._b("i39_mut_ready")
+        sid_mut = os.path.join(self.root, "i39_mut.sid")
+        self.fake.set_spec({
+            "scenario": "basic",
+            "ready_file": ready_mut,
+            "sleep_seconds": 30.0,
+            "mutate_before_ready": True,
+            "mutations": [{"action": "write", "path": target_file, "content": "MUTATED_BEFORE_CANCEL\n"}],
+        })
+        proc_mut = _spawn_cli_subprocess(["-C", self.ws, "--session-id-file", sid_mut, "ro mutate"], env=self._env())
+        try:
+            self.assertTrue(_wait_for_file(ready_mut) and _wait_for_file(sid_mut))
+            cp_c = _run_cli_subprocess(["--cancel", sid_mut], env=self._env())
+            self.assertEqual(cp_c.returncode, 0, cp_c.stderr.decode("utf-8", "replace"))
+            out_m, err_m = proc_mut.communicate(timeout=12.0)
+            err_ms = err_m.decode("utf-8", "replace")
+            self.assertEqual(proc_mut.returncode, 143, err_ms)
+            self.assertEqual(out_m, b"")
+            self.assertIn("WARNING: read-only workspace was mutated before cancellation", err_ms)
+            self.assertIn("guarded.txt", err_ms)
+            # Not auto-rolled back
+            self.assertEqual(core.read_file_utf8(target_file), "MUTATED_BEFORE_CANCEL\n")
+            meta_m = _parse_meta(err_ms)
+            self.assertIsNotNone(meta_m)
+            assert meta_m is not None
+            self.assertEqual(meta_m["status"], "cancelled")
+            self.assertEqual(meta_m["reason"], "cancelled_by_request")
+            self.assertTrue(meta_m["cleanup_complete"])
+            self.assertEqual(meta_m["readonly_check"], "changed")
+        finally:
+            _cleanup_proc(proc_mut)
+
+        # (b) Snapshot failure during cancel cleanup -> stderr WARNING, META readonly_check=="unverified", exit stays 143
+        ready_uv = self._b("i39_uv_ready")
+        sid_uv = os.path.join(self.root, "i39_uv.sid")
+        self.fake.set_spec({"scenario": "basic", "ready_file": ready_uv, "sleep_seconds": 30.0})
+        snap_n = [0]
+        orig_snap = core.snapshot_workspace
+
+        def _fail_second_snap(*a: Any, **kw: Any) -> Dict[str, Dict[str, Tuple[Any, ...]]]:
+            snap_n[0] += 1
+            if snap_n[0] == 2:
+                raise core.ClaudeRunError("Simulated snapshot limit", reason="readonly_snapshot_incomplete")
+            return orig_snap(*a, **kw)
+
+        out_uv, err_uv = _MemBytesStream(), _MemBytesStream()
+        rc_uv: List[int] = []
+
+        def _run_uv_host() -> None:
+            with mock.patch.object(core, "snapshot_workspace", side_effect=_fail_second_snap):
+                rc_uv.append(cli.main(
+                    argv=["-C", self.ws, "--session-id-file", sid_uv, "ro unverified"],
+                    environment=self._env(), stdout_stream=out_uv, stderr_stream=err_uv,
+                ))
+
+        t_uv = threading.Thread(target=_run_uv_host, daemon=True)
+        t_uv.start()
+        try:
+            self.assertTrue(_wait_for_file(ready_uv) and _wait_for_file(sid_uv))
+            cp_c_uv = _run_cli_subprocess(["--cancel", sid_uv], env=self._env())
+            self.assertEqual(cp_c_uv.returncode, 0, cp_c_uv.stderr.decode("utf-8", "replace"))
+            t_uv.join(timeout=12.0)
+            self.assertFalse(t_uv.is_alive())
+            self.assertEqual(rc_uv, [143])
+            err_uv_s = err_uv.getvalue_text()
+            self.assertIn("WARNING: read-only workspace snapshot could not be verified after cancellation", err_uv_s)
+            meta_uv = _parse_meta(err_uv_s)
+            assert meta_uv is not None
+            self.assertEqual(meta_uv["status"], "cancelled")
+            self.assertEqual(meta_uv["reason"], "cancelled_by_request")
+            self.assertTrue(meta_uv["cleanup_complete"])
+            self.assertEqual(meta_uv["readonly_check"], "unverified")
+        finally:
+            t_uv.join(timeout=5.0)
 
 
 if __name__ == "__main__":

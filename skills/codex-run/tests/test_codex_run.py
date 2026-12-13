@@ -79,7 +79,9 @@ record({
     "active_marker": _fs_to_utf8(os.environ.get("CODEX_RUN_ACTIVE")),
 })
 
-if mode == "hold_timeout":
+if mode in ("hold_timeout", "hold_cancel_ignore_sigterm"):
+    if mode == "hold_cancel_ignore_sigterm":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     if os.environ.get("FAKE_CHILD_PID_FILE"):
         Path(os.environ["FAKE_CHILD_PID_FILE"]).write_text(str(child.pid), encoding="utf-8")
@@ -146,7 +148,12 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"turn": {"id": t_id, "status": "inProgress", "items": [], "error": None}}})
         send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": root_tid, "turn": {"id": t_id, "status": "inProgress", "items": [], "error": None}}})
 
-        if mode == "hold_timeout":
+        if mode == "hold_timeout" or mode == "hold_cancel_ignore_sigterm":
+            time.sleep(60)
+        elif mode == "subagent_hang_drain":
+            send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": sub_tid, "turn": {"id": "sub-1", "status": "inProgress", "items": [], "error": None}}})
+            send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": root_tid, "turnId": t_id, "item": {"type": "agentMessage", "id": "m1", "text": "Waiting on subagent forever"}}})
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": t_id, "status": "completed", "items": [], "error": None}}})
             time.sleep(60)
         elif mode in ("wait_steer", "delay_turn_start", "hang_steer_rpc", "slow_first_steer", "finish_without_steer_ack"):
             # Wait for turn/steer on stdin
@@ -3060,6 +3067,1277 @@ class CodexRunTest(unittest.TestCase):
         self.assertTrue(created_zdotdirs)
         for zd in created_zdotdirs:
             self.assertFalse(Path(zd).exists(), "Leaked temporary ZDOTDIR: %s" % zd)
+
+    def _extract_meta(self, stderr_text):
+        for line in reversed(stderr_text.splitlines()):
+            if line.startswith("CODEX_RUN_META="):
+                return json.loads(line[len("CODEX_RUN_META="):])
+        return None
+
+    def test_cancel_active_run_terminates_process_group_emits_meta_and_allows_resume(self):
+        child_pid_file = self.root / "cancel_child.pid"
+        tid_file = self.root / "cancel_active.sid"
+        out_file = self.root / "preserve_out.txt"
+        out_file.write_text("KEEP_PREEXISTING_OUTPUT\n", encoding="utf-8")
+        env = self.base_env(
+            FAKE_CODEX_MODE="hold_timeout",
+            FAKE_CHILD_PID_FILE=str(child_pid_file),
+            OPENAI_API_KEY="sk-secret-cancel-leak-test",
+        )
+        bg = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "-m",
+                "beta",
+                "-e",
+                "medium",
+                "-C",
+                str(self.workspace),
+                "--session-id-file",
+                str(tid_file),
+                "-o",
+                str(out_file),
+                "Long running task",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        server_pid = None
+        child_pid = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if bg.poll() is not None:
+                    break
+                if child_pid_file.is_file() and tid_file.is_file():
+                    raw_cpid = child_pid_file.read_text(encoding="utf-8").strip()
+                    tid = tid_file.read_text(encoding="utf-8").strip()
+                    if raw_cpid.isdigit() and tid and codex_run.active_meta_path(tid, env).is_file():
+                        child_pid = int(raw_cpid)
+                        break
+                time.sleep(0.03)
+
+            self.assertIsNone(bg.poll(), "runner exited prematurely before --cancel")
+            self.assertIsNotNone(child_pid, "child pid file did not appear")
+            active_meta = json.loads(
+                codex_run.active_meta_path(ROOT_TID, env).read_text(encoding="utf-8")
+            )
+            sock_path = Path(active_meta["socket_path"])
+            logs = self.read_logs()
+            server_pid = logs[0]["pid"]
+            zdotdir_path = Path(logs[0]["zdotdir"])
+
+            cancel_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", str(tid_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cancel_proc.returncode, 0, cancel_proc.stderr)
+            self.assertNotIn("CODEX_RUN_META=", cancel_proc.stderr)
+            cancel_resp = json.loads(cancel_proc.stdout.strip())
+            self.assertTrue(cancel_resp.get("ok"), cancel_resp)
+            self.assertEqual(cancel_resp.get("action"), "cancel")
+            self.assertEqual(cancel_resp.get("state"), "cancelling")
+            self.assertEqual(cancel_resp.get("session_id"), ROOT_TID)
+            self.assertEqual(cancel_resp.get("thread_id"), ROOT_TID)
+            self.assertIn("wait for runner process to exit", cancel_resp.get("message", ""))
+
+            out, err = bg.communicate(timeout=10.0)
+            self.assertEqual(bg.returncode, 143, err)
+            self.assertEqual(out.strip(), "")
+            meta = self._extract_meta(err)
+            self.assertIsNotNone(meta, "Expected CODEX_RUN_META in stderr: %s" % err)
+            self.assertEqual(meta.get("thread_id"), ROOT_TID)
+            self.assertEqual(meta.get("status"), "cancelled")
+            self.assertEqual(meta.get("reason"), "cancelled_by_request")
+            self.assertIs(meta.get("cleanup_complete"), True)
+            self.assertNotIn("sk-secret-cancel-leak-test", err)
+
+            # Pre-existing -o file must NOT be overwritten.
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "KEEP_PREEXISTING_OUTPUT\n")
+
+            # Process group & runtime artifacts must be cleaned up.
+            for label, pid in (("app-server", server_pid), ("grandchild", child_pid)):
+                with self.assertRaises(ProcessLookupError, msg="%s (%d) still alive" % (label, pid)):
+                    os.kill(pid, 0)
+            self.assertFalse(sock_path.exists())
+            self.assertFalse(codex_run.active_meta_path(ROOT_TID, env).exists())
+            self.assertFalse(zdotdir_path.exists())
+
+            # First-turn cancelled new session must have persisted initial metadata and be resumable!
+            saved = codex_run.load_thread_meta(ROOT_TID, env)
+            self.assertEqual(saved.get("thread_id"), ROOT_TID)
+            self.assertEqual(saved.get("sandbox"), "read-only")
+            self.assertEqual(saved.get("model"), "gpt-6-beta")
+            self.assertEqual(saved.get("effort"), "medium")
+
+            resumed = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--resume", str(tid_file), "Resume after cancel"],
+                env=self.base_env(FAKE_REPLY_TEXT="RESUMED_OK_AFTER_CANCEL"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertEqual(resumed.stdout.strip(), "RESUMED_OK_AFTER_CANCEL")
+            self.assertIn('"sandbox": "read-only"', resumed.stderr)
+            self.assertIn('"model": "gpt-6-beta"', resumed.stderr)
+        finally:
+            if bg.poll() is None:
+                bg.kill()
+                bg.wait(timeout=5.0)
+            for pid in (server_pid, child_pid):
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_cancel_escalated_resume_does_not_persist_elevated_sandbox_or_overwrite_output(self):
+        tid_file = self.root / "esc_cancel.sid"
+        out_file = self.root / "esc_cancel.out"
+        first = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "-m",
+                "beta",
+                "-e",
+                "medium",
+                "--session-id-file",
+                str(tid_file),
+                "-o",
+                str(out_file),
+                "Initial read-only turn",
+            ],
+            env=self.base_env(FAKE_REPLY_TEXT="INITIAL_RO_RESULT"),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "INITIAL_RO_RESULT")
+        self.assertEqual(
+            codex_run.load_thread_meta(ROOT_TID, self.base_env()).get("sandbox"),
+            "read-only",
+        )
+
+        # Launch escalated `--resume --yolo` and cancel it mid-turn.
+        env_hold = self.base_env(FAKE_CODEX_MODE="hold_timeout")
+        bg = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--resume",
+                str(tid_file),
+                "--yolo",
+                "-o",
+                str(out_file),
+                "Escalated turn to be cancelled",
+            ],
+            env=env_hold,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if bg.poll() is not None:
+                    break
+                if codex_run.active_meta_path(ROOT_TID, env_hold).is_file():
+                    break
+                time.sleep(0.03)
+            self.assertIsNone(bg.poll())
+
+            c_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                env=env_hold,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+            out, err = bg.communicate(timeout=10.0)
+            self.assertEqual(bg.returncode, 143, err)
+            self.assertEqual(out.strip(), "")
+            self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "INITIAL_RO_RESULT")
+            self.assertEqual(
+                codex_run.load_thread_meta(ROOT_TID, env_hold).get("sandbox"),
+                "read-only",
+            )
+
+            # Next bare --resume must still inherit read-only.
+            self.log_file.unlink()
+            bare = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--resume", str(tid_file), "Safe follow-up"],
+                env=self.base_env(FAKE_REPLY_TEXT="STILL_RO"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bare.returncode, 0, bare.stderr)
+            self.assertIn('"sandbox": "read-only"', bare.stderr)
+        finally:
+            if bg.poll() is None:
+                bg.kill()
+                bg.wait(timeout=5.0)
+
+    def test_duplicate_cancel_is_idempotent_with_already_cancelling(self):
+        child_pid_file = self.root / "dup_cancel_child.pid"
+        tid_file = self.root / "dup_cancel.sid"
+        env = self.base_env(
+            FAKE_CODEX_MODE="hold_cancel_ignore_sigterm",
+            FAKE_CHILD_PID_FILE=str(child_pid_file),
+        )
+        bg = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "-m",
+                "gamma",
+                "-e",
+                "low",
+                "--session-id-file",
+                str(tid_file),
+                "Ignore SIGTERM task",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        child_pid = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if bg.poll() is not None:
+                    break
+                if (
+                    tid_file.is_file()
+                    and child_pid_file.is_file()
+                    and codex_run.active_meta_path(ROOT_TID, env).is_file()
+                ):
+                    raw_cpid = child_pid_file.read_text(encoding="utf-8").strip()
+                    if raw_cpid.isdigit():
+                        child_pid = int(raw_cpid)
+                        break
+                time.sleep(0.03)
+            self.assertIsNone(bg.poll())
+            self.assertIsNotNone(child_pid)
+
+            t0 = time.monotonic()
+            first_cancel = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", str(tid_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            first_elapsed = time.monotonic() - t0
+            self.assertEqual(first_cancel.returncode, 0, first_cancel.stderr)
+            first_resp = json.loads(first_cancel.stdout.strip())
+            self.assertEqual(first_resp.get("state"), "cancelling")
+            # Ack must be immediate and NOT wait for the 2.0s SIGTERM grace window.
+            self.assertLess(first_elapsed, 1.5)
+
+            # Second cancel while SIGTERM grace is still running must return exit 0 + already_cancelling.
+            second_cancel = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", str(tid_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(second_cancel.returncode, 0, second_cancel.stderr)
+            second_resp = json.loads(second_cancel.stdout.strip())
+            self.assertTrue(second_resp.get("ok"), second_resp)
+            self.assertEqual(second_resp.get("state"), "already_cancelling")
+
+            _, err = bg.communicate(timeout=10.0)
+            self.assertEqual(bg.returncode, 143, err)
+            meta = self._extract_meta(err)
+            self.assertIsNotNone(meta)
+            self.assertIs(meta.get("cleanup_complete"), True)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            if bg.poll() is None:
+                bg.kill()
+                bg.wait(timeout=5.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_cancel_is_not_blocked_by_in_flight_hanging_steer(self):
+        tid_file = self.root / "cancel_vs_steer.sid"
+        env = self.base_env(
+            FAKE_CODEX_MODE="hang_steer_rpc",
+            FAKE_STEER_HANG="10.0",
+        )
+        bg = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "-m",
+                "gamma",
+                "-e",
+                "low",
+                "--session-id-file",
+                str(tid_file),
+                "Turn with hanging steer",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        steer_box = {}
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if tid_file.is_file() and codex_run.active_meta_path(ROOT_TID, env).is_file():
+                    logs = self.read_logs()
+                    if any("rpc_in" in e and e["rpc_in"].get("method") == "turn/start" for e in logs):
+                        time.sleep(0.05)
+                        break
+                time.sleep(0.02)
+
+            def run_blocking_steer():
+                steer_box["proc"] = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPT_PATH),
+                        "--steer",
+                        str(tid_file),
+                        "--timeout",
+                        "8.0",
+                        "BLOCKING_STEER_MSG",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+
+            t_steer = threading.Thread(target=run_blocking_steer, daemon=True)
+            t_steer.start()
+
+            # Wait deterministically until fake app-server receives turn/steer and is hanging on it.
+            rpc_deadline = time.monotonic() + 5.0
+            while time.monotonic() < rpc_deadline:
+                logs = self.read_logs()
+                if any("rpc_in" in e and e["rpc_in"].get("method") == "turn/steer" for e in logs):
+                    break
+                time.sleep(0.02)
+
+            t0 = time.monotonic()
+            cancel_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", str(tid_file), "--timeout", "3.0"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(cancel_proc.returncode, 0, cancel_proc.stderr)
+            self.assertLess(elapsed, 2.0, "Cancel was delayed by hanging steer (%.2fs)" % elapsed)
+            cancel_resp = json.loads(cancel_proc.stdout.strip())
+            self.assertEqual(cancel_resp.get("state"), "cancelling")
+
+            _, err = bg.communicate(timeout=10.0)
+            self.assertEqual(bg.returncode, 143, err)
+            t_steer.join(timeout=5.0)
+            self.assertFalse(t_steer.is_alive())
+            self.assertEqual(steer_box["proc"].returncode, 1)
+        finally:
+            if bg.poll() is None:
+                bg.kill()
+                bg.wait(timeout=5.0)
+
+    def test_cancel_aborts_subagent_drain_without_auto_continue(self):
+        tid_file = self.root / "cancel_drain.sid"
+        env = self.base_env(FAKE_CODEX_MODE="subagent_hang_drain")
+        bg = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "-m",
+                "gamma",
+                "-e",
+                "low",
+                "--session-id-file",
+                str(tid_file),
+                "Spawn hanging subagent",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if tid_file.is_file() and codex_run.active_meta_path(ROOT_TID, env).is_file():
+                    logs = self.read_logs()
+                    if any("rpc_in" in e and e["rpc_in"].get("method") == "turn/start" for e in logs):
+                        time.sleep(0.15)
+                        break
+                time.sleep(0.02)
+
+            c_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", str(tid_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+            out, err = bg.communicate(timeout=10.0)
+            self.assertEqual(bg.returncode, 143, err)
+            self.assertEqual(out.strip(), "")
+            self.assertNotIn("triggering root auto-continue", err)
+            meta = self._extract_meta(err)
+            self.assertIsNotNone(meta)
+            self.assertEqual(meta.get("status"), "cancelled")
+            self.assertEqual(meta.get("auto_continues"), 0)
+        finally:
+            if bg.poll() is None:
+                bg.kill()
+                bg.wait(timeout=5.0)
+
+    def test_cancel_no_active_run_exit_3_sid_short_wait_and_steer_clear_error(self):
+        # 1. Brand new nonexistent state dir: --cancel <uuid> returns 3 and does NOT create state dir.
+        fresh_state = self.root / "never_created_state"
+        fresh_env = self.base_env(CODEX_RUN_STATE_DIR=str(fresh_state))
+        t0 = time.monotonic()
+        no_uuid = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+            env=fresh_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(no_uuid.returncode, 3, no_uuid.stderr)
+        self.assertLess(time.monotonic() - t0, 1.5, "UUID literal should not wait for a file")
+        self.assertFalse(fresh_state.exists(), "--cancel must not create state directories")
+        self.assertNotIn("CODEX_RUN_META=", no_uuid.stderr)
+
+        # 2. Already finished session returns exit 3.
+        tid_file = self.root / "done_session.sid"
+        finished = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "-m",
+                "gamma",
+                "-e",
+                "low",
+                "--session-id-file",
+                str(tid_file),
+                "Quick finish",
+            ],
+            env=self.base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        cancel_finished = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--cancel", str(tid_file)],
+            env=self.base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cancel_finished.returncode, 3, cancel_finished.stderr)
+
+        # 3. Nonexistent .sid path short-waits min(3.0, timeout) then returns exit 3 (NOT "invalid UUID").
+        missing_sid = self.root / "never_appears.sid"
+        t0 = time.monotonic()
+        missing_cancel = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--cancel", str(missing_sid), "--timeout", "0.25"],
+            env=self.base_env(),
+            capture_output=True,
+            text=True,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(missing_cancel.returncode, 3, missing_cancel.stderr)
+        self.assertGreaterEqual(elapsed, 0.2)
+        self.assertLess(elapsed, 2.0)
+        self.assertNotIn("invalid uuid", missing_cancel.stderr.lower())
+        self.assertIn("does not exist", missing_cancel.stderr.lower())
+
+        # Same nonexistent .sid path via --steer gives clear file-not-found error (NOT "invalid UUID").
+        missing_steer = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--steer",
+                str(missing_sid),
+                "--timeout",
+                "0.2",
+                "Hello",
+            ],
+            env=self.base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(missing_steer.returncode, 1)
+        self.assertNotIn("invalid uuid", missing_steer.stderr.lower())
+        self.assertIn("does not exist", missing_steer.stderr.lower())
+
+        # Relative bare *.sid name also treated as path, not invalid UUID.
+        rel_missing = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--cancel", "missing_bare.sid", "--timeout", "0.15"],
+            cwd=str(self.workspace),
+            env=self.base_env(),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rel_missing.returncode, 3, rel_missing.stderr)
+
+        # 4. Existing invalid file / directory / non-path garbage string immediately returns exit 1.
+        bad_sid_file = self.root / "bad_content.sid"
+        bad_sid_file.write_text("not-a-uuid\n", encoding="utf-8")
+        for bad_target in (str(bad_sid_file), str(self.workspace), "garbage-not-uuid"):
+            t0 = time.monotonic()
+            bad_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", bad_target, "--timeout", "5.0"],
+                env=self.base_env(),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_proc.returncode, 1, "target=%s stderr=%s" % (bad_target, bad_proc.stderr))
+            self.assertLess(time.monotonic() - t0, 1.5, "Invalid target %s should fail immediately" % bad_target)
+
+        # 5. Delayed .sid file appearing within startup window (after ~0.25s) succeeds!
+        delayed_sid = self.root / "delayed_start.sid"
+        env_delay = self.base_env()
+        srv = codex_run.SteerServer(
+            ROOT_TID,
+            lambda req: {
+                "ok": True,
+                "action": "cancel",
+                "state": "cancelling",
+                "session_id": ROOT_TID,
+                "thread_id": ROOT_TID,
+            },
+            env_delay,
+        )
+        srv.start()
+
+        def write_later():
+            time.sleep(0.25)
+            codex_run.atomic_write_text(delayed_sid, ROOT_TID + "\n")
+
+        writer = threading.Thread(target=write_later, daemon=True)
+        writer.start()
+        try:
+            delayed_res = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", str(delayed_sid), "--timeout", "5.0"],
+                env=env_delay,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(delayed_res.returncode, 0, delayed_res.stderr)
+            resp = json.loads(delayed_res.stdout.strip())
+            self.assertEqual(resp.get("state"), "cancelling")
+        finally:
+            writer.join(timeout=2.0)
+            srv.close()
+
+    def test_cancel_already_finishing_rejected_with_exit_3_and_preserves_completed_output(self):
+        out_file = self.root / "finishing_out.txt"
+        env = self.base_env(FAKE_REPLY_TEXT="COMPLETED_FINAL_OUTPUT")
+        entered_finishing = threading.Event()
+        allow_commit = threading.Event()
+        real_save_meta = codex_run.save_thread_meta
+        save_calls = [0]
+
+        def pausing_save_meta(tid, meta, environment=None):
+            save_calls[0] += 1
+            # First call is initial new-thread metadata (rid==2); second call is final commit in finishing state.
+            if save_calls[0] == 2:
+                entered_finishing.set()
+                allow_commit.wait(timeout=5.0)
+            return real_save_meta(tid, meta, environment)
+
+        result_holder = {}
+        captured_out = io.StringIO()
+        captured_err = io.StringIO()
+
+        def runner():
+            with mock.patch.object(codex_run, "save_thread_meta", side_effect=pausing_save_meta):
+                with mock.patch.object(sys, "stdout", captured_out):
+                    result_holder["rc"] = codex_run.run_codex_app_server(
+                        task="Quick finishing task",
+                        cwd=str(self.workspace),
+                        sandbox="read-only",
+                        model="gamma",
+                        effort="low",
+                        output_file=str(out_file),
+                        stderr=captured_err,
+                        environment=env,
+                    )
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+        try:
+            self.assertTrue(
+                entered_finishing.wait(timeout=5.0),
+                "Runner did not reach finishing commit point",
+            )
+            # Send --cancel while runner is in `finishing`: must be rejected with exit 3!
+            cancel_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cancel_proc.returncode, 3, cancel_proc.stderr)
+            self.assertIn("already finishing", cancel_proc.stderr.lower())
+            fin_resp = json.loads(cancel_proc.stdout.strip())
+            self.assertIs(fin_resp.get("ok"), False)
+            self.assertEqual(fin_resp.get("action"), "cancel")
+            self.assertEqual(fin_resp.get("state"), "already_finishing")
+            self.assertEqual(fin_resp.get("session_id"), ROOT_TID)
+            self.assertEqual(fin_resp.get("thread_id"), ROOT_TID)
+            self.assertIn("already finishing", str(fin_resp.get("error", "")).lower())
+        finally:
+            allow_commit.set()
+            t.join(timeout=5.0)
+
+        self.assertEqual(result_holder.get("rc"), 0, captured_err.getvalue())
+        self.assertEqual(captured_out.getvalue().strip(), "COMPLETED_FINAL_OUTPUT")
+        self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "COMPLETED_FINAL_OUTPUT")
+
+    def test_cancel_cleanup_failure_exits_1_with_cleanup_complete_false_meta(self):
+        out_file = self.root / "cleanup_fail_out.txt"
+        out_file.write_text("UNTOUCHED_OUT\n", encoding="utf-8")
+        env = self.base_env(FAKE_CODEX_MODE="hold_timeout")
+        real_stop = codex_run.stop_process_group
+        spawned_procs = []
+
+        def fake_failed_stop(proc, grace_seconds=codex_run.PROCESS_KILL_GRACE_SECONDS, pgid=None):
+            if proc is not None:
+                spawned_procs.append(proc)
+            return False
+
+        result_holder = {}
+        captured_out = io.StringIO()
+        captured_err = io.StringIO()
+
+        def runner():
+            with mock.patch.object(codex_run, "stop_process_group", side_effect=fake_failed_stop):
+                with mock.patch.object(sys, "stdout", captured_out):
+                    result_holder["rc"] = codex_run.run_codex_app_server(
+                        task="Cleanup fail task",
+                        cwd=str(self.workspace),
+                        sandbox="read-only",
+                        model="gamma",
+                        effort="low",
+                        output_file=str(out_file),
+                        stderr=captured_err,
+                        environment=env,
+                    )
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if codex_run.active_meta_path(ROOT_TID, env).is_file():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(codex_run.active_meta_path(ROOT_TID, env).is_file())
+
+            cancel_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(cancel_proc.returncode, 0, cancel_proc.stderr)
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(result_holder.get("rc"), 1)
+            self.assertEqual(captured_out.getvalue().strip(), "")
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "UNTOUCHED_OUT\n")
+            meta = self._extract_meta(captured_err.getvalue())
+            self.assertIsNotNone(meta, captured_err.getvalue())
+            self.assertEqual(meta.get("status"), "cancelled")
+            self.assertEqual(meta.get("reason"), "process_group_cleanup_failed")
+            self.assertIs(meta.get("cleanup_complete"), False)
+            self.assertEqual(meta.get("cancel_reason"), "cancelled_by_request")
+        finally:
+            for p in spawned_procs:
+                real_stop(p, grace_seconds=0.2)
+                for pipe in (p.stdin, p.stdout, p.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+
+    def test_cancel_wins_terminal_lock_after_turn_completed_aborts_output_and_exits_143(self):
+        out_file = self.root / "race_out.txt"
+        out_file.write_text("KEEP_BEFORE_RACE\n", encoding="utf-8")
+        env = self.base_env(FAKE_REPLY_TEXT="MUST_NOT_BE_WRITTEN")
+        real_loads = codex_run.json.loads
+        triggered = [False]
+
+        def racing_loads(text, *args, **kwargs):
+            obj = real_loads(text, *args, **kwargs)
+            if (
+                not triggered[0]
+                and isinstance(obj, dict)
+                and obj.get("method") == "turn/completed"
+                and (obj.get("params") or {}).get("threadId") == ROOT_TID
+            ):
+                triggered[0] = True
+                # Cancel wins state_lock right before main loop finishes turn/completed and transitions to finishing.
+                c_resp = codex_run.cancel_active_run(ROOT_TID, environment=env)
+                self.assertEqual(c_resp.get("state"), "cancelling")
+            return obj
+
+        captured_out = io.StringIO()
+        captured_err = io.StringIO()
+        with mock.patch.object(codex_run.json, "loads", side_effect=racing_loads):
+            with mock.patch.object(sys, "stdout", captured_out):
+                rc = codex_run.run_codex_app_server(
+                    task="Racing completion task",
+                    cwd=str(self.workspace),
+                    sandbox="read-only",
+                    model="gamma",
+                    effort="low",
+                    output_file=str(out_file),
+                    stderr=captured_err,
+                    environment=env,
+                )
+
+        self.assertTrue(triggered[0], "Racing hook did not fire on turn/completed")
+        self.assertEqual(rc, 143, captured_err.getvalue())
+        self.assertEqual(captured_out.getvalue().strip(), "")
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "KEEP_BEFORE_RACE\n")
+        meta = self._extract_meta(captured_err.getvalue())
+        self.assertIsNotNone(meta, captured_err.getvalue())
+        self.assertEqual(meta.get("status"), "cancelled")
+        self.assertEqual(meta.get("reason"), "cancelled_by_request")
+        self.assertIs(meta.get("cleanup_complete"), True)
+
+    def test_cancel_cli_mutual_exclusions_anti_nesting_and_nonblocking_stdin(self):
+        env = self.base_env()
+        prompt_file = self.root / "cancel_prompt.txt"
+        prompt_file.write_text("Prompt text", encoding="utf-8")
+
+        # 1. All mutually exclusive flags + compat aliases -> exit 2
+        conflict_cases = (
+            ["--cancel", ROOT_TID, "--resume", ROOT_TID],
+            ["--cancel", ROOT_TID, "--steer", ROOT_TID],
+            ["--cancel", ROOT_TID, "--list-models"],
+            ["--cancel", ROOT_TID, "--profile", "deepseek"],
+            ["--cancel", ROOT_TID, "positional task"],
+            ["--cancel", ROOT_TID, "--prompt-file", str(prompt_file)],
+            ["--cancel", ROOT_TID, "-m", "gamma"],
+            ["--cancel", ROOT_TID, "-e", "low"],
+            ["--cancel", ROOT_TID, "-C", str(self.workspace)],
+            ["--cancel", ROOT_TID, "-s", "read-only"],
+            ["--cancel", ROOT_TID, "--write"],
+            ["--cancel", ROOT_TID, "--yolo"],
+            ["--cancel", ROOT_TID, "--session-id-file", str(self.root / "a.sid")],
+            ["--cancel", ROOT_TID, "--thread-id-file", str(self.root / "b.sid")],
+            ["--cancel", ROOT_TID, "--conversation-file", str(self.root / "c.sid")],
+            ["--cancel", ROOT_TID, "-o", str(self.root / "out.txt")],
+            ["--cancel", ROOT_TID, "--timeout", "0"],
+            ["--cancel", ROOT_TID, "--timeout", "-1"],
+            ["--cancel", ROOT_TID, "--timeout", "nan"],
+            ["--cancel", ROOT_TID, "--timeout", "inf"],
+            ["--cancel", ROOT_TID, "--timeout", "-inf"],
+        )
+        for bad_args in conflict_cases:
+            res = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH)] + bad_args,
+                env=self.base_env(CODEX_RUN_ACTIVE="1"),
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                res.returncode,
+                2,
+                "Expected exit 2 for %r (even when nested); got %d stderr=%s"
+                % (bad_args, res.returncode, res.stderr),
+            )
+
+        # 2. All three anti-nesting markers reject --cancel with exit 1.
+        srv = codex_run.SteerServer(
+            ROOT_TID,
+            lambda req: {"ok": True, "action": "cancel", "state": "cancelling", "session_id": ROOT_TID},
+            env,
+        )
+        srv.start()
+        try:
+            for marker in ("CODEX_RUN_ACTIVE", "CLAUDE_RUN_ACTIVE", "AGY_RUN_ACTIVE"):
+                nested = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                    env=self.base_env(**{marker: "1"}),
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(nested.returncode, 1, "marker=%s stderr=%s" % (marker, nested.stderr))
+                self.assertIn(marker, nested.stderr)
+
+            # 3. --cancel MUST NOT block reading from an open stdin pipe that never closes!
+            r_fd, w_fd = os.pipe()
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                    stdin=r_fd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    text=True,
+                )
+                out, err = proc.communicate(timeout=3.0)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertEqual(json.loads(out.strip()).get("state"), "cancelling")
+            finally:
+                os.close(r_fd)
+                os.close(w_fd)
+        finally:
+            srv.close()
+
+    def test_control_socket_action_whitelist_legacy_compat_old_server_and_timeouts(self):
+        env = self.base_env()
+        received = []
+
+        def recorder(req):
+            received.append(req)
+            if req.get("action") == "cancel":
+                return {
+                    "ok": True,
+                    "action": "cancel",
+                    "state": "cancelling",
+                    "session_id": ROOT_TID,
+                    "thread_id": ROOT_TID,
+                }
+            return {"ok": True, "action": req.get("action"), "echo": req.get("text")}
+
+        srv = codex_run.SteerServer(ROOT_TID, recorder, env)
+        srv.start()
+        try:
+            def send_raw(obj):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(3.0)
+                    s.connect(str(srv.sock_path))
+                    s.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+                    data = b""
+                    while b"\n" not in data:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                return json.loads(data.decode("utf-8").strip())
+
+            # Unknown action, explicit null action, and missing action without text must be rejected.
+            for bad_payload in (
+                {"action": "bogus"},
+                {"action": "interrupt", "text": "x"},
+                {"action": ""},
+                {"action": None, "text": "should_not_default_to_steer"},
+                {"action": 123},
+                {},
+            ):
+                resp = send_raw(bad_payload)
+                self.assertFalse(resp.get("ok"), bad_payload)
+                self.assertIn("unknown action", str(resp.get("error", "")).lower())
+
+            # Non-string or blank steer text must be rejected before enqueueing to handler.
+            for bad_text_payload in (
+                {"action": "steer", "text": 123},
+                {"action": "steer", "text": {"nested": "obj"}},
+                {"action": "steer", "text": ["list"]},
+                {"action": "steer", "text": None},
+                {"action": "steer", "text": "   "},
+                {"action": "steer"},
+                {"text": 456},
+                {"text": "   "},
+            ):
+                resp = send_raw(bad_text_payload)
+                self.assertFalse(resp.get("ok"), bad_text_payload)
+                self.assertEqual(resp.get("status"), "not_sent", bad_text_payload)
+                self.assertEqual(received, [], "Invalid steer payload must not reach handler: %r" % (bad_text_payload,))
+
+            # Legacy client without `action` but with `text` is normalized to "steer".
+            legacy_resp = send_raw({"text": "LEGACY_STEER_OK"})
+            self.assertTrue(legacy_resp.get("ok"), legacy_resp)
+            self.assertEqual(legacy_resp.get("action"), "steer")
+            self.assertEqual(legacy_resp.get("echo"), "LEGACY_STEER_OK")
+
+            # Explicit cancel is allowed.
+            cancel_resp = send_raw({"action": "cancel"})
+            self.assertTrue(cancel_resp.get("ok"), cancel_resp)
+            self.assertEqual(cancel_resp.get("state"), "cancelling")
+            self.assertEqual([r.get("action") for r in received], ["steer", "cancel"])
+        finally:
+            srv.close()
+
+        # Old server returning "invalid steer request action", "unknown action", or real legacy
+        # codex-run "Empty steer message." -> exit 1 readable error.
+        for old_err in (
+            "invalid steer request action",
+            "unknown action: 'cancel'",
+            "Empty steer message.",
+        ):
+            old_srv = codex_run.SteerServer(
+                ROOT_TID,
+                lambda req, msg=old_err: {"ok": False, "error": msg},
+                env,
+            )
+            old_srv.start()
+            try:
+                old_cli = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(old_cli.returncode, 1, old_cli.stdout)
+                self.assertIn("older version that does not support --cancel", old_cli.stderr)
+            finally:
+                old_srv.close()
+
+        # Post-send timeout (server accepts and hangs without replying) -> exit 1 (status unknown).
+        hang_release = threading.Event()
+        hang_srv = codex_run.SteerServer(
+            ROOT_TID,
+            lambda req: (hang_release.wait(timeout=3.0), {"ok": True, "state": "cancelling"})[1],
+            env,
+        )
+        hang_srv.start()
+        try:
+            post_to = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID, "--timeout", "0.2"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(post_to.returncode, 1, post_to.stderr)
+            self.assertIn("status is unknown", post_to.stderr.lower())
+        finally:
+            hang_release.set()
+            hang_srv.close()
+
+        # Unsafe socket path (e.g., untrusted dir in active meta) -> exit 1 (NOT 3).
+        codex_run.atomic_write_text(
+            codex_run.active_meta_path(ROOT_TID, env),
+            json.dumps({"thread_id": ROOT_TID, "socket_path": "/tmp/untrusted-dir-nope/x.sock"}) + "\n",
+        )
+        unsafe_cli = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(unsafe_cli.returncode, 1, unsafe_cli.stderr)
+        self.assertIn("outside trusted", unsafe_cli.stderr.lower())
+
+        # Pre-send connect timeout -> exit 124.
+        with mock.patch.object(codex_run, "_validate_steer_socket_path"):
+            with mock.patch.object(
+                codex_run.socket.socket,
+                "connect",
+                side_effect=socket.timeout("simulated connect timeout"),
+            ):
+                with mock.patch.dict(os.environ, env, clear=True):
+                    captured_err = io.StringIO()
+                    with mock.patch.object(sys, "stderr", captured_err):
+                        rc = codex_run.main(["--cancel", ROOT_TID, "--timeout", "1.0"])
+        self.assertEqual(rc, 124, captured_err.getvalue())
+
+    def test_exception_exit_and_cancel_race_atomic_under_single_lock(self):
+        # Order A: --cancel acquires state_lock BEFORE CodexRunError handler commits failure.
+        # Client receives exit 0 (state="cancelling") and runner converges on cancelled (exit 143 + META).
+        env_a = self.base_env(FAKE_CODEX_MODE="hold_timeout")
+        out_a = self.root / "race_exc_a.out"
+        out_a.write_text("KEEP_A\n", encoding="utf-8")
+        server_ready_a = threading.Event()
+        allow_exc_a = threading.Event()
+        real_write_line = codex_run.write_line_utf8
+
+        def fail_after_cancel_write(text, stream):
+            if str(text).startswith("CODEX_THREAD_ID="):
+                server_ready_a.set()
+                allow_exc_a.wait(timeout=5.0)
+                raise codex_run.CodexRunError("simulated mid-run error after cancel")
+            return real_write_line(text, stream)
+
+        holder_a = {}
+        err_a = io.StringIO()
+        stdout_a = io.StringIO()
+
+        def runner_a():
+            with mock.patch.object(codex_run, "write_line_utf8", side_effect=fail_after_cancel_write):
+                with mock.patch.object(sys, "stdout", stdout_a):
+                    try:
+                        holder_a["rc"] = codex_run.run_codex_app_server(
+                            task="Race cancel first",
+                            cwd=str(self.workspace),
+                            sandbox="read-only",
+                            model="gamma",
+                            effort="low",
+                            output_file=str(out_a),
+                            stderr=err_a,
+                            environment=env_a,
+                        )
+                    except Exception as exc:
+                        holder_a["exc"] = exc
+
+        t_a = threading.Thread(target=runner_a, daemon=True)
+        t_a.start()
+        try:
+            self.assertTrue(server_ready_a.wait(timeout=5.0), "SteerServer did not become ready")
+            c_a = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                env=env_a,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(c_a.returncode, 0, c_a.stderr)
+            self.assertEqual(json.loads(c_a.stdout.strip()).get("state"), "cancelling")
+        finally:
+            allow_exc_a.set()
+            t_a.join(timeout=10.0)
+
+        self.assertFalse(t_a.is_alive())
+        self.assertNotIn("exc", holder_a)
+        self.assertEqual(holder_a.get("rc"), 143, err_a.getvalue())
+        self.assertEqual(out_a.read_text(encoding="utf-8"), "KEEP_A\n")
+        meta_a = self._extract_meta(err_a.getvalue())
+        self.assertIsNotNone(meta_a, err_a.getvalue())
+        self.assertEqual(meta_a.get("status"), "cancelled")
+        self.assertEqual(meta_a.get("reason"), "cancelled_by_request")
+        self.assertIs(meta_a.get("cleanup_complete"), True)
+
+        # Order B: CodexRunError handler acquires state_lock FIRST and commits failed + loop_closed.
+        # While SteerServer is still open before finally closes it, --cancel MUST be rejected
+        # with exit 3 + structured JSON `already_finishing`, and runner raises CodexRunError.
+        env_b = self.base_env(FAKE_CODEX_MODE="hold_timeout")
+        exc_committed_b = threading.Event()
+        allow_cleanup_b = threading.Event()
+        real_stop_pg = codex_run.stop_process_group
+
+        def fail_immediately_write(text, stream):
+            if str(text).startswith("CODEX_THREAD_ID="):
+                raise codex_run.CodexRunError("simulated mid-run error before cancel")
+            return real_write_line(text, stream)
+
+        def pausing_stop_pg(proc, grace_seconds=codex_run.PROCESS_KILL_GRACE_SECONDS, pgid=None):
+            exc_committed_b.set()
+            allow_cleanup_b.wait(timeout=5.0)
+            return real_stop_pg(proc, grace_seconds=grace_seconds, pgid=pgid)
+
+        holder_b = {}
+        err_b = io.StringIO()
+        stdout_b = io.StringIO()
+
+        def runner_b():
+            with mock.patch.object(codex_run, "write_line_utf8", side_effect=fail_immediately_write):
+                with mock.patch.object(codex_run, "stop_process_group", side_effect=pausing_stop_pg):
+                    with mock.patch.object(sys, "stdout", stdout_b):
+                        try:
+                            holder_b["rc"] = codex_run.run_codex_app_server(
+                                task="Race exception first",
+                                cwd=str(self.workspace),
+                                sandbox="read-only",
+                                model="gamma",
+                                effort="low",
+                                stderr=err_b,
+                                environment=env_b,
+                            )
+                        except codex_run.CodexRunError as exc:
+                            holder_b["exc"] = exc
+
+        t_b = threading.Thread(target=runner_b, daemon=True)
+        t_b.start()
+        try:
+            self.assertTrue(
+                exc_committed_b.wait(timeout=5.0),
+                "Exception handler did not reach cleanup barrier",
+            )
+            c_b = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                env=env_b,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(c_b.returncode, 3, c_b.stderr)
+            resp_b = json.loads(c_b.stdout.strip())
+            self.assertIs(resp_b.get("ok"), False)
+            self.assertEqual(resp_b.get("action"), "cancel")
+            self.assertEqual(resp_b.get("state"), "already_finishing")
+            self.assertIn("already finishing", str(resp_b.get("error", "")).lower())
+        finally:
+            allow_cleanup_b.set()
+            t_b.join(timeout=10.0)
+
+        self.assertFalse(t_b.is_alive())
+        self.assertIn("exc", holder_b)
+        self.assertIn("simulated mid-run error before cancel", str(holder_b["exc"]))
+        self.assertIsNone(self._extract_meta(err_b.getvalue()))
+
+    def test_cancel_accepted_then_signal_still_runs_cancel_finalization(self):
+        real_write_line = codex_run.write_line_utf8
+        real_stop = codex_run.stop_process_group
+
+        cases = (
+            ("sigint_clean", lambda: KeyboardInterrupt(), True, 143, "cancelled_by_request"),
+            ("sigterm_clean", lambda: codex_run.Cancelled(signal.SIGTERM), True, 143, "cancelled_by_request"),
+            ("sigint_cleanup_fail", lambda: KeyboardInterrupt(), False, 1, "process_group_cleanup_failed"),
+            ("sigterm_cleanup_fail", lambda: codex_run.Cancelled(signal.SIGTERM), False, 1, "process_group_cleanup_failed"),
+        )
+        for label, exc_factory, cleanup_ok, expected_rc, expected_reason in cases:
+            env = self.base_env(FAKE_CODEX_MODE="hold_timeout")
+            out_file = self.root / ("sig_after_cancel_%s.out" % label)
+            out_file.write_text("KEEP_%s\n" % label, encoding="utf-8")
+            server_ready = threading.Event()
+            allow_signal_exc = threading.Event()
+            spawned_procs = []
+
+            def hooked_write(text, stream):
+                if str(text).startswith("CODEX_THREAD_ID="):
+                    server_ready.set()
+                    allow_signal_exc.wait(timeout=5.0)
+                    raise exc_factory()
+                return real_write_line(text, stream)
+
+            def hooked_stop(proc, grace_seconds=codex_run.PROCESS_KILL_GRACE_SECONDS, pgid=None):
+                if proc is not None:
+                    spawned_procs.append(proc)
+                if cleanup_ok:
+                    return real_stop(proc, grace_seconds=grace_seconds, pgid=pgid)
+                return False
+
+            holder = {}
+            captured_err = io.StringIO()
+            captured_out = io.StringIO()
+
+            def runner():
+                with mock.patch.object(codex_run, "write_line_utf8", side_effect=hooked_write):
+                    with mock.patch.object(codex_run, "stop_process_group", side_effect=hooked_stop):
+                        with mock.patch.object(sys, "stdout", captured_out):
+                            try:
+                                holder["rc"] = codex_run.run_codex_app_server(
+                                    task="Signal after cancel %s" % label,
+                                    cwd=str(self.workspace),
+                                    sandbox="read-only",
+                                    model="gamma",
+                                    effort="low",
+                                    output_file=str(out_file),
+                                    stderr=captured_err,
+                                    environment=env,
+                                )
+                            except BaseException as exc:
+                                holder["exc"] = exc
+
+            t = threading.Thread(target=runner, daemon=True)
+            t.start()
+            try:
+                self.assertTrue(
+                    server_ready.wait(timeout=5.0),
+                    "%s: SteerServer did not become ready" % label,
+                )
+                c_proc = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(c_proc.returncode, 0, "%s: %s" % (label, c_proc.stderr))
+                self.assertEqual(json.loads(c_proc.stdout.strip()).get("state"), "cancelling")
+            finally:
+                allow_signal_exc.set()
+                t.join(timeout=10.0)
+                if not cleanup_ok:
+                    for p in spawned_procs:
+                        real_stop(p, grace_seconds=0.2)
+                        for pipe in (p.stdin, p.stdout, p.stderr):
+                            if pipe is not None:
+                                try:
+                                    pipe.close()
+                                except OSError:
+                                    pass
+
+            self.assertFalse(t.is_alive(), "%s: runner thread hung" % label)
+            self.assertNotIn("exc", holder, "%s: unexpected escaped exception %r" % (label, holder.get("exc")))
+            self.assertEqual(holder.get("rc"), expected_rc, "%s: %s" % (label, captured_err.getvalue()))
+            self.assertEqual(captured_out.getvalue().strip(), "", label)
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "KEEP_%s\n" % label)
+            meta = self._extract_meta(captured_err.getvalue())
+            self.assertIsNotNone(meta, "%s: missing CODEX_RUN_META in %s" % (label, captured_err.getvalue()))
+            self.assertEqual(meta.get("status"), "cancelled", label)
+            self.assertEqual(meta.get("reason"), expected_reason, label)
+            self.assertIs(meta.get("cleanup_complete"), cleanup_ok, label)
+            if not cleanup_ok:
+                self.assertEqual(meta.get("cancel_reason"), "cancelled_by_request", label)
+
+        # Conversely, when KeyboardInterrupt or Cancelled(SIGTERM) wins BEFORE --cancel,
+        # original 130 / re-raised Cancelled semantics are preserved and late --cancel gets exit 3.
+        for label, exc_factory in (
+            ("sigint_first", lambda: KeyboardInterrupt()),
+            ("sigterm_first", lambda: codex_run.Cancelled(signal.SIGTERM)),
+        ):
+            env = self.base_env(FAKE_CODEX_MODE="hold_timeout")
+            sig_committed = threading.Event()
+            allow_cleanup = threading.Event()
+
+            def fail_sig_write(text, stream):
+                if str(text).startswith("CODEX_THREAD_ID="):
+                    raise exc_factory()
+                return real_write_line(text, stream)
+
+            def pause_stop(proc, grace_seconds=codex_run.PROCESS_KILL_GRACE_SECONDS, pgid=None):
+                sig_committed.set()
+                allow_cleanup.wait(timeout=5.0)
+                return real_stop(proc, grace_seconds=grace_seconds, pgid=pgid)
+
+            holder = {}
+            captured_err = io.StringIO()
+
+            def runner():
+                with mock.patch.object(codex_run, "write_line_utf8", side_effect=fail_sig_write):
+                    with mock.patch.object(codex_run, "stop_process_group", side_effect=pause_stop):
+                        try:
+                            holder["rc"] = codex_run.run_codex_app_server(
+                                task="Signal first %s" % label,
+                                cwd=str(self.workspace),
+                                sandbox="read-only",
+                                model="gamma",
+                                effort="low",
+                                stderr=captured_err,
+                                environment=env,
+                            )
+                        except BaseException as exc:
+                            holder["exc"] = exc
+
+            t = threading.Thread(target=runner, daemon=True)
+            t.start()
+            try:
+                self.assertTrue(sig_committed.wait(timeout=5.0), "%s: barrier missed" % label)
+                late_c = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), "--cancel", ROOT_TID],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(late_c.returncode, 3, "%s: %s" % (label, late_c.stderr))
+                self.assertEqual(json.loads(late_c.stdout.strip()).get("state"), "already_finishing")
+            finally:
+                allow_cleanup.set()
+                t.join(timeout=10.0)
+
+            self.assertFalse(t.is_alive(), label)
+            self.assertIsNone(self._extract_meta(captured_err.getvalue()), label)
+            if label == "sigint_first":
+                self.assertNotIn("exc", holder)
+                self.assertEqual(holder.get("rc"), 130)
+            else:
+                self.assertIsInstance(holder.get("exc"), codex_run.Cancelled)
+                self.assertEqual(holder["exc"].signum, signal.SIGTERM)
 
     def test_python38_ast_and_stdlib_compatibility(self):
         source = SCRIPT_PATH.read_text(encoding="utf-8")

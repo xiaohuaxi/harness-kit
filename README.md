@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Standalone CLI tools, skills, hooks, agent-executable guides, and reusable building blocks for **Claude Code**, **Codex**, and **Antigravity (`agy`)**.
+Standalone CLI tools, skills, hooks, custom agent roles, agent-executable guides, and reusable building blocks for **Claude Code**, **Codex**, and **Antigravity (`agy`)**.
 
 > Every module here is self-contained with zero third-party dependencies (Python standard library / stock Bash only), designed to drop directly into your existing coding agent setup without adopting a monolithic dotfiles repository.
 
@@ -24,11 +24,12 @@ Standalone CLI tools, skills, hooks, agent-executable guides, and reusable build
 | **Hooks** | `claude-skill-recovery` | Fail-open `SessionStart` (`matcher: "compact"`) post-compaction skill governance & recovery hook for Claude Code, complementing native `invoked_skills` with candidate lists, `>20K` truncation alerts, and two-branch state tracking so the model decides what to keep, reload via `Read`, or drop. | [`hooks/claude-skill-recovery/README.md`](hooks/claude-skill-recovery/README.md) |
 | **Hooks** | `codex-agent-depth-guard` | Fail-closed `PreToolUse` recursion depth guard hook for Codex CLI multi-agent (`multi_agent_v2`), capping `spawn_agent` nesting depth with authoritative transcript checks. | [`hooks/codex-agent-depth-guard/README.md`](hooks/codex-agent-depth-guard/README.md) |
 | **Hooks** | `codex-skill-recovery` | Fail-open `SessionStart` (`compact|resume`) post-compaction skill recovery hook for Codex CLI, surfacing candidate skills and context usage under a hard token budget so the model decides what to reload or drop. | [`hooks/codex-skill-recovery/README.md`](hooks/codex-skill-recovery/README.md) |
-| **Skills** | `agy-run` | Cross-agent skill and pure-stdlib Python runner for bounded Antigravity (`agy acp`) tasks with `--resume`, live `--steer`, three-tier sandbox checks, and `--list-models`. | [`skills/agy-run/README.md`](skills/agy-run/README.md) |
+| **Skills** | `agy-run` | Cross-agent skill and pure-stdlib Python runner for bounded Antigravity (`agy acp`) tasks with `--resume`, live `--steer`, `--cancel`, three-tier sandbox checks, and `--list-models`. | [`skills/agy-run/README.md`](skills/agy-run/README.md) |
 | **Skills** | `claude-repo-memory-setup` | Zero-dependency skill and Bash utility to safely move Claude Code's project auto-memory into `<repo>/.agents/memory/` and symlink it back with fail-closed Git/SVN boundary guards. | [`skills/claude-repo-memory-setup/README.md`](skills/claude-repo-memory-setup/README.md) |
-| **Skills** | `claude-run` | Cross-agent skill and pure-stdlib Python runner for bounded `claude -p` (`stream-json`) tasks with `--resume`, live `--steer`, background task draining, three-tier sandboxing, external profiles, and `--list-models`. | [`skills/claude-run/README.md`](skills/claude-run/README.md) |
-| **Skills** | `codex-run` | Cross-agent skill and pure-stdlib Python runner for bounded `codex app-server` tasks with `--resume`, live `--steer`, anti-early-exit subagent draining, external profiles, and `--list-models`. | [`skills/codex-run/README.md`](skills/codex-run/README.md) |
+| **Skills** | `claude-run` | Cross-agent skill and pure-stdlib Python runner for bounded `claude -p` (`stream-json`) tasks with `--resume`, live `--steer`, `--cancel`, background task draining, three-tier sandboxing, external profiles, and `--list-models`. | [`skills/claude-run/README.md`](skills/claude-run/README.md) |
+| **Skills** | `codex-run` | Cross-agent skill and pure-stdlib Python runner for bounded `codex app-server` tasks with `--resume`, live `--steer`, `--cancel`, anti-early-exit subagent draining, external profiles, and `--list-models`. | [`skills/codex-run/README.md`](skills/codex-run/README.md) |
 | **Skills** | `gemini-image` | Cross-agent skill and pure-stdlib Python CLI for Gemini API (Nano Banana 3) image generation, multi-reference/masked editing, layered SVG, and 2K/4K/8K upscaling via `GEMINI_API_KEY`. | [`skills/gemini-image/README.md`](skills/gemini-image/README.md) |
+| **Agents** | `codex-runner` | Lightweight model-agnostic Codex CLI (`multi_agent_v2`) custom agent role (`runner`) that runs long foreground commands (such as `agy-run`, `claude-run`, `codex-run`) to completion and wakes `wait_agent`. | [`agents/codex-runner/README.md`](agents/codex-runner/README.md) |
 | **Guides** | `google-ai-perks` | Agent-executable guide to inspect, claim, configure, and verify Google AI Pro / Ultra subscription perks (Cloud credits, Colab GPU CU, Flow, Drive, YouTube, etc.). | [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) |
 
 ---
@@ -313,7 +314,7 @@ python3 ~/.claude/skills/claude-run/scripts/claude_run.py --list-models
 python3 ~/.claude/skills/codex-run/scripts/codex_run.py --list-models
 ```
 
-Full flags (`--write`, `--yolo`, `--resume`, `--steer`, `--profile`), sandbox scope, and architecture notes are in each skill's README:
+Full flags (`--write`, `--yolo`, `--resume`, `--steer`, `--cancel`, `--profile`), sandbox scope, and architecture notes are in each skill's README:
 - [`skills/agy-run/README.md`](skills/agy-run/README.md)
 - [`skills/claude-run/README.md`](skills/claude-run/README.md)
 - [`skills/codex-run/README.md`](skills/codex-run/README.md)
@@ -356,7 +357,20 @@ python3 ~/.claude/skills/gemini-image/scripts/gemini_image.py generate \
 
 Full capabilities (up to 14 reference images, binary PNG `--mask` edits, `--search` grounding, `--thinking`, safety guardrails) are in [`skills/gemini-image/README.md`](skills/gemini-image/README.md).
 
-### 13. Agent Guides (`guides/google-ai-perks`)
+### 13. Codex Custom Agent Role (`agents/codex-runner`)
+
+Installs a model-agnostic `runner` subagent role (locking `low` reasoning effort and trimming unused capabilities) so a Codex `multi_agent_v2` parent session can run external CLIs (`agy-run`, `claude-run`, `codex-run`) alongside native subagents on the unified `wait_agent` bus while sending `--steer` / `--cancel` directly via `.sid` files. Copy `runner.toml` as a **regular file** (do **not** symlink—Codex opens role files with `O_NOFOLLOW` at `spawn_agent` runtime):
+
+```bash
+CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+mkdir -p "$CODEX_DIR/agents"
+cp agents/codex-runner/runner.toml "$CODEX_DIR/agents/runner.toml"
+codex debug prompt-input | grep -F "runner"
+```
+
+Full usage pattern, fallback notes, and verification details are in [`agents/codex-runner/README.md`](agents/codex-runner/README.md).
+
+### 14. Agent Guides (`guides/google-ai-perks`)
 
 Point your AI agent (Antigravity / Claude Code / Codex) to [`guides/google-ai-perks/google-ai-perks-agent-guide.md`](guides/google-ai-perks/google-ai-perks-agent-guide.md) and ask it to inspect, claim, configure, and verify your Google AI subscription perks. See [`guides/google-ai-perks/README.md`](guides/google-ai-perks/README.md) for details.
 
@@ -367,6 +381,7 @@ Point your AI agent (Antigravity / Claude Code / Codex) to [`guides/google-ai-pe
 Each tool, hook, and skill includes standalone unit tests using Python's built-in `unittest`:
 
 ```bash
+python3 agents/codex-runner/test_runner_role.py -v
 python3 tools/agy-quota-wakeup/test_agy_quota_wakeup.py -v
 python3 tools/agy-statusline/test_agy_statusline.py -v
 python3 tools/claude-statusline/test_claude_statusline.py -v

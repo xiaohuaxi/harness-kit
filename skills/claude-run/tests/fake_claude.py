@@ -553,13 +553,16 @@ class _FakeClaudeProcess:
     def _run_basic(self) -> int:
         u1 = self.user_frames[0]
         self.send_replay(u1)
+        if self.spec.get("mutate_before_ready"):
+            self.apply_workspace_mutations()
         _touch_file(self.spec.get("ready_file"), "running\n")
         if self.spec.get("wait_barrier"):
             _wait_file(self.spec["wait_barrier"], timeout=10.0)
         if self.spec.get("sleep_seconds"):
             time.sleep(float(self.spec["sleep_seconds"]))
 
-        self.apply_workspace_mutations()
+        if not self.spec.get("mutate_before_ready"):
+            self.apply_workspace_mutations()
 
         if self.spec.get("subagent_noise"):
             self.send_frame({

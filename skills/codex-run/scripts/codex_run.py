@@ -28,11 +28,15 @@ import uuid
 from pathlib import Path
 
 DEFAULT_TIMEOUT_SECONDS = 3600.0
+DEFAULT_CANCEL_TIMEOUT_SECONDS = 15.0
 DEFAULT_SANDBOX = "read-only"
 SANDBOX_CHOICES = ("read-only", "workspace-write", "danger-full-access")
 PROCESS_KILL_GRACE_SECONDS = 2.0
 MAX_AUTO_CONTINUES = 3
 STEER_WAIT_TIMEOUT = 4.5
+STEER_MAX_CONCURRENT_CONNS = 16
+SID_FILE_WAIT_MAX_SECONDS = 3.0
+SID_FILE_POLL_INTERVAL_SECONDS = 0.1
 SOCKET_PATH_MAX_BYTES = 95
 
 ACTIVE_MARKERS = ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE")
@@ -41,6 +45,9 @@ FALSY_STRINGS = frozenset({"", "0", "false", "no", "off"})
 
 PROFILE_PATTERN = re.compile(r"[A-Za-z0-9_-]+\Z")
 EFFORT_PATTERN = re.compile(r"[a-z]+\Z")
+UUID_LITERAL_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
 SECRET_NAME_PATTERN = re.compile(
     r"(?:^|_)(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|"
     r"COOKIE|AUTH|BEARER|DATABASE_URL|DSN|SESSION)(?:_|$)",
@@ -120,6 +127,18 @@ OPT_OUT_NOTIFICATIONS = [
 
 class CodexRunError(Exception):
     """A user-facing codex-run failure."""
+
+
+class NoActiveRunError(CodexRunError):
+    """Target thread/session has no active running turn (maps to exit 3 for --cancel)."""
+
+    def __init__(self, message, response=None):
+        super().__init__(message)
+        self.response = response
+
+
+class ControlTimeoutError(CodexRunError):
+    """Timed out before sending a control request (maps to exit 124 for --cancel)."""
 
 
 class Cancelled(BaseException):
@@ -397,20 +416,98 @@ def validate_thread_id(value):
     try:
         return str(uuid.UUID(str(value).strip()))
     except (AttributeError, TypeError, ValueError) as exc:
-        raise CodexRunError("Resume/steer requires an exact Codex thread UUID.") from exc
+        raise CodexRunError("Invalid Codex session/thread UUID.") from exc
 
 
-def resolve_thread_id_arg(value):
-    candidate = str(value or "").strip()
+def _looks_like_session_id_path(candidate, expanded_path):
+    if os.path.lexists(str(expanded_path)):
+        return True
+    if "/" in candidate or "\\" in candidate or "~" in candidate:
+        return True
+    if candidate.startswith("."):
+        return True
+    if candidate.lower().endswith(".sid"):
+        return True
+    return False
+
+
+def _read_session_id_file(expanded_path, raw_label):
+    path_str = str(expanded_path)
+    if not os.path.isfile(path_str):
+        raise CodexRunError(
+            "Session ID path is not a regular file: %s" % fs_to_utf8_text(raw_label)
+        )
     try:
+        content = Path(path_str).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError as exc:
+        raise CodexRunError(
+            "Failed to read session ID file %s: %s" % (fs_to_utf8_text(raw_label), exc)
+        ) from exc
+    if not content:
+        raise CodexRunError(
+            "Session ID file %s is empty (expected a UUID)." % fs_to_utf8_text(raw_label)
+        )
+    try:
+        return str(uuid.UUID(content))
+    except ValueError as exc:
+        raise CodexRunError(
+            "Session ID file %s does not contain a valid UUID." % fs_to_utf8_text(raw_label)
+        ) from exc
+
+
+def resolve_thread_id_arg(value, environment=None, startup_cwd=None, wait_timeout=0.0):
+    candidate = str(value or "").strip()
+    if not candidate:
+        raise CodexRunError("Session/thread ID or file path cannot be empty.")
+
+    has_path_sep = "/" in candidate or "\\" in candidate
+    if not has_path_sep and UUID_LITERAL_PATTERN.fullmatch(candidate):
         return str(uuid.UUID(candidate))
-    except ValueError:
-        pass
-    path = Path(candidate).expanduser()
-    if path.is_file():
-        content = path.read_text(encoding="utf-8", errors="replace").strip()
-        return validate_thread_id(content)
-    return validate_thread_id(candidate)
+
+    expanded_path = expand_path_with_env(candidate, environment, base_dir=startup_cwd)
+    if not _looks_like_session_id_path(candidate, expanded_path):
+        try:
+            return str(uuid.UUID(candidate))
+        except ValueError as exc:
+            raise CodexRunError(
+                "Invalid session UUID or file path: %s" % fs_to_utf8_text(candidate)
+            ) from exc
+
+    if os.path.lexists(str(expanded_path)):
+        return _read_session_id_file(expanded_path, candidate)
+
+    wait_cap = 0.0
+    if wait_timeout and wait_timeout > 0:
+        wait_cap = min(SID_FILE_WAIT_MAX_SECONDS, float(wait_timeout))
+    if wait_cap > 0:
+        wait_deadline = time.monotonic() + wait_cap
+        while True:
+            rem = wait_deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(SID_FILE_POLL_INTERVAL_SECONDS, rem))
+            if os.path.lexists(str(expanded_path)):
+                if not os.path.isfile(str(expanded_path)):
+                    return _read_session_id_file(expanded_path, candidate)
+                try:
+                    content = (
+                        Path(str(expanded_path))
+                        .read_text(encoding="utf-8", errors="replace")
+                        .strip()
+                    )
+                except OSError as exc:
+                    raise CodexRunError(
+                        "Failed to read session ID file %s: %s"
+                        % (fs_to_utf8_text(candidate), exc)
+                    ) from exc
+                if not content and time.monotonic() < wait_deadline:
+                    continue
+                return _read_session_id_file(expanded_path, candidate)
+
+    raise NoActiveRunError(
+        "Session ID file does not exist (no active run or session not ready): %s"
+        % fs_to_utf8_text(candidate)
+    )
 
 
 def validate_cwd(value):
@@ -1400,28 +1497,42 @@ def process_group_alive(pgid):
     return True
 
 
-def stop_process_group(proc, grace_seconds=PROCESS_KILL_GRACE_SECONDS):
+def stop_process_group(proc, grace_seconds=PROCESS_KILL_GRACE_SECONDS, pgid=None):
+    """Terminate the child process group (SIGTERM -> SIGKILL) and confirm group exit.
+
+    Returns True when the leader is reaped and no process remains in the group.
+    """
     if proc is None:
-        return
-    try:
-        pgid = os.getpgid(proc.pid)
-    except (ProcessLookupError, PermissionError):
-        pgid = proc.pid
+        return True
+    if pgid is None:
+        pgid = getattr(proc, "_codex_run_pgid", None)
+    if pgid is None:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except (ProcessLookupError, PermissionError, OSError):
+            pgid = proc.pid
 
     if proc.poll() is not None and not process_group_alive(pgid):
-        return
+        return True
 
     for sig, wait_window in ((signal.SIGTERM, grace_seconds), (signal.SIGKILL, grace_seconds)):
         try:
             os.killpg(pgid, sig)
-        except (ProcessLookupError, PermissionError):
+        except (ProcessLookupError, PermissionError, OSError):
             if proc.poll() is not None and not process_group_alive(pgid):
-                return
+                return True
         deadline = time.monotonic() + wait_window
         while time.monotonic() < deadline:
             if proc.poll() is not None and not process_group_alive(pgid):
-                return
+                return True
             time.sleep(0.02)
+
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+    return (proc.poll() is not None) and (not process_group_alive(pgid))
 
 
 def acquire_thread_lock(thread_id, environment=None):
@@ -1553,8 +1664,54 @@ class _SteerRequest:
                 pass
 
 
+def _normalize_control_action(req):
+    if not isinstance(req, dict):
+        return None, {
+            "ok": False,
+            "cancelled": True,
+            "status": "not_sent",
+            "error": "Invalid steer request payload.",
+        }
+    if "action" not in req:
+        if "text" in req:
+            action = "steer"
+        else:
+            return None, {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "unknown action: missing action",
+            }
+    else:
+        action = req.get("action")
+        if not isinstance(action, str) or action not in ("steer", "cancel"):
+            return None, {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "unknown action: %r" % (action,),
+            }
+    if action == "steer":
+        text = req.get("text")
+        if not isinstance(text, str):
+            return None, {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "Steer text must be a non-empty string.",
+            }
+        if not text.strip():
+            return None, {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "Empty steer message.",
+            }
+    return action, None
+
+
 class SteerServer:
-    """Per-thread Unix domain socket server allowing mid-turn `codex_run.py --steer`."""
+    """Per-thread Unix domain socket server allowing mid-turn `--steer` and `--cancel`."""
 
     def __init__(self, thread_id, handler, environment=None, lock_fd=None):
         self.thread_id = thread_id
@@ -1576,6 +1733,9 @@ class SteerServer:
         self._server = None
         self._thread = None
         self._closed = False
+        self._conn_sem = threading.Semaphore(STEER_MAX_CONCURRENT_CONNS)
+        self._workers_lock = threading.Lock()
+        self._replying_workers = set()
 
     def _bind_unix_socket(self, sock_path):
         _ensure_private_dir(sock_path.parent, label="steer socket directory")
@@ -1610,7 +1770,7 @@ class SteerServer:
                 os.chmod(sp, 0o600)
             except OSError:
                 pass
-            srv.listen(4)
+            srv.listen(STEER_MAX_CONCURRENT_CONNS)
             srv.settimeout(0.2)
             return srv
         except BaseException:
@@ -1659,25 +1819,100 @@ class SteerServer:
                 continue
             except OSError:
                 break
+            if self._closed or not self._conn_sem.acquire(blocking=False):
+                try:
+                    if not self._closed:
+                        conn.settimeout(1.0)
+                        conn.sendall(
+                            (
+                                json.dumps(
+                                    {
+                                        "ok": False,
+                                        "cancelled": True,
+                                        "status": "not_sent",
+                                        "error": "Too many concurrent control connections.",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            ).encode("utf-8")
+                        )
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if self._closed:
+                    break
+                continue
+            worker = threading.Thread(
+                target=self._handle_conn,
+                args=(conn,),
+                name="codex-steer-conn",
+                daemon=True,
+            )
+            try:
+                worker.start()
+            except Exception:
+                self._conn_sem.release()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _handle_conn(self, conn):
+        cur_thread = threading.current_thread()
+        registered_replying = False
+        try:
             with conn:
                 try:
                     conn.settimeout(5.0)
-                    raw = b""
-                    while len(raw) < 1024 * 1024:
+                    raw = bytearray()
+                    too_large = False
+                    while True:
                         chunk = conn.recv(65536)
                         if not chunk:
                             break
-                        raw += chunk
-                        if b"\n" in raw:
+                        raw.extend(chunk)
+                        if len(raw) > 1024 * 1024:
+                            too_large = True
                             break
-                    req = json.loads(raw.decode("utf-8", errors="replace").strip())
-                    resp = self.handler(req)
+                        if b"\n" in chunk:
+                            break
+                    with self._workers_lock:
+                        self._replying_workers.add(cur_thread)
+                        registered_replying = True
+                    if too_large:
+                        resp = {
+                            "ok": False,
+                            "cancelled": True,
+                            "status": "not_sent",
+                            "error": "Control request exceeds 1 MiB limit.",
+                        }
+                    else:
+                        line = bytes(raw).split(b"\n", 1)[0]
+                        req = json.loads(line.decode("utf-8", errors="replace").strip())
+                        action, err_resp = _normalize_control_action(req)
+                        if err_resp is not None:
+                            resp = err_resp
+                        else:
+                            normalized_req = dict(req)
+                            normalized_req["action"] = action
+                            resp = self.handler(normalized_req)
                 except Exception as exc:
                     resp = {"ok": False, "error": str(exc)}
                 try:
+                    conn.settimeout(5.0)
                     conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
                 except OSError:
                     pass
+        finally:
+            if registered_replying:
+                with self._workers_lock:
+                    self._replying_workers.discard(cur_thread)
+            self._conn_sem.release()
 
     def close(self):
         self._closed = True
@@ -1690,6 +1925,15 @@ class SteerServer:
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
+        with self._workers_lock:
+            workers = list(self._replying_workers)
+        if workers:
+            join_deadline = time.monotonic() + 0.5
+            for worker in workers:
+                rem = join_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                worker.join(timeout=rem)
         if self._lock_fd is not None:
             uid = os.getuid()
             if self._bound_sock_path is not None:
@@ -1730,11 +1974,39 @@ def _validate_steer_socket_path(sock_file, thread_id, environment=None):
         raise CodexRunError(
             "Refusing to connect to relative steer socket path for thread %s." % thread_id
         )
+
+    active_dir = _resolve_state_root_path(environment) / "active"
+    short_dir = _short_sock_dir_path()
+    trusted_parents = set()
+    exact_allowed = set()
+    if not os.path.islink(str(active_dir)):
+        active_real = os.path.realpath(str(active_dir))
+        trusted_parents.add(active_real)
+        exact_allowed.add(os.path.join(active_real, "%s.sock" % thread_id))
+    if not os.path.islink(str(short_dir)):
+        short_real = os.path.realpath(str(short_dir))
+        trusted_parents.add(short_real)
+        exact_allowed.add(
+            os.path.join(short_real, "%s-%s.sock" % (_state_root_hash8(environment), thread_id))
+        )
+
     parent = sock_path.parent
     try:
         parent_st = os.lstat(str(parent))
     except FileNotFoundError as exc:
-        raise CodexRunError(
+        parent_real = os.path.realpath(str(parent))
+        if parent_real not in trusted_parents:
+            raise CodexRunError(
+                "Refusing to connect to steer socket outside trusted state directories: %s"
+                % fs_to_utf8_text(sock_path)
+            ) from exc
+        candidate_canon = os.path.join(parent_real, sock_path.name)
+        if candidate_canon not in exact_allowed:
+            raise CodexRunError(
+                "Refusing to connect to steer socket that does not match expected endpoint for thread %s: %s"
+                % (thread_id, fs_to_utf8_text(sock_path))
+            ) from exc
+        raise NoActiveRunError(
             "No active codex-run turn found for thread %s (socket directory not present); use --resume instead."
             % thread_id
         ) from exc
@@ -1760,21 +2032,6 @@ def _validate_steer_socket_path(sock_file, thread_id, environment=None):
             % fs_to_utf8_text(parent)
         )
 
-    active_dir = _resolve_state_root_path(environment) / "active"
-    short_dir = _short_sock_dir_path()
-    trusted_parents = set()
-    exact_allowed = set()
-    if not os.path.islink(str(active_dir)):
-        active_real = os.path.realpath(str(active_dir))
-        trusted_parents.add(active_real)
-        exact_allowed.add(os.path.join(active_real, "%s.sock" % thread_id))
-    if not os.path.islink(str(short_dir)):
-        short_real = os.path.realpath(str(short_dir))
-        trusted_parents.add(short_real)
-        exact_allowed.add(
-            os.path.join(short_real, "%s-%s.sock" % (_state_root_hash8(environment), thread_id))
-        )
-
     parent_real = os.path.realpath(str(parent))
     if parent_real not in trusted_parents:
         raise CodexRunError(
@@ -1792,7 +2049,7 @@ def _validate_steer_socket_path(sock_file, thread_id, environment=None):
     try:
         sock_st = os.lstat(str(sock_path))
     except FileNotFoundError as exc:
-        raise CodexRunError(
+        raise NoActiveRunError(
             "No active codex-run turn found for thread %s (socket not present); use --resume instead."
             % thread_id
         ) from exc
@@ -1813,22 +2070,10 @@ def _validate_steer_socket_path(sock_file, thread_id, environment=None):
         )
 
 
-def steer_active_run(thread_id, message, timeout=10.0, environment=None):
-    """Send a mid-turn steer message to a currently running codex_run.py process."""
-    env = os.environ if environment is None else environment
-    validate_not_nested(env)
-    validate_thread_id(thread_id)
-    if not message or not message.strip():
-        raise CodexRunError("Steer message cannot be empty.")
-    try:
-        timeout_val = float(timeout)
-    except (TypeError, ValueError) as exc:
-        raise CodexRunError("Steer timeout must be a finite positive number.") from exc
-    if not math.isfinite(timeout_val) or timeout_val <= 0:
-        raise CodexRunError("Steer timeout must be a finite positive number.")
-
-    meta_file = _resolve_state_root_path(env) / "active" / ("%s.json" % thread_id)
-    sock_file = _resolve_state_root_path(env) / "active" / ("%s.sock" % thread_id)
+def _resolve_active_socket_path(thread_id, env):
+    active_dir = _resolve_state_root_path(env) / "active"
+    meta_file = active_dir / ("%s.json" % thread_id)
+    sock_file = active_dir / ("%s.sock" % thread_id)
     if len(os.fsencode(str(sock_file))) > SOCKET_PATH_MAX_BYTES:
         sock_file = _fallback_socket_path(thread_id, env, ensure_dir=False)
     if meta_file.is_file():
@@ -1838,17 +2083,37 @@ def steer_active_run(thread_id, message, timeout=10.0, environment=None):
                 sock_file = Path(utf8_text_to_fs(meta["socket_path"]))
         except Exception:
             pass
+    return sock_file
+
+
+def steer_active_run(thread_id, message, timeout=10.0, environment=None, deadline=None):
+    """Send a mid-turn steer message to a currently running codex_run.py process."""
+    env = os.environ if environment is None else environment
+    validate_not_nested(env)
+    thread_id = validate_thread_id(thread_id)
+    if not message or not message.strip():
+        raise CodexRunError("Steer message cannot be empty.")
+    try:
+        timeout_val = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise CodexRunError("Steer timeout must be a finite positive number.") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise CodexRunError("Steer timeout must be a finite positive number.")
+
+    sock_file = _resolve_active_socket_path(thread_id, env)
     _validate_steer_socket_path(sock_file, thread_id, env)
-    deadline = time.monotonic() + timeout_val
+    eff_deadline = time.monotonic() + timeout_val
+    if deadline is not None:
+        eff_deadline = min(eff_deadline, float(deadline))
     sent_payload = False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            rem = deadline - time.monotonic()
+            rem = eff_deadline - time.monotonic()
             if rem <= 0:
                 raise socket.timeout("timed out before connecting to active turn socket")
             sock.settimeout(rem)
             sock.connect(str(sock_file))
-            rem = deadline - time.monotonic()
+            rem = eff_deadline - time.monotonic()
             if rem <= 0:
                 raise socket.timeout("timed out before sending steer request")
             margin = min(0.5, rem * 0.35) if rem > 0.04 else rem * 0.5
@@ -1871,7 +2136,7 @@ def steer_active_run(thread_id, message, timeout=10.0, environment=None):
             sent_payload = True
             raw = b""
             while len(raw) < 1024 * 1024:
-                rem = deadline - time.monotonic()
+                rem = eff_deadline - time.monotonic()
                 if rem <= 0:
                     raise socket.timeout("timed out waiting for steer response")
                 sock.settimeout(rem)
@@ -1911,6 +2176,151 @@ def steer_active_run(thread_id, message, timeout=10.0, environment=None):
             "Steer rejected for thread %s: %s" % (thread_id, err_msg or "unknown error")
         )
     return resp
+
+
+def cancel_active_run(
+    target,
+    timeout=DEFAULT_CANCEL_TIMEOUT_SECONDS,
+    environment=None,
+    startup_cwd=None,
+):
+    """Send a cancel request to a currently running codex_run.py process."""
+    env = os.environ if environment is None else environment
+    validate_not_nested(env)
+    try:
+        timeout_val = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise CodexRunError("Cancel timeout must be a finite positive number.") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise CodexRunError("Cancel timeout must be a finite positive number.")
+
+    deadline = time.monotonic() + timeout_val
+    thread_id = resolve_thread_id_arg(
+        target,
+        environment=env,
+        startup_cwd=startup_cwd,
+        wait_timeout=timeout_val,
+    )
+    sock_file = _resolve_active_socket_path(thread_id, env)
+    _validate_steer_socket_path(sock_file, thread_id, env)
+
+    sent_payload = False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise ControlTimeoutError(
+                    "Timed out before connecting to active turn socket for thread %s."
+                    % thread_id
+                )
+            sock.settimeout(rem)
+            try:
+                sock.connect(str(sock_file))
+            except (FileNotFoundError, ConnectionRefusedError) as exc:
+                raise NoActiveRunError(
+                    "No active codex-run turn found for thread %s (socket not accepting connections)."
+                    % thread_id
+                ) from exc
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise ControlTimeoutError(
+                    "Timed out before sending cancel request for thread %s." % thread_id
+                )
+            margin = min(0.5, rem * 0.35) if rem > 0.04 else rem * 0.5
+            server_budget = max(0.005, rem - margin)
+            deadline_epoch = time.time() + server_budget
+            payload = (
+                json.dumps(
+                    {
+                        "action": "cancel",
+                        "timeout": round(server_budget, 4),
+                        "deadline_epoch": deadline_epoch,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            sock.settimeout(rem)
+            sock.sendall(payload.encode("utf-8"))
+            sent_payload = True
+            raw = b""
+            while len(raw) < 1024 * 1024:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("timed out waiting for cancel response")
+                sock.settimeout(rem)
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                raw += chunk
+                if b"\n" in raw:
+                    break
+    except (NoActiveRunError, ControlTimeoutError):
+        raise
+    except socket.timeout as exc:
+        if sent_payload:
+            raise CodexRunError(
+                "Timed out waiting for cancel response for thread %s; cancellation status is unknown "
+                "(check the runner process before retrying)."
+                % thread_id
+            ) from exc
+        raise ControlTimeoutError(
+            "Timed out connecting to active turn socket for thread %s: %s"
+            % (thread_id, exc)
+        ) from exc
+    except OSError as exc:
+        if not sent_payload and exc.errno in (errno.ENOENT, errno.ECONNREFUSED):
+            raise NoActiveRunError(
+                "No active codex-run turn found for thread %s: %s" % (thread_id, exc)
+            ) from exc
+        raise CodexRunError(
+            "Failed to communicate with active turn socket for thread %s: %s"
+            % (thread_id, exc)
+        ) from exc
+
+    if not raw.strip():
+        raise CodexRunError(
+            "Empty response from active turn socket for thread %s; cancellation status is unknown."
+            % thread_id
+        )
+    try:
+        resp = json.loads(raw.decode("utf-8", errors="replace").strip())
+    except ValueError as exc:
+        raise CodexRunError(
+            "Invalid response from active turn socket for thread %s: %s" % (thread_id, exc)
+        ) from exc
+    if not isinstance(resp, dict):
+        raise CodexRunError("Invalid cancel response from active turn socket for thread %s." % thread_id)
+
+    err_msg = resp.get("error") if isinstance(resp.get("error"), str) else ""
+    state = resp.get("state")
+    if resp.get("ok") and state in ("cancelling", "already_cancelling"):
+        return resp
+    if state == "already_finishing":
+        out_resp = dict(resp)
+        out_resp.setdefault("ok", False)
+        out_resp.setdefault("action", "cancel")
+        out_resp.setdefault("state", "already_finishing")
+        out_resp.setdefault("session_id", thread_id)
+        out_resp.setdefault("thread_id", thread_id)
+        out_resp.setdefault("error", err_msg or "turn already finishing or finished")
+        raise NoActiveRunError(
+            "Cancel rejected for thread %s: %s"
+            % (thread_id, err_msg or "turn already finishing or finished"),
+            response=out_resp,
+        )
+    lower_err = err_msg.lower()
+    if (
+        "invalid steer request action" in lower_err
+        or "unknown action" in lower_err
+        or "empty steer message" in lower_err
+    ):
+        raise CodexRunError(
+            "Target runner is an older version that does not support --cancel."
+        )
+    raise CodexRunError(
+        "Cancel rejected for thread %s: %s" % (thread_id, err_msg or "unknown error")
+    )
 
 
 def _start_stream_reader(stream, tag, out_queue):
@@ -1971,11 +2381,159 @@ def run_codex_app_server(
     zdotdir = None
     steer_server = None
     proc = None
+    proc_pgid = None
     watchdog = None
     watchdog_fired = threading.Event()
+    cancel_requested = threading.Event()
     loop_closed = threading.Event()
+    state_lock = threading.Lock()
+    run_state = "running"
+    cancel_reason = None
+    cleanup_lock = threading.Lock()
+    cleanup_attempted = False
+    cleanup_complete = True
     event_q = queue.Queue()
     next_rpc_id = 10
+    root_tid = None
+    effective_model = model
+    effective_effort = effort
+    seen_subagent_threads = set()
+    auto_continues = 0
+    pending_live_steers = []
+    pending_steer_rpcs = {}
+    token_summary = {}
+    secrets = known_secret_values(environment)
+
+    def stop_child_group(recheck=False):
+        nonlocal cleanup_attempted, cleanup_complete
+        with cleanup_lock:
+            if proc is None:
+                return True
+            if cleanup_attempted and not recheck:
+                return cleanup_complete
+            ok = bool(stop_process_group(proc))
+            cleanup_attempted = True
+            cleanup_complete = ok
+            return ok
+
+    def drain_pending_steers(cancelled=False):
+        not_sent_err = (
+            "Session is cancelling."
+            if cancelled
+            else "Turn already finished; use --resume instead."
+        )
+        dispatched_err = (
+            "Session was cancelled before codex app-server acknowledged the dispatched turn/steer RPC; "
+            "delivery status is unknown."
+            if cancelled
+            else (
+                "Turn ended before codex app-server acknowledged the dispatched turn/steer RPC; "
+                "delivery status is unknown (inspect the turn output before retrying with --resume)."
+            )
+        )
+        while True:
+            try:
+                leftover = event_q.get_nowait()
+            except queue.Empty:
+                break
+            if leftover[0] == "steer":
+                steer_req = leftover[1]
+                if steer_req.try_claim():
+                    steer_req.reply(
+                        {
+                            "ok": False,
+                            "cancelled": True,
+                            "status": "not_sent",
+                            "error": not_sent_err,
+                        }
+                    )
+        while pending_live_steers:
+            _, steer_req = pending_live_steers.pop(0)
+            if steer_req.try_claim():
+                steer_req.reply(
+                    {
+                        "ok": False,
+                        "cancelled": True,
+                        "status": "not_sent",
+                        "error": not_sent_err,
+                    }
+                )
+        for _, (_, steer_req) in list(pending_steer_rpcs.items()):
+            steer_req.reply(
+                {
+                    "ok": False,
+                    "status": "unknown",
+                    "dispatched": True,
+                    "error": dispatched_err,
+                }
+            )
+        pending_steer_rpcs.clear()
+
+    def _claim_non_cancel_terminal():
+        nonlocal run_state
+        with state_lock:
+            if run_state in ("cancelling", "cancelled"):
+                return True, False
+            was_timeout = watchdog_fired.is_set()
+            if run_state in ("running", "finishing"):
+                run_state = "failed"
+            loop_closed.set()
+            return False, was_timeout
+
+    def finalize_cancelled():
+        nonlocal run_state
+        prev_sigint = None
+        prev_sigterm = None
+        masked_signals = False
+        try:
+            prev_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+            prev_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            masked_signals = True
+        except ValueError:
+            pass
+        try:
+            with state_lock:
+                loop_closed.set()
+                orig_reason = cancel_reason or "cancelled_by_request"
+            drain_pending_steers(cancelled=True)
+            cleanup_ok = stop_child_group()
+            with state_lock:
+                run_state = "cancelled"
+            meta_report = {
+                "thread_id": root_tid,
+                "model": effective_model,
+                "effort": effective_effort,
+                "profile": profile,
+                "sandbox": sandbox,
+                "subagents_spawned": len(seen_subagent_threads),
+                "auto_continues": auto_continues,
+                "tokens": token_summary,
+                "status": "cancelled",
+                "reason": orig_reason if cleanup_ok else "process_group_cleanup_failed",
+                "cleanup_complete": bool(cleanup_ok),
+            }
+            if not cleanup_ok:
+                meta_report["cancel_reason"] = orig_reason
+            write_line_utf8(
+                "CODEX_RUN_META=%s"
+                % sanitize(json.dumps(meta_report, ensure_ascii=False), secrets),
+                stderr,
+            )
+            if cleanup_ok:
+                write_line_utf8("codex-run: cancelled by request.", stderr)
+                return 143
+            write_line_utf8(
+                "codex-run: cancelled by request, but failed to confirm process group cleanup.",
+                stderr,
+            )
+            return 1
+        finally:
+            if masked_signals:
+                try:
+                    signal.signal(signal.SIGINT, prev_sigint)
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                except ValueError:
+                    pass
 
     def send_rpc(payload):
         if proc is None or proc.stdin is None:
@@ -1987,14 +2545,62 @@ def run_codex_app_server(
             raise CodexRunError("Failed to write to codex app-server stdin: %s" % exc) from exc
 
     def handle_socket_request(req):
-        if not isinstance(req, dict):
+        nonlocal run_state, cancel_reason
+        action, err_resp = _normalize_control_action(req)
+        if err_resp is not None:
+            return err_resp
+
+        if action == "cancel":
+            should_trigger = False
+            with state_lock:
+                if run_state == "running":
+                    run_state = "cancelling"
+                    cancel_reason = "cancelled_by_request"
+                    cancel_requested.set()
+                    should_trigger = True
+                    resp = {
+                        "ok": True,
+                        "action": "cancel",
+                        "state": "cancelling",
+                        "session_id": root_tid,
+                        "thread_id": root_tid,
+                    }
+                elif run_state in ("cancelling", "cancelled"):
+                    resp = {
+                        "ok": True,
+                        "action": "cancel",
+                        "state": "already_cancelling",
+                        "session_id": root_tid,
+                        "thread_id": root_tid,
+                    }
+                else:
+                    resp = {
+                        "ok": False,
+                        "action": "cancel",
+                        "state": "already_finishing",
+                        "session_id": root_tid,
+                        "thread_id": root_tid,
+                        "error": "turn already finishing or finished",
+                    }
+            if should_trigger:
+                event_q.put(("cancel", "cancelled_by_request"))
+                threading.Thread(
+                    target=stop_child_group,
+                    name="codex-cancel-cleanup",
+                    daemon=True,
+                ).start()
+            return resp
+
+        with state_lock:
+            cur_state = run_state
+        if cur_state in ("cancelling", "cancelled"):
             return {
                 "ok": False,
                 "cancelled": True,
                 "status": "not_sent",
-                "error": "Invalid steer request payload.",
+                "error": "Session is cancelling.",
             }
-        if loop_closed.is_set():
+        if cur_state != "running" or loop_closed.is_set():
             return {
                 "ok": False,
                 "cancelled": True,
@@ -2043,7 +2649,16 @@ def run_codex_app_server(
         wait_until = time.monotonic() + claim_wait
         steer_req = _SteerRequest(req, deadline=wait_until)
         event_q.put(("steer", steer_req))
-        if loop_closed.is_set() and steer_req.try_claim():
+        with state_lock:
+            post_state = run_state
+        if post_state in ("cancelling", "cancelled") and steer_req.try_claim():
+            return {
+                "ok": False,
+                "cancelled": True,
+                "status": "not_sent",
+                "error": "Session is cancelling.",
+            }
+        if (post_state != "running" or loop_closed.is_set()) and steer_req.try_claim():
             return {
                 "ok": False,
                 "cancelled": True,
@@ -2076,13 +2691,17 @@ def run_codex_app_server(
 
     def _on_watchdog_timeout():
         watchdog_fired.set()
-        if proc is not None:
-            stop_process_group(proc)
+        stop_child_group()
         event_q.put(("timeout", ""))
 
     try:
         if resume_thread_id:
-            resume_thread_id = resolve_thread_id_arg(resume_thread_id)
+            resume_thread_id = resolve_thread_id_arg(
+                resume_thread_id,
+                environment=environment,
+                startup_cwd=base_cwd,
+                wait_timeout=0.0,
+            )
             pre_lock_fd = acquire_thread_lock(resume_thread_id, environment)
             saved_meta = load_thread_meta(resume_thread_id, environment)
             if profile is None and saved_meta.get("profile"):
@@ -2143,6 +2762,8 @@ def run_codex_app_server(
             )
         except OSError as exc:
             raise CodexRunError("Failed to start codex app-server: %s" % exc)
+        proc_pgid = proc.pid
+        setattr(proc, "_codex_run_pgid", proc_pgid)
 
         watchdog = threading.Timer(timeout_val, _on_watchdog_timeout)
         watchdog.daemon = True
@@ -2166,25 +2787,20 @@ def run_codex_app_server(
             }
         )
 
-        root_tid = None
         effective_model = resolved_model
         effective_effort = resolved_effort
         pending_thread_meta = None
         active_root_turn_id = None
         active_subagent_threads = set()
-        seen_subagent_threads = set()
         waiting_for_sub_drain = False
-        auto_continues = 0
         current_turn_messages = []
         queued_steer_texts = []
-        pending_live_steers = []
-        pending_steer_rpcs = {}
-        token_summary = {}
         stderr_lines = []
         last_error_msg = None
         turn_failed_msg = None
         stdout_eof = False
         completed_cleanly = False
+        timed_out = False
         done = False
 
         deadline = time.monotonic() + timeout_val
@@ -2223,6 +2839,9 @@ def run_codex_app_server(
 
         def maybe_trigger_auto_continue():
             nonlocal waiting_for_sub_drain, auto_continues, current_turn_messages
+            if cancel_requested.is_set():
+                waiting_for_sub_drain = False
+                return
             if not waiting_for_sub_drain or len(active_subagent_threads) > 0:
                 return
             waiting_for_sub_drain = False
@@ -2241,9 +2860,11 @@ def run_codex_app_server(
 
         def flush_pending_live_steers():
             nonlocal next_rpc_id
-            if not active_root_turn_id or not pending_live_steers:
+            if cancel_requested.is_set():
                 return
-            while pending_live_steers:
+            if not active_root_turn_id or waiting_for_sub_drain or not pending_live_steers:
+                return
+            while pending_live_steers and not pending_steer_rpcs:
                 s_text, steer_req = pending_live_steers.pop(0)
                 if not steer_req.try_claim():
                     continue
@@ -2264,23 +2885,33 @@ def run_codex_app_server(
                 )
 
         while not done:
+            if cancel_requested.is_set():
+                waiting_for_sub_drain = False
+                queued_steer_texts.clear()
+                break
             if watchdog_fired.is_set() or time.monotonic() >= deadline:
-                stop_process_group(proc)
-                write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
-                return 124
+                timed_out = True
+                break
 
             try:
                 item = event_q.get(timeout=0.05)
             except queue.Empty:
+                if cancel_requested.is_set():
+                    waiting_for_sub_drain = False
+                    queued_steer_texts.clear()
+                    break
                 if stdout_eof and proc.poll() is not None:
                     break
                 continue
 
             kind = item[0]
+            if kind == "cancel":
+                waiting_for_sub_drain = False
+                queued_steer_texts.clear()
+                break
             if kind == "timeout":
-                stop_process_group(proc)
-                write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
-                return 124
+                timed_out = True
+                break
             if kind == "eof_stdout":
                 stdout_eof = True
                 if proc.poll() is not None and event_q.empty():
@@ -2293,14 +2924,28 @@ def run_codex_app_server(
                 continue
             if kind == "steer":
                 _, steer_req = item
+                if cancel_requested.is_set():
+                    if steer_req.try_claim():
+                        steer_req.reply(
+                            {
+                                "ok": False,
+                                "cancelled": True,
+                                "status": "not_sent",
+                                "error": "Session is cancelling.",
+                            }
+                        )
+                    waiting_for_sub_drain = False
+                    queued_steer_texts.clear()
+                    break
                 if steer_req.is_abandoned():
                     continue
                 req = steer_req.req
-                steer_text = (req.get("text") or "").strip() if isinstance(req, dict) else ""
+                raw_text = req.get("text") if isinstance(req, dict) else None
+                steer_text = raw_text.strip() if isinstance(raw_text, str) else ""
                 if not steer_text:
                     if steer_req.try_claim():
                         steer_req.reply({"ok": False, "error": "Empty steer message."})
-                elif active_root_turn_id and not waiting_for_sub_drain:
+                elif active_root_turn_id and not waiting_for_sub_drain and not pending_steer_rpcs:
                     if not steer_req.try_claim():
                         continue
                     rpc_id = next_rpc_id
@@ -2330,8 +2975,8 @@ def run_codex_app_server(
                         }
                     )
                 else:
-                    # Keep unclaimed while queued for the first turn so a timed-out
-                    # client can atomically cancel without ghost execution.
+                    # Keep unclaimed while queued for turn start or an in-flight steer RPC
+                    # so a timed-out client can atomically cancel without ghost execution.
                     pending_live_steers.append((steer_text, steer_req))
                 continue
 
@@ -2387,6 +3032,7 @@ def run_codex_app_server(
                                 "mode": "turn/steer",
                             }
                         )
+                    flush_pending_live_steers()
                     continue
 
                 if err:
@@ -2466,6 +3112,9 @@ def run_codex_app_server(
                     if thread_id_file:
                         atomic_write_text(thread_id_file, root_tid + "\n")
                     write_line_utf8("CODEX_THREAD_ID=%s" % root_tid, stderr)
+                    if cancel_requested.is_set():
+                        done = True
+                        continue
                     start_turn(prompt_text)
                 else:
                     started_turn_id = (res.get("turn") or {}).get("id")
@@ -2558,55 +3207,31 @@ def run_codex_app_server(
                             completed_cleanly = True
                             done = True
 
-        loop_closed.set()
-        while True:
-            try:
-                leftover = event_q.get_nowait()
-            except queue.Empty:
-                break
-            if leftover[0] == "steer":
-                steer_req = leftover[1]
-                if steer_req.try_claim():
-                    steer_req.reply(
-                        {
-                            "ok": False,
-                            "cancelled": True,
-                            "status": "not_sent",
-                            "error": "Turn already finished; use --resume instead.",
-                        }
-                    )
-        while pending_live_steers:
-            _, steer_req = pending_live_steers.pop(0)
-            if steer_req.try_claim():
-                steer_req.reply(
-                    {
-                        "ok": False,
-                        "cancelled": True,
-                        "status": "not_sent",
-                        "error": "Turn already finished; use --resume instead.",
-                    }
-                )
-        for _, (_, steer_req) in list(pending_steer_rpcs.items()):
-            steer_req.reply(
-                {
-                    "ok": False,
-                    "status": "unknown",
-                    "dispatched": True,
-                    "error": (
-                        "Turn ended before codex app-server acknowledged the dispatched turn/steer RPC; "
-                        "delivery status is unknown (inspect the turn output before retrying with --resume)."
-                    ),
-                }
-            )
-        pending_steer_rpcs.clear()
+        with state_lock:
+            if run_state == "running":
+                run_state = "finishing"
+                is_cancelled = False
+            elif run_state in ("cancelling", "cancelled"):
+                is_cancelled = True
+            else:
+                is_cancelled = False
+            loop_closed.set()
 
-        stop_process_group(proc)
+        if is_cancelled:
+            return finalize_cancelled()
 
-        if watchdog_fired.is_set():
+        drain_pending_steers(cancelled=False)
+        stop_child_group()
+
+        if timed_out or watchdog_fired.is_set():
+            with state_lock:
+                run_state = "failed"
             write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
             return 124
 
         if turn_failed_msg or not root_tid or not completed_cleanly:
+            with state_lock:
+                run_state = "failed"
             err_detail = turn_failed_msg or last_error_msg or "".join(stderr_lines).strip()
             if not err_detail:
                 err_detail = "codex app-server exited unexpectedly before turn completion (code=%s)." % (
@@ -2618,6 +3243,8 @@ def run_codex_app_server(
         final_messages = current_turn_messages
         final_text = sanitize("\n\n".join(final_messages).strip(), secrets)
         if not final_text:
+            with state_lock:
+                run_state = "failed"
             err_detail = last_error_msg or "".join(stderr_lines).strip()
             if err_detail:
                 write_line_utf8(sanitize(err_detail, secrets), stderr)
@@ -2777,6 +3404,8 @@ def run_codex_app_server(
             "auto_continues": auto_continues,
             "tokens": token_summary,
         }
+        with state_lock:
+            run_state = "completed"
         write_line_utf8(
             "CODEX_RUN_META=%s" % json.dumps(meta_report, ensure_ascii=False),
             stderr,
@@ -2785,17 +3414,27 @@ def run_codex_app_server(
         return 0
 
     except CodexRunError:
-        if watchdog_fired.is_set():
+        was_cancelling, was_timeout = _claim_non_cancel_terminal()
+        if was_cancelling:
+            return finalize_cancelled()
+        drain_pending_steers(cancelled=False)
+        if was_timeout:
             write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
             return 124
         raise
-    except KeyboardInterrupt:
-        try:
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-        except ValueError:
-            pass
-        write_line_utf8("Interrupted.", stderr)
-        return 130
+    except (Cancelled, KeyboardInterrupt) as exc:
+        was_cancelling, _ = _claim_non_cancel_terminal()
+        if was_cancelling:
+            return finalize_cancelled()
+        drain_pending_steers(cancelled=False)
+        if isinstance(exc, KeyboardInterrupt):
+            try:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            except ValueError:
+                pass
+            write_line_utf8("Interrupted.", stderr)
+            return 130
+        raise
     finally:
         prev_cleanup_sigint = None
         prev_cleanup_sigterm = None
@@ -2807,12 +3446,21 @@ def run_codex_app_server(
         except ValueError:
             pass
         try:
+            with state_lock:
+                if run_state in ("running", "finishing"):
+                    run_state = "failed"
+                loop_closed.set()
             if watchdog is not None:
                 watchdog.cancel()
             try:
                 if proc is not None:
-                    stop_process_group(proc)
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    final_cleanup_ok = stop_child_group(recheck=True)
+                    pipes_to_close = (
+                        (proc.stdin, proc.stdout, proc.stderr)
+                        if final_cleanup_ok
+                        else (proc.stdin,)
+                    )
+                    for pipe in pipes_to_close:
                         if pipe is not None:
                             try:
                                 pipe.close()
@@ -2905,6 +3553,11 @@ def build_parser():
         help="Inject a live mid-turn steer message into an active codex-run thread.",
     )
     parser.add_argument(
+        "--cancel",
+        metavar="THREAD_ID_OR_FILE",
+        help="Cancel an active codex-run thread by UUID or path to a session/thread-id file.",
+    )
+    parser.add_argument(
         "--prompt-file",
         help="Read the prompt/message from a file instead of positional arg or stdin.",
     )
@@ -2934,14 +3587,37 @@ def build_parser():
 
 
 def validate_cli_args(args):
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
+        return "--timeout must be a finite positive number."
+    if args.cancel is not None and any(
+        (
+            args.task is not None,
+            args.prompt_file is not None,
+            args.resume is not None,
+            args.steer is not None,
+            args.list_models,
+            args.profile is not None,
+            args.model is not None,
+            args.effort is not None,
+            args.cwd is not None,
+            args.sandbox is not None,
+            args.write,
+            args.yolo,
+            args.thread_id_file is not None,
+            args.output is not None,
+        )
+    ):
+        return (
+            "--cancel cannot be combined with task input, --resume, --steer, --list-models, "
+            "or session configuration options (-m, -e, -C, -s/--write/--yolo, --profile, "
+            "--prompt-file, --session-id-file, -o); only --timeout is allowed."
+        )
     if args.task is not None and args.prompt_file is not None:
         return "Cannot specify both positional task and --prompt-file."
     if args.resume is not None and args.steer is not None:
         return "Cannot use --resume and --steer together."
     if sum(bool(x) for x in (args.sandbox, args.write, args.yolo)) > 1:
         return "Cannot combine --sandbox, --write, and --yolo."
-    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):
-        return "--timeout must be a finite positive number."
     if args.list_models and any(
         (
             args.task is not None,
@@ -2950,6 +3626,7 @@ def validate_cli_args(args):
             args.effort is not None,
             args.resume is not None,
             args.steer is not None,
+            args.cancel is not None,
             args.cwd is not None,
             args.sandbox is not None,
             args.write,
@@ -2972,6 +3649,7 @@ def validate_cli_args(args):
             args.thread_id_file is not None,
             args.output is not None,
             args.list_models,
+            args.cancel is not None,
         )
     ):
         return (
@@ -3013,6 +3691,38 @@ def main(argv=None):
 
     try:
         validate_not_nested(os.environ)
+        if args.cancel is not None:
+            cancel_timeout = (
+                DEFAULT_CANCEL_TIMEOUT_SECONDS if args.timeout is None else args.timeout
+            )
+            try:
+                resp = cancel_active_run(
+                    args.cancel,
+                    timeout=cancel_timeout,
+                    environment=os.environ,
+                    startup_cwd=startup_cwd,
+                )
+            except NoActiveRunError as exc:
+                secrets = known_secret_values(os.environ)
+                if exc.response is not None:
+                    write_line_utf8(
+                        sanitize(json.dumps(exc.response, ensure_ascii=False), secrets),
+                        sys.stdout,
+                    )
+                write_line_utf8(sanitize(str(exc), secrets), sys.stderr)
+                return 3
+            except ControlTimeoutError as exc:
+                secrets = known_secret_values(os.environ)
+                write_line_utf8(sanitize(str(exc), secrets), sys.stderr)
+                return 124
+            out_obj = dict(resp)
+            out_obj.setdefault(
+                "message",
+                "cancellation requested; wait for runner process to exit",
+            )
+            write_line_utf8(json.dumps(out_obj, ensure_ascii=False), sys.stdout)
+            return 0
+
         if args.task is not None:
             message = decode_cli_text(args.task)
             if not message.strip():
@@ -3020,13 +3730,21 @@ def main(argv=None):
         else:
             message = read_task(sys.stdin, sys.stderr, prompt_file=args.prompt_file)
 
-        if args.steer:
-            tid = resolve_thread_id_arg(args.steer)
+        if args.steer is not None:
+            steer_timeout = min(timeout_val, 15.0)
+            steer_deadline = time.monotonic() + steer_timeout
+            tid = resolve_thread_id_arg(
+                args.steer,
+                environment=os.environ,
+                startup_cwd=startup_cwd,
+                wait_timeout=steer_timeout,
+            )
             resp = steer_active_run(
                 tid,
                 message,
-                timeout=min(timeout_val, 15.0),
+                timeout=steer_timeout,
                 environment=os.environ,
+                deadline=steer_deadline,
             )
             write_line_utf8(json.dumps(resp, ensure_ascii=False), sys.stdout)
             return 0

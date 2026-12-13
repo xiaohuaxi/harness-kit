@@ -12,7 +12,7 @@ from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequenc
 
 # ---------------------------------------------------------------- constants
 
-EXIT_OK, EXIT_ERROR, EXIT_USAGE = 0, 1, 2
+EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_NO_ACTIVE = 0, 1, 2, 3
 EXIT_TIMEOUT, EXIT_SIGINT, EXIT_SIGTERM = 124, 130, 143
 
 ACTIVE_MARKERS = ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE")
@@ -23,7 +23,9 @@ EFFORT_CHOICES, DEFAULT_EFFORT = ("low", "medium", "high", "xhigh", "max"), "med
 
 DEFAULT_TIMEOUT_SECONDS, LIST_MODELS_DEFAULT_TIMEOUT = 3600.0, 45.0
 HANDSHAKE_TIMEOUT_CAP, INTERRUPT_ACK_TIMEOUT = 30.0, 10.0
-STEER_IO_TIMEOUT, STEER_CLIENT_MAX_TIMEOUT = 5.0, 15.0
+STEER_IO_TIMEOUT, STEER_CLIENT_MAX_TIMEOUT, CANCEL_CLIENT_DEFAULT_TIMEOUT = 5.0, 15.0, 15.0
+SID_FILE_WAIT_CAP, SID_FILE_POLL_INTERVAL = 3.0, 0.1
+READONLY_CANCEL_SNAPSHOT_TIMEOUT = 15.0
 EOF_LEADER_WAIT_SECONDS, STOP_SIGTERM_GRACE, STOP_SIGKILL_GRACE = 5.0, 3.0, 3.0
 STDERR_FAIL_WRITE_TIMEOUT = 2.0
 
@@ -766,16 +768,114 @@ def validate_session_id(value: Any) -> str:
     except (AttributeError, TypeError, ValueError) as exc:
         raise ClaudeRunError("Invalid session UUID: %r" % (value,), reason="invalid_session_id") from exc
 
-def resolve_session_id_arg(value: str, environment: Optional[Dict[str, str]] = None, startup_cwd: Optional[str] = None) -> str:
+def _looks_like_session_id_path(candidate: str) -> bool:
+    if not candidate:
+        return False
+    if "/" in candidate or "\\" in candidate or os.sep in candidate:
+        return True
+    if candidate == "~" or candidate.startswith("~"):
+        return True
+    if candidate.startswith("."):
+        return True
+    return candidate.lower().endswith(".sid")
+
+
+def _sleep_poll_interval(duration: float, signal_ctrl: Optional["SignalController"] = None) -> None:
+    if duration <= 0:
+        return
+    wake_fd = signal_ctrl.wakeup_read_fd() if signal_ctrl is not None else None
+    if wake_fd is None:
+        time.sleep(duration)
+        return
+    try:
+        r_rdy, _, _ = select.select([wake_fd], [], [], duration)
+        if wake_fd in r_rdy and signal_ctrl is not None:
+            signal_ctrl.poll_wakeup_fd()
+    except InterruptedError:
+        if signal_ctrl is not None:
+            signal_ctrl.poll_wakeup_fd()
+    except (OSError, ValueError):
+        time.sleep(min(duration, 0.05))
+
+
+def resolve_session_id_arg(
+    value: str,
+    environment: Optional[Dict[str, str]] = None,
+    startup_cwd: Optional[str] = None,
+    *,
+    wait_missing_path: bool = False,
+    deadline: Optional[float] = None,
+    signal_ctrl: Optional["SignalController"] = None,
+    missing_exit_code: int = EXIT_ERROR,
+    missing_reason: str = "invalid_session_id",
+) -> str:
     candidate = str(value or "").strip()
     if not candidate:
         raise ClaudeRunError("Session ID cannot be empty.", reason="invalid_session_id")
-    with suppress(ValueError):
-        return str(uuid.UUID(candidate))
+    if "/" not in candidate and "\\" not in candidate and os.sep not in candidate:
+        with suppress(ValueError):
+            return str(uuid.UUID(candidate))
+
     expanded = expand_path_with_env(candidate, environment, base_dir=startup_cwd)
-    if os.path.isdir(expanded):
-        raise ClaudeRunError("Session ID path is a directory, not a file: %s" % fs_to_utf8_text(candidate), reason="invalid_session_id")
-    return validate_session_id(read_file_utf8(expanded).strip() if os.path.isfile(expanded) else candidate)
+    is_path = _looks_like_session_id_path(candidate) or os.path.lexists(expanded)
+    if not is_path:
+        raise ClaudeRunError("Invalid session UUID or file path: %r" % (candidate,), reason="invalid_session_id")
+
+    initially_missing = not os.path.lexists(expanded)
+    wait_end: Optional[float] = None
+    if initially_missing:
+        if wait_missing_path:
+            if signal_ctrl is not None:
+                signal_ctrl.poll_wakeup_fd()
+                signal_ctrl.check_cancelled()
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutFailure("Timed out waiting for session ID file: %s" % fs_to_utf8_text(candidate))
+            wait_end = min(now + SID_FILE_WAIT_CAP, deadline) if deadline is not None else (now + SID_FILE_WAIT_CAP)
+            while not os.path.lexists(expanded):
+                if signal_ctrl is not None:
+                    signal_ctrl.poll_wakeup_fd()
+                    signal_ctrl.check_cancelled()
+                rem = wait_end - time.monotonic()
+                if rem <= 0:
+                    break
+                _sleep_poll_interval(min(SID_FILE_POLL_INTERVAL, rem), signal_ctrl=signal_ctrl)
+        if not os.path.lexists(expanded):
+            raise ClaudeRunError(
+                "Session ID file does not exist or no active run is ready: %s" % fs_to_utf8_text(candidate),
+                reason=missing_reason,
+                exit_code=missing_exit_code,
+            )
+
+    while True:
+        if os.path.isdir(expanded):
+            raise ClaudeRunError("Session ID path is a directory, not a file: %s" % fs_to_utf8_text(candidate), reason="invalid_session_id")
+        if not os.path.isfile(expanded):
+            raise ClaudeRunError("Session ID path is not a regular file: %s" % fs_to_utf8_text(candidate), reason="invalid_session_id")
+        try:
+            with open(expanded, "rb") as fh:
+                raw_bytes = fh.read()
+        except OSError as exc:
+            raise ClaudeRunError("Failed to read session ID file %s: %s" % (fs_to_utf8_text(candidate), exc), reason="io_error") from exc
+        try:
+            content = raw_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ClaudeRunError("Session ID file is not valid UTF-8: %s" % fs_to_utf8_text(candidate), reason="invalid_encoding") from exc
+        if not content and initially_missing and wait_end is not None:
+            if signal_ctrl is not None:
+                signal_ctrl.poll_wakeup_fd()
+                signal_ctrl.check_cancelled()
+            rem = wait_end - time.monotonic()
+            if rem > 0:
+                _sleep_poll_interval(min(SID_FILE_POLL_INTERVAL, rem), signal_ctrl=signal_ctrl)
+                continue
+        try:
+            return str(uuid.UUID(content))
+        except ValueError as exc:
+            raise ClaudeRunError(
+                "Session ID file does not contain a valid UUID: %s" % fs_to_utf8_text(candidate),
+                reason="invalid_session_id",
+            ) from exc
 
 def _stat_dev_ino(path: str, follow_symlinks: bool = True) -> Optional[Tuple[int, int]]:
     try:
@@ -1600,7 +1700,7 @@ def _close_proc_pipes(proc: Optional[subprocess.Popen]) -> None:
     if proc is not None:
         for s in (proc.stdin, proc.stdout, proc.stderr):
             if s is not None:
-                with suppress(OSError):
+                with suppress(OSError, ValueError):
                     s.close()
 
 def _spawn_claude_proc(cmd: Sequence[str], cwd: str, child_env: Dict[str, str], signal_ctrl: SignalController, err_prefix: str) -> Tuple[subprocess.Popen, int]:
@@ -1832,7 +1932,7 @@ class StderrReader:
             while True:
                 try:
                     chunk = self._stream.read(65536)
-                except OSError:
+                except (OSError, ValueError):
                     break
                 if not chunk:
                     buf += decoder.decode(b"", final=True)
@@ -1978,14 +2078,16 @@ def _recv_sock_line(sock: socket.socket, max_bytes: int = MAX_STEER_MESSAGE_BYTE
 
 
 class SteerServer:
-    """Per-session Unix domain socket server accepting live --steer requests."""
+    """Per-session Unix domain socket server accepting live --steer and --cancel requests."""
 
     def __init__(
         self, state_dir: str, session_id: str, handler: Callable[[SteerRequest], Dict[str, Any]],
         secrets: Sequence[str] = (), sandbox: str = "read-only", protected_roots: Sequence[str] = (),
         sid_file: Optional[str] = None, out_file: Optional[str] = None,
+        cancel_handler: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
     ) -> None:
         self.state_dir, self.session_id, self.handler = state_dir, session_id, handler
+        self.cancel_handler = cancel_handler
         self.secrets, self.sandbox, self.protected_roots = list(secrets), sandbox, list(protected_roots)
         self.sid_file, self.out_file = sid_file, out_file
         self.sock_path: Optional[str] = None
@@ -2077,15 +2179,22 @@ class SteerServer:
                         resp = _steer_err("steer message exceeds 1 MiB limit")
                     else:
                         obj = json.loads(raw_line.decode("utf-8").strip())
-                        if not isinstance(obj, dict) or obj.get("action") != "steer":
-                            resp = _steer_err("invalid steer request action")
-                        elif not isinstance(obj.get("text"), str) or not obj["text"].strip():
-                            resp = _steer_err("steer text cannot be empty")
-                        elif not isinstance(obj.get("interrupt", False), bool):
-                            resp = _steer_err("'interrupt' must be a boolean")
+                        action = obj.get("action") if isinstance(obj, dict) else None
+                        if action == "cancel":
+                            if self.cancel_handler is None:
+                                resp = _steer_err("invalid steer request action")
+                            else:
+                                resp = self.cancel_handler(obj)
+                        elif action == "steer":
+                            if not isinstance(obj.get("text"), str) or not obj["text"].strip():
+                                resp = _steer_err("steer text cannot be empty")
+                            elif not isinstance(obj.get("interrupt", False), bool):
+                                resp = _steer_err("'interrupt' must be a boolean")
+                            else:
+                                iv = obj.get("interrupt", False)
+                                resp = self.handler(SteerRequest(str(uuid.uuid4()), obj["text"], iv, time.monotonic() + (INTERRUPT_ACK_TIMEOUT if iv else STEER_IO_TIMEOUT)))
                         else:
-                            iv = obj.get("interrupt", False)
-                            resp = self.handler(SteerRequest(str(uuid.uuid4()), obj["text"], iv, time.monotonic() + (INTERRUPT_ACK_TIMEOUT if iv else STEER_IO_TIMEOUT)))
+                            resp = _steer_err("invalid steer request action")
                 except (UnicodeDecodeError, ValueError) as exc:
                     resp = _steer_err("invalid UTF-8/JSON in steer request: %s" % exc)
                 except (socket.timeout, TimeoutError):
@@ -2118,22 +2227,7 @@ def _norm_endpoint_keys(path: str) -> Set[str]:
     rp = os.path.join(os.path.realpath(par), base) if os.path.exists(par) else ap
     return {ap, rp}
 
-def steer_active_session(
-    state_dir: str, session_id: str, message: str, interrupt: bool = False,
-    timeout: float = STEER_CLIENT_MAX_TIMEOUT, deadline: Optional[float] = None,
-    signal_ctrl: Optional[SignalController] = None,
-) -> Dict[str, Any]:
-    session_id = validate_session_id(session_id)
-    if not isinstance(message, str) or not message.strip():
-        raise ClaudeRunError("Steer message cannot be empty.", reason="empty_steer")
-    if signal_ctrl is not None:
-        signal_ctrl.check_cancelled()
-    eff_deadline = time.monotonic() + min(float(timeout), STEER_CLIENT_MAX_TIMEOUT)
-    if deadline is not None:
-        eff_deadline = min(eff_deadline, deadline)
-    if time.monotonic() >= eff_deadline:
-        raise TimeoutFailure("Timed out before connecting to active session %s." % session_id)
-
+def _locate_active_socket(state_dir: str, session_id: str, missing_exit_code: int = EXIT_ERROR, missing_hint: str = "; use --resume instead") -> str:
     expected_list = [preferred_socket_path(state_dir, session_id), fallback_socket_path(state_dir, session_id)]
     expected_keys: Dict[str, str] = {}
     for ep in expected_list:
@@ -2159,14 +2253,34 @@ def steer_active_session(
         if ep not in ordered_cands:
             ordered_cands.append(ep)
 
-    sock_path: Optional[str] = None
     for cand in ordered_cands:
         if os.path.lexists(cand):
             _validate_socket_endpoint(cand)
-            sock_path = cand
-            break
-    if not sock_path:
-        raise ClaudeRunError("No active claude-run turn found for session %s (socket not present); use --resume instead." % session_id, reason="no_active_session")
+            return cand
+    raise ClaudeRunError(
+        "No active claude-run turn found for session %s (socket not present)%s." % (session_id, missing_hint),
+        reason="no_active_session",
+        exit_code=missing_exit_code,
+    )
+
+
+def steer_active_session(
+    state_dir: str, session_id: str, message: str, interrupt: bool = False,
+    timeout: float = STEER_CLIENT_MAX_TIMEOUT, deadline: Optional[float] = None,
+    signal_ctrl: Optional[SignalController] = None,
+) -> Dict[str, Any]:
+    session_id = validate_session_id(session_id)
+    if not isinstance(message, str) or not message.strip():
+        raise ClaudeRunError("Steer message cannot be empty.", reason="empty_steer")
+    if signal_ctrl is not None:
+        signal_ctrl.check_cancelled()
+    eff_deadline = time.monotonic() + min(float(timeout), STEER_CLIENT_MAX_TIMEOUT)
+    if deadline is not None:
+        eff_deadline = min(eff_deadline, deadline)
+    if time.monotonic() >= eff_deadline:
+        raise TimeoutFailure("Timed out before connecting to active session %s." % session_id)
+
+    sock_path = _locate_active_socket(state_dir, session_id, missing_exit_code=EXIT_ERROR, missing_hint="; use --resume instead")
 
     payload = (json.dumps({"action": "steer", "text": message, "interrupt": bool(interrupt)}, ensure_ascii=False) + "\n").encode("utf-8")
     sent = False
@@ -2265,6 +2379,189 @@ def steer_active_session(
             reason="steer_delivery_unknown" if resp.get("delivery_unknown") else "steer_rejected",
             payload=resp,
         )
+    return resp
+
+
+def cancel_active_session(
+    state_dir: str, session_id: str,
+    timeout: float = CANCEL_CLIENT_DEFAULT_TIMEOUT, deadline: Optional[float] = None,
+    signal_ctrl: Optional[SignalController] = None,
+) -> Dict[str, Any]:
+    session_id = validate_session_id(session_id)
+    if signal_ctrl is not None:
+        signal_ctrl.poll_wakeup_fd()
+        signal_ctrl.check_cancelled()
+    now = time.monotonic()
+    eff_deadline = now + float(timeout)
+    if deadline is not None:
+        eff_deadline = min(eff_deadline, deadline)
+    if now >= eff_deadline:
+        raise TimeoutFailure("Timed out before connecting to active session %s." % session_id)
+
+    sock_path = _locate_active_socket(state_dir, session_id, missing_exit_code=EXIT_NO_ACTIVE, missing_hint="")
+    rem_initial = max(0.0, eff_deadline - time.monotonic())
+    if rem_initial <= 0:
+        raise TimeoutFailure("Timed out before connecting to active session %s." % session_id)
+    req_obj = {
+        "action": "cancel",
+        "timeout": round(rem_initial, 3),
+        "deadline_epoch": round(time.time() + rem_initial, 3),
+    }
+    payload = (json.dumps(req_obj, ensure_ascii=False) + "\n").encode("utf-8")
+    sent = False
+    wake_fd = signal_ctrl.wakeup_read_fd() if signal_ctrl is not None else None
+    raw_line = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            rem = eff_deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutFailure("Timed out before connecting to active session %s." % session_id)
+            sock.settimeout(rem)
+            sock.connect(sock_path)
+            sock.setblocking(False)
+            view, total = memoryview(payload), 0
+            while total < len(payload):
+                if signal_ctrl is not None and signal_ctrl.is_cancelled():
+                    sig = signal_ctrl.signum or signal.SIGTERM
+                    if sent:
+                        unk_msg = "Cancel transmission to session %s interrupted by signal %d; cancellation status is UNKNOWN." % (session_id, sig)
+                        raise ClaudeRunError(
+                            unk_msg, reason="cancel_status_unknown",
+                            exit_code=CancelledSignal(sig).exit_code,
+                            payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+                        )
+                    raise CancelledSignal(sig)
+                rem = eff_deadline - time.monotonic()
+                if rem <= 0:
+                    if sent:
+                        unk_msg = "Cancel transmission to session %s timed out mid-write; cancellation status is UNKNOWN." % session_id
+                        raise ClaudeRunError(
+                            unk_msg, reason="cancel_status_unknown",
+                            exit_code=EXIT_ERROR,
+                            payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+                        )
+                    raise TimeoutFailure("Timed out sending cancel to session %s." % session_id)
+                rlist = [wake_fd] if wake_fd is not None else []
+                try:
+                    r_rdy, w_rdy, _ = select.select(rlist, [sock], [], min(rem, 0.1))
+                except InterruptedError:
+                    continue
+                if wake_fd is not None and wake_fd in r_rdy and signal_ctrl is not None:
+                    signal_ctrl.poll_wakeup_fd()
+                    continue
+                if sock in w_rdy:
+                    try:
+                        n = sock.send(view[total:])
+                    except BlockingIOError:
+                        continue
+                    if n <= 0:
+                        raise OSError("socket send returned 0")
+                    sent = True
+                    total += n
+            raw_buf = bytearray()
+            while True:
+                if signal_ctrl is not None and signal_ctrl.is_cancelled():
+                    sig = signal_ctrl.signum or signal.SIGTERM
+                    unk_msg = "Cancel transmitted to session %s, but wait for ack interrupted by signal %d; cancellation status is UNKNOWN." % (session_id, sig)
+                    raise ClaudeRunError(
+                        unk_msg, reason="cancel_status_unknown",
+                        exit_code=CancelledSignal(sig).exit_code,
+                        payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+                    )
+                rem = eff_deadline - time.monotonic()
+                if rem <= 0:
+                    unk_msg = "Cancel transmitted to session %s, but ack timed out; cancellation status is UNKNOWN." % session_id
+                    raise ClaudeRunError(
+                        unk_msg, reason="cancel_status_unknown",
+                        exit_code=EXIT_ERROR,
+                        payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+                    )
+                rlist = [sock] + ([wake_fd] if wake_fd is not None else [])
+                try:
+                    r_rdy, _, _ = select.select(rlist, [], [], min(rem, 0.1))
+                except InterruptedError:
+                    continue
+                if wake_fd is not None and wake_fd in r_rdy and signal_ctrl is not None:
+                    signal_ctrl.poll_wakeup_fd()
+                    continue
+                if sock in r_rdy:
+                    try:
+                        chunk = sock.recv(65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        raw_line = bytes(raw_buf)
+                        break
+                    raw_buf.extend(chunk)
+                    if len(raw_buf) > MAX_STEER_MESSAGE_BYTES:
+                        raise ClaudeRunError("Cancel response from %s exceeded size limit; cancellation status is UNKNOWN." % session_id, reason="cancel_status_unknown")
+                    if b"\n" in chunk:
+                        raw_line = bytes(raw_buf).split(b"\n", 1)[0]
+                        break
+    except (ClaudeRunError, CancelledSignal):
+        raise
+    except (socket.timeout, TimeoutError) as exc:
+        if sent:
+            unk_msg = "Cancel transmitted to session %s, but ack timed out (%s); cancellation status is UNKNOWN." % (session_id, exc)
+            raise ClaudeRunError(
+                unk_msg, reason="cancel_status_unknown", exit_code=EXIT_ERROR,
+                payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+            ) from exc
+        raise TimeoutFailure("Timed out connecting to active socket for session %s." % session_id) from exc
+    except OSError as exc:
+        if sent:
+            unk_msg = "Cancel transmitted to session %s, but connection dropped (%s); cancellation status is UNKNOWN." % (session_id, exc)
+            raise ClaudeRunError(
+                unk_msg, reason="cancel_status_unknown", exit_code=EXIT_ERROR,
+                payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+            ) from exc
+        if exc.errno in (errno.ENOENT, errno.ECONNREFUSED):
+            raise ClaudeRunError(
+                "No active claude-run turn found for session %s (%s)." % (session_id, exc),
+                reason="no_active_session",
+                exit_code=EXIT_NO_ACTIVE,
+            ) from exc
+        raise ClaudeRunError("Failed to connect to active socket for session %s: %s" % (session_id, exc), reason="socket_error", exit_code=EXIT_ERROR) from exc
+
+    if not raw_line.strip():
+        unk_msg = "Connection closed without response after sending cancel to %s; cancellation status is UNKNOWN." % session_id
+        raise ClaudeRunError(
+            unk_msg, reason="cancel_status_unknown", exit_code=EXIT_ERROR,
+            payload={"ok": False, "action": "cancel", "error": unk_msg, "delivery_unknown": True},
+        )
+    try:
+        resp = json.loads(raw_line.decode("utf-8").strip())
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ClaudeRunError("Malformed cancel response from %s; cancellation status is UNKNOWN: %s" % (session_id, exc), reason="cancel_status_unknown") from exc
+    if not isinstance(resp, dict):
+        raise ClaudeRunError("Unexpected non-object cancel response from session %s." % session_id, reason="cancel_status_unknown")
+    if not resp.get("ok"):
+        state = resp.get("state")
+        err_text = str(resp.get("error") or "")
+        err_low = err_text.lower()
+        if state == "already_finishing":
+            raise ClaudeRunError(
+                "Cannot cancel session %s: %s" % (session_id, err_text or "turn already finishing or finished"),
+                reason="already_finishing",
+                exit_code=EXIT_NO_ACTIVE,
+                payload=resp,
+            )
+        if "invalid steer request action" in err_low or "unknown action" in err_low:
+            raise ClaudeRunError(
+                "target runner is an older version that does not support --cancel",
+                reason="unsupported_cancel",
+                exit_code=EXIT_ERROR,
+                payload=resp,
+            )
+        raise ClaudeRunError(
+            "Cancel rejected for session %s: %s" % (session_id, err_text or "unknown error"),
+            reason="cancel_rejected",
+            exit_code=EXIT_ERROR,
+            payload=resp,
+        )
+    state = resp.get("state")
+    if state not in ("cancelling", "already_cancelling"):
+        raise ClaudeRunError("Unexpected cancel response state %r from session %s." % (state, session_id), reason="cancel_status_unknown", payload=resp)
     return resp
 
 
@@ -2424,6 +2721,7 @@ class SessionOutcome:
         self.session_tokens: Optional[Dict[str, int]] = None
         self.cost_usd: Optional[float] = None
         self.session_ready_published = False
+        self.cleanup_complete: Optional[bool] = None
 
 
 class ClaudeSessionRunner:
@@ -2441,6 +2739,14 @@ class ClaudeSessionRunner:
         self.on_session_ready, self.stderr_stream = on_session_ready, stderr_stream
         self.event_q: queue.Queue = queue.Queue()
         self.state, self.accepting_steers = STATE_HANDSHAKING, True
+        self._terminal_lock = threading.Lock()
+        self._lifecycle_phase = "running"
+        self._cancel_reason: Optional[str] = None
+        self._cancel_requested_event = threading.Event()
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_done = False
+        self._cleanup_complete: Optional[bool] = None
+        self._pending_steer_reqs: List[SteerRequest] = []
         self.proc: Optional[subprocess.Popen] = None
         self.pgid: Optional[int] = None
         self.stdin_writer: Optional[StdinWriter] = None
@@ -2468,24 +2774,98 @@ class ClaudeSessionRunner:
     def _safe_steer_err(self, msg: str, retryable: bool = False, **extra: Any) -> Dict[str, Any]:
         return _steer_err(sanitize(msg, self.secrets), retryable=retryable, **extra)
 
+    def _steer_closed_msg(self) -> str:
+        return "session cancelling" if self._cancel_requested_event.is_set() else "turn already finished; use --resume instead"
+
     def _drain_reject_steers(self) -> None:
         kept: List[Any] = []
+        msg = self._steer_closed_msg()
         while True:
             try:
                 ev = self.event_q.get_nowait()
             except queue.Empty:
                 break
             if ev[0] == "steer_request":
-                ev[1].reply(_steer_err("turn already finished; use --resume instead"))
+                ev[1].reply(_steer_err(msg))
             else:
                 kept.append(ev)
         for ev in kept:
             self.event_q.put(ev)
 
+    def handle_cancel_socket(self, _req_obj: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Fast-path cancel handler invoked directly on SteerServer worker thread."""
+        trigger = False
+        with self._terminal_lock:
+            phase = self._lifecycle_phase
+            if phase == "running":
+                self._lifecycle_phase = "cancelling"
+                self._cancel_reason = "cancelled_by_request"
+                self.accepting_steers = False
+                self._cancel_requested_event.set()
+                trigger = True
+                resp: Dict[str, Any] = {
+                    "ok": True,
+                    "action": "cancel",
+                    "state": "cancelling",
+                    "session_id": self.session_id,
+                }
+            elif phase in ("cancelling", "cancelled"):
+                resp = {
+                    "ok": True,
+                    "action": "cancel",
+                    "state": "already_cancelling",
+                    "session_id": self.session_id,
+                }
+            else:
+                resp = {
+                    "ok": False,
+                    "action": "cancel",
+                    "state": "already_finishing",
+                    "session_id": self.session_id,
+                    "error": "turn already finishing or finished",
+                }
+        if trigger:
+            self.event_q.put(("cancel_request", "cancelled_by_request"))
+        return resp
+
+    def mark_finished(self, completed: bool) -> None:
+        with self._terminal_lock:
+            if self._lifecycle_phase == "finishing":
+                self._lifecycle_phase = "completed" if completed else "failed"
+
+    def _ensure_process_group_cleaned(self) -> bool:
+        """Single cleanup owner: terminate and confirm process group exit exactly once."""
+        with self._cleanup_lock:
+            if self._cleanup_done:
+                return bool(self._cleanup_complete)
+            if self.proc is None:
+                self._cleanup_done = True
+                self._cleanup_complete = True
+                self.outcome.cleanup_complete = True
+                return True
+            ok = False
+            try:
+                if self.proc.poll() is not None and (self.pgid is None or not group_alive(self.pgid)):
+                    with suppress(Exception):
+                        self.proc.wait(timeout=0.1)
+                    ok = True
+                else:
+                    leader_reaped, group_clear = stop_process_group(self.proc, self.pgid)
+                    ok = bool(leader_reaped and group_clear)
+            finally:
+                _close_proc_pipes(self.proc)
+                self._cleanup_done = True
+                self._cleanup_complete = ok
+                self.outcome.cleanup_complete = ok
+            return ok
+
     def handle_steer_socket(self, steer_req: SteerRequest) -> Dict[str, Any]:
         """Called on SteerServer worker thread; hands request to main loop safely."""
-        if not self.accepting_steers:
-            return _steer_err("turn already finished; use --resume instead")
+        with self._terminal_lock:
+            if self._lifecycle_phase in ("cancelling", "cancelled"):
+                return _steer_err("session cancelling")
+            if not self.accepting_steers or self._lifecycle_phase != "running":
+                return _steer_err("turn already finished; use --resume instead")
         self.event_q.put(("steer_request", steer_req))
         try:
             return steer_req.reply_q.get(timeout=max(0.0, steer_req.deadline - time.monotonic()))
@@ -2498,7 +2878,35 @@ class ClaudeSessionRunner:
                     return _steer_err("steer request timed out before admission", retryable=True, delivery_unknown=False)
                 return _steer_err("steer request timed out after admission; delivery status unknown", delivery_unknown=True)
 
+    def _fail_cancel_request(self) -> None:
+        with self._terminal_lock:
+            if self._lifecycle_phase == "running":
+                self._lifecycle_phase = "cancelling"
+            self._cancel_reason = self._cancel_reason or "cancelled_by_request"
+            self.accepting_steers = False
+            self._cancel_requested_event.set()
+        self.state = STATE_FAILED
+        self.candidate_reply = None
+        self.outcome.status = "cancelled"
+        self.outcome.reason = "cancelled_by_request"
+        self.outcome.exit_code = EXIT_SIGTERM
+        self.outcome.error = "Cancelled by request."
+        if self.pending_interrupt is not None:
+            self.pending_interrupt.steer_req.reply(_steer_err("session cancelling"))
+        self._drain_reject_steers()
+
     def _fail(self, message: str, reason: str, exit_code: int = EXIT_ERROR, status: str = "error") -> None:
+        with self._terminal_lock:
+            if self._lifecycle_phase in ("cancelling", "cancelled"):
+                cancelled_already = True
+            else:
+                cancelled_already = False
+                if self._lifecycle_phase == "running":
+                    self._lifecycle_phase = "failed"
+                self.accepting_steers = False
+        if cancelled_already:
+            self._fail_cancel_request()
+            return
         if self.state == STATE_FAILED:
             return
         self.state, self.accepting_steers = STATE_FAILED, False
@@ -2521,9 +2929,13 @@ class ClaudeSessionRunner:
             self.outcome.steers_applied += 1
         frame = _json_frame({"type": "user", "uuid": rec.wire_uuid, "message": {"role": "user", "content": rec.text}, "session_id": self.session_id, "parent_tool_use_id": None})
         assert self.stdin_writer is not None
+        if steer_req is not None:
+            self._pending_steer_reqs.append(steer_req)
         if not self.stdin_writer.submit(WriteItem(frame, kind="initial" if rec.kind == "initial" else "user", record=rec, steer_req=steer_req)):
             if steer_req is not None:
                 steer_req.reply(_steer_err("stdin writer queue saturated or closed", delivery_unknown=False))
+                with suppress(ValueError):
+                    self._pending_steer_reqs.remove(steer_req)
             self._fail("stdin writer queue saturated or closed", reason="stdin_closed")
 
     def _flush_queued_steers(self) -> None:
@@ -2908,10 +3320,12 @@ class ClaudeSessionRunner:
             if req.abandoned.is_set() or time.monotonic() >= req.deadline:
                 return
             req.claimed = True
+        if self._cancel_requested_event.is_set():
+            return req.reply(_steer_err("session cancelling"))
         if self.state in (STATE_HANDSHAKING, STATE_STARTING):
             return req.reply(_steer_err("session is still starting; retry shortly", retryable=True))
         if not self.accepting_steers or self.state in (STATE_CLOSING, STATE_DONE, STATE_FAILED):
-            return req.reply(_steer_err("turn already finished; use --resume instead"))
+            return req.reply(_steer_err(self._steer_closed_msg()))
         inflight = sum(1 for u in self.unanswered_uuids if u in self.ledger and self.ledger[u].kind != "initial") + len(self.queued_steers) + (1 if self.pending_interrupt else 0)
         if inflight >= MAX_INFLIGHT_STEERS:
             return req.reply(_steer_err("too many in-flight steer messages (limit %d); retry shortly" % MAX_INFLIGHT_STEERS, retryable=True))
@@ -2927,8 +3341,11 @@ class ClaudeSessionRunner:
             self.state = STATE_INTERRUPTING
             self._log_milestone("sending hard interrupt control_request")
             assert self.stdin_writer is not None
+            self._pending_steer_reqs.append(req)
             if not self.stdin_writer.submit(WriteItem(_json_frame({"type": "control_request", "request_id": int_id, "request": {"subtype": "interrupt"}}), kind="interrupt", steer_req=req)):
                 req.reply(_steer_err("failed to enqueue interrupt control_request"))
+                with suppress(ValueError):
+                    self._pending_steer_reqs.remove(req)
                 self._fail("failed to enqueue interrupt control_request", reason="stdin_closed")
             return
         self._send_user_record(MessageRecord(req.req_id, str(uuid.uuid4()), req.text, "soft_steer"), steer_req=req)
@@ -2943,6 +3360,8 @@ class ClaudeSessionRunner:
         self._stdout_eof_seen = True
         self.accepting_steers = False
         self._drain_reject_steers()
+        if self._cancel_requested_event.is_set():
+            return self._fail_cancel_request()
         if self.state == STATE_FAILED:
             return
         if self.state != STATE_CLOSING:
@@ -2963,23 +3382,23 @@ class ClaudeSessionRunner:
         assert self.proc is not None
         eof_grace_limit = time.monotonic() + EOF_LEADER_WAIT_SECONDS
         wait_limit, rc = min(self.deadline, eof_grace_limit), self.proc.poll()
-        while rc is None and time.monotonic() < wait_limit and not self.signal_ctrl.is_cancelled():
+        while rc is None and time.monotonic() < wait_limit and not self.signal_ctrl.is_cancelled() and not self._cancel_requested_event.is_set():
             self._drain_reject_steers()
             time.sleep(0.03)
             rc = self.proc.poll()
+        if self._cancel_requested_event.is_set():
+            return self._fail_cancel_request()
         if self.signal_ctrl.is_cancelled():
             return self._fail_signal(self.signal_ctrl.signum or signal.SIGTERM)
         if rc is None:
             now = time.monotonic()
-            stop_process_group(self.proc, self.pgid)
+            self._ensure_process_group_cleaned()
             if now >= self.deadline:
                 return self._fail("Execution timed out waiting for claude process to exit after stdout EOF.", reason="timeout", exit_code=EXIT_TIMEOUT, status="timeout")
             return self._fail("claude process did not exit within %.1fs after stdout EOF." % EOF_LEADER_WAIT_SECONDS, reason="process_exit_timeout")
-        group_clear = True
-        if self.pgid is not None and group_alive(self.pgid):
-            leader_reaped, group_clear = stop_process_group(self.proc, self.pgid)
-            if not leader_reaped:
-                group_clear = False
+        group_clear = self._ensure_process_group_cleaned()
+        if self._cancel_requested_event.is_set():
+            return self._fail_cancel_request()
         if time.monotonic() >= self.deadline:
             self._fail("Execution timed out during final process cleanup.", reason="timeout", exit_code=EXIT_TIMEOUT, status="timeout")
         elif rc != 0:
@@ -2998,6 +3417,16 @@ class ClaudeSessionRunner:
         elif self.candidate_reply is None or not self.candidate_reply.strip():
             self._fail("Session converged with an empty final reply.", reason="empty_reply")
         else:
+            with self._terminal_lock:
+                if self._lifecycle_phase != "running":
+                    cancelled_race = self._lifecycle_phase in ("cancelling", "cancelled")
+                else:
+                    self._lifecycle_phase = "finishing"
+                    self.accepting_steers = False
+                    cancelled_race = False
+            if cancelled_race:
+                self._fail_cancel_request()
+                return
             self.outcome.status, self.outcome.reason, self.outcome.exit_code, self.outcome.error = "ok", None, EXIT_OK, None
             self.outcome.reply_text, self.outcome.bg_tasks_drained, self.state = self.candidate_reply, len(self.seen_bg_tasks), STATE_DONE
 
@@ -3014,19 +3443,21 @@ class ClaudeSessionRunner:
                     wd_stop.wait(min(rem, 0.5))
                     continue
                 self.event_q.put(("timeout", None))
-                if not wd_stop.wait(1.5) and self.pgid is not None:
-                    for sig, wait_s in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0.0)):
-                        with suppress(OSError):
-                            os.killpg(self.pgid, sig)
-                        if wait_s and wd_stop.wait(wait_s):
-                            break
+                if not wd_stop.wait(1.5):
+                    self._ensure_process_group_cleaned()
                 return
 
         try:
+            if self._cancel_requested_event.is_set():
+                self._fail_cancel_request()
+                return self.outcome
             try:
                 self.proc, self.pgid = _spawn_claude_proc(self.cmd, self.cwd, self.child_env, self.signal_ctrl, "Failed to launch claude process")
             except ClaudeRunError as exc:
                 self._fail(str(exc), reason=exc.reason, exit_code=exc.exit_code)
+                return self.outcome
+            if self._cancel_requested_event.is_set():
+                self._fail_cancel_request()
                 return self.outcome
             if self.signal_ctrl.is_cancelled():
                 self._fail_signal(self.signal_ctrl.signum or signal.SIGTERM)
@@ -3040,7 +3471,9 @@ class ClaudeSessionRunner:
 
             while self.state not in (STATE_DONE, STATE_FAILED):
                 now, pi = time.monotonic(), self.pending_interrupt
-                if self.signal_ctrl.is_cancelled():
+                if self._cancel_requested_event.is_set():
+                    self._fail_cancel_request()
+                elif self.signal_ctrl.is_cancelled():
                     self._fail_signal(self.signal_ctrl.signum or signal.SIGTERM)
                 elif now >= self.deadline:
                     self._fail("Execution timed out.", reason="timeout", exit_code=EXIT_TIMEOUT, status="timeout")
@@ -3057,7 +3490,9 @@ class ClaudeSessionRunner:
                 except queue.Empty:
                     continue
                 et = ev[0]
-                if et == "signal":
+                if et == "cancel_request":
+                    self._fail_cancel_request()
+                elif et == "signal":
                     self._fail_signal(ev[1])
                 elif et == "timeout":
                     self._fail("Execution timed out.", reason="timeout", exit_code=EXIT_TIMEOUT, status="timeout")
@@ -3071,11 +3506,15 @@ class ClaudeSessionRunner:
                     it = ev[1]
                     if it.kind == "user" and it.steer_req is not None and it.record is not None:
                         it.steer_req.reply({"ok": True, "session_id": self.session_id, "message_uuid": it.record.wire_uuid, "mode": "soft_steer"})
+                        with suppress(ValueError):
+                            self._pending_steer_reqs.remove(it.steer_req)
                 elif et == "stdin_write_error":
                     it, fs, em = ev[1], ev[2], ev[3]
                     unk = fs == "writing"
                     if it.steer_req is not None:
                         it.steer_req.reply(self._safe_steer_err(("stdin write interrupted while writing; delivery status is UNKNOWN: %s" if unk else "stdin closed before steer could be written: %s") % em, delivery_unknown=unk))
+                        with suppress(ValueError):
+                            self._pending_steer_reqs.remove(it.steer_req)
                     if self.state not in (STATE_CLOSING, STATE_DONE, STATE_FAILED) and not (self.state in (STATE_HANDSHAKING, STATE_STARTING) and it.kind in ("init", "initial")):
                         self._fail("Failed writing to claude stdin (%s): %s" % (fs, em), reason="stdin_write_error")
                 elif et == "stdout_eof":
@@ -3087,24 +3526,45 @@ class ClaudeSessionRunner:
         finally:
             self.accepting_steers = False
             wd_stop.set()
-            if self.state != STATE_DONE or (self.proc is not None and self.proc.poll() is None) or (self.pgid is not None and group_alive(self.pgid)):
-                leader_reaped, group_clear = stop_process_group(self.proc, self.pgid)
-                if self.state == STATE_DONE and not (leader_reaped and group_clear):
-                    self._fail("Failed to confirm child process group cleanup.", reason="process_group_cleanup_failed")
-            else:
-                _close_proc_pipes(self.proc)
+            cleanup_ok = self._ensure_process_group_cleaned()
+            self.outcome.bg_tasks_drained = len(self.seen_bg_tasks)
+            if self._cancel_requested_event.is_set():
+                with self._terminal_lock:
+                    self._lifecycle_phase = "cancelled"
+                if cleanup_ok:
+                    self.outcome.status = "cancelled"
+                    self.outcome.reason = "cancelled_by_request"
+                    self.outcome.exit_code = EXIT_SIGTERM
+                    self.outcome.error = "Cancelled by request."
+                    self.outcome.cleanup_complete = True
+                else:
+                    self.outcome.status = "cancelled"
+                    self.outcome.reason = "process_group_cleanup_failed"
+                    self.outcome.exit_code = EXIT_ERROR
+                    self.outcome.error = "Cancelled by request (cancelled_by_request), but failed to confirm child process group cleanup."
+                    self.outcome.cleanup_complete = False
+            elif self.state == STATE_DONE and not cleanup_ok:
+                with self._terminal_lock:
+                    self._lifecycle_phase = "failed"
+                self.state = STATE_FAILED
+                self.outcome.status = "error"
+                self.outcome.reason = "process_group_cleanup_failed"
+                self.outcome.exit_code = EXIT_ERROR
+                self.outcome.error = "Failed to confirm child process group cleanup."
+                self.outcome.cleanup_complete = False
             if self.stdin_writer is not None:
                 self.stdin_writer.submit_close()
                 self.stdin_writer.join(timeout=0.5)
+            close_msg = self._steer_closed_msg()
             if self.pending_interrupt is not None:
-                self.pending_interrupt.steer_req.reply(self._safe_steer_err(self.outcome.error or "session ended before interrupt settled"))
+                self.pending_interrupt.steer_req.reply(self._safe_steer_err("session cancelling" if self._cancel_requested_event.is_set() else (self.outcome.error or "session ended before interrupt settled")))
             while True:
                 try:
                     pev = self.event_q.get_nowait()
                 except queue.Empty:
                     break
                 if pev[0] == "steer_request":
-                    pev[1].reply(_steer_err("turn already finished; use --resume instead"))
+                    pev[1].reply(_steer_err(close_msg))
                 elif pev[0] == "stdin_write_error":
                     it, fs, em = pev[1], pev[2], pev[3]
                     unk = fs == "writing"
@@ -3114,6 +3574,9 @@ class ClaudeSessionRunner:
                     it = pev[1]
                     if it.kind == "user" and it.steer_req is not None:
                         it.steer_req.reply(_steer_err("stdin write completed as host exited; delivery status is UNKNOWN", delivery_unknown=True))
+            for pending_req in list(self._pending_steer_reqs):
+                pending_req.reply(_steer_err(close_msg))
+            self._pending_steer_reqs.clear()
             for worker in (self.stdout_reader, self.stderr_reader, wd_thread):
                 if worker is not None:
                     worker.join(timeout=0.5)
