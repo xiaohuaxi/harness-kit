@@ -28,6 +28,8 @@ jobs:
             os: ubuntu-latest
           - python-version: "3.13"
             os: ubuntu-latest
+          - python-version: "3.12"
+            os: macos-latest
 
     steps:
       - name: Checkout repository
@@ -65,13 +67,30 @@ jobs:
             "tools/codex-quota-wakeup"
           )
 
+          # Fail fast if a new test_* directory was added or removed without updating SUITES.
+          python3 - "${SUITES[@]}" <<'PY'
+          import os, sys
+
+          declared = sorted(sys.argv[1:])
+          discovered = []
+          for root, dnames, fnames in os.walk("."):
+              dnames[:] = [d for d in dnames if d not in (".git", "__pycache__")]
+              if any(f.startswith("test_") and f.endswith(".py") for f in fnames):
+                  discovered.append(os.path.relpath(root, "."))
+          discovered.sort()
+          if declared != discovered:
+              missing = sorted(set(discovered) - set(declared))
+              extra = sorted(set(declared) - set(discovered))
+              sys.exit(f"SUITES drift detected: missing={missing}, extra={extra}")
+          PY
+
           for dir in "${SUITES[@]}"; do
             echo "::group::unittest $dir"
             python3 -m unittest discover -s "$dir" -p "test_*.py" -v
             echo "::endgroup::"
           done
 
-      - name: Verify UTF-8 robustness under ASCII locale (runners & goal guard)
+      - name: Verify UTF-8 robustness under ASCII locale (13 Python suites)
         shell: bash
         env:
           LC_ALL: C
@@ -81,13 +100,23 @@ jobs:
           export HOME="${RUNNER_TEMP}/ci-home-c"
           mkdir -p "$HOME"
 
+          # Bash-script suites (claude-repo-memory-setup, agy-statusline, claude-statusline)
+          # emit UTF-8 text decoded by text=True helpers and are covered in the UTF-8 step above
+          # (claude-repo-memory-setup also tests LC_ALL=C explicitly inside its suite).
           ASCII_SUITES=(
             "agents/codex-runner"
+            "hooks/agy-agent-depth-guard"
             "hooks/agy-goal-guard"
+            "hooks/agy-skill-recovery"
+            "hooks/claude-skill-recovery"
+            "hooks/codex-agent-depth-guard"
+            "hooks/codex-skill-recovery"
+            "skills/agy-run/tests"
             "skills/claude-run/tests"
             "skills/codex-run/tests"
-            "skills/agy-run/tests"
             "skills/gemini-image/tests"
+            "tools/agy-quota-wakeup"
+            "tools/codex-quota-wakeup"
           )
 
           failed=0
