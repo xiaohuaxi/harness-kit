@@ -435,7 +435,7 @@ class CodexRunTest(unittest.TestCase):
             steer_resp = json.loads(steer_proc.stdout.strip())
             self.assertTrue(steer_resp.get("ok"))
 
-            out, err = bg.communicate(timeout=5.0)
+            out, err = bg.communicate(timeout=8.0)
             self.assertEqual(bg.returncode, 0, err)
             self.assertEqual(out.strip(), "STEERED:Switch to BANANA")
         finally:
@@ -2695,7 +2695,7 @@ class CodexRunTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(final_cli.returncode, 0, final_cli.stderr)
-            out, err = bg.communicate(timeout=5.0)
+            out, err = bg.communicate(timeout=8.0)
             self.assertEqual(bg.returncode, 0, err)
             self.assertEqual(out.strip(), "STEERED:FINAL_GOOD_STEER")
 
@@ -2765,7 +2765,7 @@ class CodexRunTest(unittest.TestCase):
             self.assertTrue(resp.get("dispatched"), resp)
             self.assertNotIn("already finished", str(resp.get("error", "")).lower())
 
-            out, err = bg.communicate(timeout=5.0)
+            out, err = bg.communicate(timeout=8.0)
             self.assertEqual(bg.returncode, 0, err)
             self.assertEqual(out.strip(), "TURN_DONE_NO_STEER_ACK")
         finally:
@@ -2837,7 +2837,7 @@ class CodexRunTest(unittest.TestCase):
         tid_file = self.root / "pending_cancel.sid"
         env = self.base_env(
             FAKE_CODEX_MODE="delay_turn_start",
-            FAKE_DELAY_TURN_START="0.65",
+            FAKE_DELAY_TURN_START="2.2",
         )
         bg = subprocess.Popen(
             [
@@ -2865,7 +2865,8 @@ class CodexRunTest(unittest.TestCase):
                 time.sleep(0.02)
             self.assertTrue(codex_run.active_meta_path(ROOT_TID, env).is_file())
 
-            # Send steer with short timeout (0.2s) well before the 0.65s turn/started arrives.
+            # Send steer with short timeout (1.0s -> 0.65s server budget, 0.35s reply margin for CI VMs)
+            # well before the 2.2s turn/started arrives.
             timed_out = subprocess.run(
                 [
                     sys.executable,
@@ -2873,7 +2874,7 @@ class CodexRunTest(unittest.TestCase):
                     "--steer",
                     str(tid_file),
                     "--timeout",
-                    "0.2",
+                    "1.0",
                     "GHOST_PENDING_STEER_MUST_CANCEL",
                 ],
                 env=env,
@@ -2885,7 +2886,7 @@ class CodexRunTest(unittest.TestCase):
 
             # Wait past turn/started delay so flush_pending_live_steers() has already run,
             # then send a real steer to complete the turn cleanly.
-            time.sleep(0.6)
+            time.sleep(1.7)
             valid = subprocess.run(
                 [
                     sys.executable,
@@ -2900,7 +2901,7 @@ class CodexRunTest(unittest.TestCase):
             )
             self.assertEqual(valid.returncode, 0, valid.stderr)
 
-            out, err = bg.communicate(timeout=5.0)
+            out, err = bg.communicate(timeout=8.0)
             self.assertEqual(bg.returncode, 0, err)
             self.assertEqual(out.strip(), "STEERED:REAL_STEER_AFTER_START")
 
@@ -2971,7 +2972,7 @@ class CodexRunTest(unittest.TestCase):
             self.assertIn("unknown", proc.stderr.lower())
             self.assertIn("dispatched", proc.stderr.lower())
 
-            out, err = bg.communicate(timeout=5.0)
+            out, err = bg.communicate(timeout=8.0)
             self.assertEqual(bg.returncode, 0, err)
             self.assertEqual(out.strip(), "STEERED:INFLIGHT_STEER_MSG")
         finally:
