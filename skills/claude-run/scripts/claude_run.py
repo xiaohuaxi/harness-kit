@@ -503,7 +503,7 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
         "cleanup_complete": None, "readonly_check": "not_applicable", "error": None,
     }
     secrets: List[str] = []
-    lock_fd: Optional[int] = None
+    lock_fd: Optional[core.pyzk_file_lock.FileLock] = None
     steer_server: Optional[core.SteerServer] = None
     runner: Optional[core.ClaudeSessionRunner] = None
     plan: Optional[Dict[str, Any]] = None

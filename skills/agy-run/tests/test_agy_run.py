@@ -718,6 +718,29 @@ class SandboxAndSecurityEnforcementTests(BaseTestCase):
         fd = core.acquire_session_lock(agy_run.ensure_state(), sid)
         core.release_session_lock(fd)
 
+        # Non-busy OSError (symlink lock target or flock EIO) must not be misreported as lock busy
+        bad_sid = fa.new_id()
+        active_dir = Path(agy_run.ensure_state()) / "active"
+        active_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(active_dir), 0o700)
+        dummy = self.root / "lock_target.txt"
+        dummy.write_text("x", encoding="utf-8")
+        (active_dir / f"{bad_sid}.lock").symlink_to(dummy)
+        with self.assertRaises(core.AgyError) as ctx_sym:
+            core.acquire_session_lock(agy_run.ensure_state(), bad_sid)
+        self.assertIn("failed to open session lock", str(ctx_sym.exception))
+        self.assertNotIn("already has an active agy-run turn running", str(ctx_sym.exception))
+
+        with mock.patch.object(
+            core.pyzk_file_lock,
+            "acquire",
+            side_effect=OSError(errno.EIO, "simulated flock I/O error"),
+        ):
+            with self.assertRaises(core.AgyError) as ctx_io:
+                core.acquire_session_lock(agy_run.ensure_state(), sid)
+        self.assertIn("failed to open session lock", str(ctx_io.exception))
+        self.assertNotIn("already has an active agy-run turn running", str(ctx_io.exception))
+
     def test_readonly_rejects_launcher_output_files_inside_workspace(self):
         inside_sid = str(Path(self.work) / "inside.sid")
         code, _, err = self.invoke(["-C", self.work, "--session-id-file", inside_sid, "hi"])
@@ -1150,15 +1173,29 @@ class ListModelsInstallAgentsAndPreflightTests(BaseTestCase):
         self.assertFalse(missing_file.exists(), "must not partially install missing files on conflict")
         self.assertEqual("# locally edited\n", ro_file.read_text(encoding="utf-8"))
 
-        # 5. Symlink file inside normal directory is treated as conflict
-        ro_file.unlink()
+        # 5. Symlink file inside normal directory (placed on the last existing entry in write order) is
+        #    treated as conflict with remove-symlink hint, and --write-agent-files refuses before
+        #    modifying any earlier regular files.
+        ro_file.write_text("# sentinel earlier file\n", encoding="utf-8")
+        last_name = [n for n in sorted(expected) if n != missing_file.name][-1]
+        last_file = self.agents_dir / last_name
+        if last_file.exists() or last_file.is_symlink():
+            last_file.unlink()
         ext_file = self.root / "external.md"
-        ext_file.write_text(expected["agy-readonly.md"], encoding="utf-8")
-        ro_file.symlink_to(ext_file)
+        ext_file.write_text(expected[last_name], encoding="utf-8")
+        last_file.symlink_to(ext_file)
         code5, _, err5 = self.invoke(["--install-agents"])
         self.assertEqual(1, code5)
-        self.assertIn("agy-readonly.md", err5)
+        self.assertIn(last_name, err5)
+        self.assertIn("Remove symlink/non-regular", err5)
         self.assertFalse(missing_file.exists())
+
+        code6, _, err6 = self.invoke(["--write-agent-files", str(self.agents_dir)])
+        self.assertEqual(1, code6)
+        self.assertIn(last_name, err6)
+        self.assertTrue(last_file.is_symlink())
+        self.assertEqual("# sentinel earlier file\n", ro_file.read_text(encoding="utf-8"))
+        self.assertFalse(missing_file.exists(), "--write-agent-files must not partially write on symlink conflict")
 
     def test_install_agents_symlink_directory_handling(self):
         shutil.rmtree(self.agents_dir)

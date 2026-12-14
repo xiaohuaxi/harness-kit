@@ -5,10 +5,13 @@ workspace snapshots, concurrency locks, SteerServer, and process-group control.
 Strictly Python 3.8+ standard library only.
 """
 
-import base64, codecs, errno, fcntl, hashlib, json, math, os, queue, re, select, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, uuid
+import base64, codecs, errno, hashlib, json, math, os, queue, re, select, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, uuid
 from collections import deque
 from contextlib import contextmanager, suppress
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+from _vendor.py_zerokit import atomic_io as pyzk_atomic_io
+from _vendor.py_zerokit import file_lock as pyzk_file_lock
 
 # ---------------------------------------------------------------- constants
 
@@ -472,12 +475,21 @@ def cleanup_file_backup(backup: Optional[Dict[str, Any]]) -> None:
 
 def atomic_write_text(target_path: str, content: str, create_parents: bool = False, dir_mode: int = 0o700, file_mode: int = 0o600) -> None:
     """Atomically write UTF-8 text via same-directory temp file + fsync + os.replace."""
-    tmp_path, dest_path = stage_atomic_write(target_path, content, create_parents=create_parents, dir_mode=dir_mode, file_mode=file_mode)
+    abs_path = os.path.abspath(os.path.expanduser(target_path))
+    parent, base_name = os.path.dirname(abs_path), os.path.basename(abs_path)
+    if not base_name or base_name in (".", ".."):
+        raise ClaudeRunError("Invalid target file path: %s" % fs_to_utf8_text(target_path), reason="io_error")
+    if create_parents:
+        try:
+            os.makedirs(parent, mode=dir_mode, exist_ok=True)
+        except OSError as exc:
+            raise ClaudeRunError("Could not create parent directory %s: %s" % (fs_to_utf8_text(parent), exc), reason="io_error") from exc
+    if not os.path.isdir(parent):
+        raise ClaudeRunError("Target directory does not exist: %s" % fs_to_utf8_text(parent), reason="io_error")
+    dest_path = os.path.join(os.path.realpath(parent), base_name)
     try:
-        os.replace(tmp_path, dest_path)
+        pyzk_atomic_io.atomic_write_text(dest_path, content, mode=file_mode)
     except OSError as exc:
-        with suppress(OSError):
-            os.unlink(tmp_path)
         raise ClaudeRunError("Could not write file %s: %s" % (fs_to_utf8_text(target_path), exc), reason="io_error") from exc
 
 def _secret_text_variants(value: str) -> List[str]:
@@ -1438,25 +1450,21 @@ def ensure_state_dirs(state_dir: str) -> None:
         except OSError as exc:
             raise ClaudeRunError("Failed to prepare state directory %s: %s" % (fs_to_utf8_text(path), exc), reason="state_dir_error") from exc
 
-def acquire_session_lock(state_dir: str, session_id: str) -> int:
+def acquire_session_lock(state_dir: str, session_id: str) -> pyzk_file_lock.FileLock:
     """Acquire exclusive non-blocking flock for session_id. Never unlinks .lock."""
     ensure_state_dirs(state_dir)
-    fd = os.open(active_lock_path(state_dir, session_id), os.O_CREAT | os.O_RDWR, 0o600)
-    with suppress(OSError):
-        os.fchmod(fd, 0o600)
+    lock_path = active_lock_path(state_dir, session_id)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        os.close(fd)
+        return pyzk_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+    except pyzk_file_lock.LockBusyError as exc:
         raise ClaudeRunError("Session %s already has an active claude-run turn running; use --steer or wait for it to finish." % session_id, reason="lock_conflict") from exc
-    return fd
+    except OSError as exc:
+        raise ClaudeRunError("Failed to open session lock %s: %s" % (fs_to_utf8_text(lock_path), exc), reason="state_dir_error") from exc
 
-def release_session_lock(lock_fd: Optional[int]) -> None:
-    if lock_fd is not None:
+def release_session_lock(lock: Optional[pyzk_file_lock.FileLock]) -> None:
+    if lock is not None:
         with suppress(OSError):
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        with suppress(OSError):
-            os.close(lock_fd)
+            lock.release()
 
 def load_session_meta(state_dir: str, session_id: str, require_exists: bool = True) -> Optional[Dict[str, Any]]:
     path, disp = session_meta_path(state_dir, session_id), fs_to_utf8_text(session_meta_path(state_dir, session_id))

@@ -1,0 +1,9 @@
+# Managed by py-zerokit-vendor; do not edit manually.
+# modules: atomic_io,file_lock
+# source: pypi
+py-zerokit==0.2.0
+# sha256 py_zerokit/LICENSE 64e1151cb151ed897bd7bdce46ddbf6a47ff4a0b79f082ef58d8f348a1956a43
+# sha256 py_zerokit/__init__.py 2d74f4f4c618adcdc5c92aa096942d0c12b866335d7e7d410efbafac47da83f3
+# sha256 py_zerokit/atomic_io.py b4e6fdcb9f524431eefb4f12dbffc0988cd13f6d2d10e527345757a27192ac39
+# sha256 py_zerokit/file_lock.py 2c69cef7d6d879373af609e7476ea21d7da3e5f9d4d76fd2a46ba764d39c299c
+# sha256 py_zerokit/py.typed e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855

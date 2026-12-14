@@ -12,7 +12,6 @@ Standard library only.
 """
 
 import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -25,11 +24,13 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
+
+from _vendor.py_zerokit import atomic_io as pyzk_atomic_io
+from _vendor.py_zerokit import file_lock as pyzk_file_lock
 
 DEFAULT_AGY_BIN = "agy"
 DELEGATE_MARKER = "AGY_RUN_ACTIVE"
@@ -405,24 +406,7 @@ def resolve_session_id_arg(
 def atomic_write(path, text):
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix="." + target.name + ".")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = None
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, target)
-        tmp = None
-    finally:
-        if fd is not None:
-            os.close(fd)
-        if tmp is not None:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+    pyzk_atomic_io.atomic_write_text(target, text, mode=0o600)
 
 
 # ---------------------------------------------------------------- agent files
@@ -621,33 +605,21 @@ def acquire_session_lock(state_dir, session_id):
     active_dir = _ensure_private_dir(Path(state_dir) / "active", label="active state directory")
     lock_path = active_dir / f"{session_id}.lock"
     try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError as exc:
-        raise AgyError(f"failed to open session lock {fs_to_utf8_text(lock_path)}: {exc}") from exc
-    try:
-        os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        os.close(fd)
+        return pyzk_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+    except pyzk_file_lock.LockBusyError as exc:
         raise AgyError(
             f"session {session_id} already has an active agy-run turn running; "
             "use --steer or wait for it to finish"
         ) from exc
-    return fd
+    except OSError as exc:
+        raise AgyError(f"failed to open session lock {fs_to_utf8_text(lock_path)}: {exc}") from exc
 
 
-def release_session_lock(lock_fd):
-    if lock_fd is None:
+def release_session_lock(lock):
+    if lock is None:
         return
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(lock_fd)
+        lock.release()
     except OSError:
         pass
 

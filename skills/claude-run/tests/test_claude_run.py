@@ -538,6 +538,27 @@ class TestLayer1Unit(unittest.TestCase):
             core.load_session_meta(self.state, bad_sid)
         self.assertEqual(c5.exception.reason, "corrupt_session_meta")
 
+        # Non-busy OSError (symlink lock target or flock EIO) must not be misreported as lock_conflict
+        core.ensure_state_dirs(self.state)
+        sym_sid = str(uuid.uuid4())
+        dummy_target = os.path.join(self.root, "lock_target.txt")
+        core.atomic_write_text(dummy_target, "x\n")
+        os.symlink(dummy_target, core.active_lock_path(self.state, sym_sid))
+        with self.assertRaises(core.ClaudeRunError) as c6:
+            core.acquire_session_lock(self.state, sym_sid)
+        self.assertEqual(c6.exception.reason, "state_dir_error")
+        self.assertIn("Failed to open session lock", str(c6.exception))
+
+        with mock.patch.object(
+            core.pyzk_file_lock,
+            "acquire",
+            side_effect=OSError(errno.EIO, "simulated flock I/O error"),
+        ):
+            with self.assertRaises(core.ClaudeRunError) as c7:
+                core.acquire_session_lock(self.state, sid)
+        self.assertEqual(c7.exception.reason, "state_dir_error")
+        self.assertIn("Failed to open session lock", str(c7.exception))
+
     # U15-U19: Profiles, launcher security, env pipeline, fingerprint, model precedence
     def test_u15_u16_u17_u18_u19_profiles_launcher_and_fingerprint(self) -> None:
         pdir = os.path.join(self.config, "profiles")

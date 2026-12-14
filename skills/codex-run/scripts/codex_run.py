@@ -8,7 +8,6 @@ bounded auto-continue, live turn/steer socket), and concurrency lock invariants.
 import argparse
 import datetime
 import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -26,6 +25,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+from _vendor.py_zerokit import atomic_io as pyzk_atomic_io
+from _vendor.py_zerokit import file_lock as pyzk_file_lock
+from _vendor.py_zerokit import toml as pyzk_toml
 
 DEFAULT_TIMEOUT_SECONDS = 3600.0
 DEFAULT_CANCEL_TIMEOUT_SECONDS = 15.0
@@ -374,18 +377,18 @@ def _stage_atomic_text(target_path, content):
 
 
 def atomic_write_text(target_path, content):
-    temp_path, target = _stage_atomic_text(target_path, content)
+    target = Path(target_path).expanduser()
     try:
-        os.replace(temp_path, target)
-        temp_path = None
+        parent = target.parent.resolve(strict=True)
+    except OSError as exc:
+        raise CodexRunError("Target directory does not exist: %s" % target.parent) from exc
+    if not parent.is_dir() or not target.name:
+        raise CodexRunError("Invalid target file path: %s" % target_path)
+    target = parent / target.name
+    try:
+        pyzk_atomic_io.atomic_write_text(target, content, mode=0o600)
     except OSError as exc:
         raise CodexRunError("Could not write file: %s" % target) from exc
-    finally:
-        if temp_path is not None:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
 
 
 def validate_not_nested(environment=None):
@@ -637,415 +640,6 @@ def _format_model_line(slug, efforts=(), is_default=False, default_effort=None):
     return "\t".join(parts)
 
 
-class _SimpleTomlParser:
-    """Minimal Python 3.8-compatible TOML parser fallback when stdlib tomllib is absent."""
-
-    _BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
-
-    def __init__(self, text):
-        self.text = text
-        self.n = len(text)
-        self.pos = 0
-        self._explicit_tables = set()
-        self._dotted_tables = set()
-        self._frozen_tables = set()
-        self._array_tables = set()
-
-    def _eof(self):
-        return self.pos >= self.n
-
-    def _peek(self, count=1):
-        return self.text[self.pos : self.pos + count]
-
-    def _skip_hws(self):
-        while self.pos < self.n and self.text[self.pos] in (" ", "\t"):
-            self.pos += 1
-
-    def _skip_ws_and_comments(self):
-        while self.pos < self.n:
-            ch = self.text[self.pos]
-            if ch in (" ", "\t", "\r", "\n"):
-                self.pos += 1
-            elif ch == "#":
-                while self.pos < self.n and self.text[self.pos] != "\n":
-                    self.pos += 1
-            else:
-                break
-
-    def _expect_line_end(self):
-        self._skip_hws()
-        if self.pos < self.n and self.text[self.pos] == "#":
-            while self.pos < self.n and self.text[self.pos] != "\n":
-                self.pos += 1
-        if self.pos < self.n:
-            if self.text[self.pos] == "\r":
-                self.pos += 1
-            if self.pos < self.n and self.text[self.pos] == "\n":
-                self.pos += 1
-            elif self.pos < self.n:
-                raise ValueError("Unexpected trailing token at offset %d" % self.pos)
-
-    def _unescape_basic(self, ch):
-        simple = {
-            '"': '"',
-            "\\": "\\",
-            "b": "\b",
-            "t": "\t",
-            "n": "\n",
-            "f": "\f",
-            "r": "\r",
-        }
-        if ch in simple:
-            return simple[ch]
-        if ch in ("u", "U"):
-            width = 4 if ch == "u" else 8
-            hex_digits = self.text[self.pos : self.pos + width]
-            if len(hex_digits) != width:
-                raise ValueError("Truncated unicode escape at offset %d" % self.pos)
-            self.pos += width
-            return chr(int(hex_digits, 16))
-        raise ValueError("Unsupported TOML escape '\\%s' at offset %d" % (ch, self.pos))
-
-    def _parse_basic_string(self):
-        self.pos += 1  # consume opening "
-        out = []
-        while self.pos < self.n:
-            ch = self.text[self.pos]
-            self.pos += 1
-            if ch == '"':
-                return "".join(out)
-            if ch == "\\":
-                if self.pos >= self.n:
-                    raise ValueError("Unterminated escape in string")
-                esc = self.text[self.pos]
-                self.pos += 1
-                out.append(self._unescape_basic(esc))
-            elif ch in ("\r", "\n"):
-                raise ValueError("Newline inside single-line basic string")
-            else:
-                out.append(ch)
-        raise ValueError("Unterminated basic string")
-
-    def _parse_multiline_basic_string(self):
-        self.pos += 3  # consume """
-        if self._peek(2) == "\r\n":
-            self.pos += 2
-        elif self._peek(1) == "\n":
-            self.pos += 1
-        out = []
-        while self.pos < self.n:
-            if self._peek(3) == '"""':
-                self.pos += 3
-                extra = 0
-                while extra < 2 and self._peek(1) == '"':
-                    out.append('"')
-                    self.pos += 1
-                    extra += 1
-                return "".join(out)
-            ch = self.text[self.pos]
-            self.pos += 1
-            if ch == "\\":
-                # Line-ending backslash trims whitespace and newlines.
-                save = self.pos
-                while self.pos < self.n and self.text[self.pos] in (" ", "\t"):
-                    self.pos += 1
-                if self.pos < self.n and self.text[self.pos] in ("\r", "\n"):
-                    while self.pos < self.n and self.text[self.pos] in (" ", "\t", "\r", "\n"):
-                        self.pos += 1
-                    continue
-                self.pos = save
-                if self.pos >= self.n:
-                    raise ValueError("Unterminated escape in multiline string")
-                esc = self.text[self.pos]
-                self.pos += 1
-                out.append(self._unescape_basic(esc))
-            else:
-                out.append(ch)
-        raise ValueError("Unterminated multiline basic string")
-
-    def _parse_literal_string(self):
-        self.pos += 1  # consume '
-        end = self.text.find("'", self.pos)
-        if end < 0 or "\n" in self.text[self.pos : end]:
-            raise ValueError("Unterminated literal string")
-        val = self.text[self.pos : end]
-        self.pos = end + 1
-        return val
-
-    def _parse_multiline_literal_string(self):
-        self.pos += 3  # consume '''
-        if self._peek(2) == "\r\n":
-            self.pos += 2
-        elif self._peek(1) == "\n":
-            self.pos += 1
-        end = self.text.find("'''", self.pos)
-        if end < 0:
-            raise ValueError("Unterminated multiline literal string")
-        val = self.text[self.pos : end]
-        self.pos = end + 3
-        extra = 0
-        while extra < 2 and self._peek(1) == "'":
-            val += "'"
-            self.pos += 1
-            extra += 1
-        return val
-
-    def _parse_key_segment(self):
-        self._skip_hws()
-        if self._eof():
-            raise ValueError("Expected TOML key at EOF")
-        ch = self.text[self.pos]
-        if ch == '"':
-            return self._parse_basic_string()
-        if ch == "'":
-            return self._parse_literal_string()
-        m = self._BARE_KEY_RE.match(self.text, self.pos)
-        if not m:
-            raise ValueError("Invalid TOML key at offset %d" % self.pos)
-        self.pos = m.end()
-        return m.group(0)
-
-    def _parse_dotted_key(self):
-        parts = [self._parse_key_segment()]
-        while True:
-            self._skip_hws()
-            if self._peek(1) == ".":
-                self.pos += 1
-                parts.append(self._parse_key_segment())
-            else:
-                break
-        return parts
-
-    def _parse_array(self):
-        self.pos += 1  # consume [
-        items = []
-        while True:
-            self._skip_ws_and_comments()
-            if self._eof():
-                raise ValueError("Unterminated TOML array")
-            if self.text[self.pos] == "]":
-                self.pos += 1
-                return items
-            items.append(self._parse_value())
-            self._skip_ws_and_comments()
-            if self._peek(1) == ",":
-                self.pos += 1
-                continue
-            if self._peek(1) == "]":
-                self.pos += 1
-                return items
-            raise ValueError("Expected ',' or ']' in TOML array at offset %d" % self.pos)
-
-    def _freeze_inline_tree(self, obj):
-        if isinstance(obj, dict):
-            self._frozen_tables.add(id(obj))
-            for val in obj.values():
-                self._freeze_inline_tree(val)
-        elif isinstance(obj, list):
-            for item in obj:
-                self._freeze_inline_tree(item)
-
-    def _parse_inline_table(self):
-        self.pos += 1  # consume {
-        table = {}
-        self._skip_hws()
-        if self._peek(1) == "}":
-            self.pos += 1
-            self._freeze_inline_tree(table)
-            return table
-        while True:
-            self._skip_hws()
-            key_parts = self._parse_dotted_key()
-            self._skip_hws()
-            if self._peek(1) != "=":
-                raise ValueError("Expected '=' in inline table at offset %d" % self.pos)
-            self.pos += 1
-            val = self._parse_value()
-            self._assign_nested(table, key_parts, val)
-            self._skip_hws()
-            if self._peek(1) == ",":
-                self.pos += 1
-                continue
-            if self._peek(1) == "}":
-                self.pos += 1
-                self._freeze_inline_tree(table)
-                return table
-            raise ValueError("Expected ',' or '}' in inline table at offset %d" % self.pos)
-
-    def _parse_value(self):
-        self._skip_hws()
-        if self._eof():
-            raise ValueError("Expected TOML value at EOF")
-        if self._peek(3) == '"""':
-            return self._parse_multiline_basic_string()
-        if self._peek(3) == "'''":
-            return self._parse_multiline_literal_string()
-        ch = self.text[self.pos]
-        if ch == '"':
-            return self._parse_basic_string()
-        if ch == "'":
-            return self._parse_literal_string()
-        if ch == "[":
-            return self._parse_array()
-        if ch == "{":
-            return self._parse_inline_table()
-        # Scalar token (bool or number)
-        start = self.pos
-        while self.pos < self.n and self.text[self.pos] not in (
-            " ",
-            "\t",
-            "\r",
-            "\n",
-            "#",
-            ",",
-            "]",
-            "}",
-        ):
-            self.pos += 1
-        token = self.text[start : self.pos]
-        if token == "true":
-            return True
-        if token == "false":
-            return False
-        cleaned = token.replace("_", "")
-        try:
-            if cleaned.startswith(("0x", "0o", "0b")):
-                return int(cleaned, 0)
-            if any(c in cleaned for c in (".", "e", "E")):
-                return float(cleaned)
-            return int(cleaned, 10)
-        except ValueError as exc:
-            raise ValueError(
-                "Unsupported TOML value %r at offset %d (Python 3.11+ tomllib required for dates/times)"
-                % (token, start)
-            ) from exc
-
-    def _assign_nested(self, target, parts, value):
-        cur = target
-        for seg in parts[:-1]:
-            if id(cur) in self._frozen_tables:
-                raise ValueError("Cannot modify inline TOML table on %r" % seg)
-            existing = cur.get(seg)
-            if existing is None:
-                existing = {}
-                cur[seg] = existing
-                self._dotted_tables.add(id(existing))
-            elif isinstance(existing, dict):
-                if id(existing) in self._frozen_tables:
-                    raise ValueError("Cannot modify inline TOML table on %r" % seg)
-                if id(existing) in self._explicit_tables:
-                    raise ValueError(
-                        "Cannot extend explicitly defined TOML table %r via dotted key" % seg
-                    )
-            else:
-                raise ValueError("TOML key conflict on %r" % seg)
-            cur = existing
-        leaf = parts[-1]
-        if id(cur) in self._frozen_tables:
-            raise ValueError("Cannot modify inline TOML table on %r" % leaf)
-        if leaf in cur:
-            raise ValueError("Duplicate TOML key %r" % leaf)
-        cur[leaf] = value
-
-    def _ensure_table(self, root, parts, is_array=False):
-        cur = root
-        for seg in parts[:-1]:
-            existing = cur.get(seg)
-            if existing is None:
-                existing = {}
-                cur[seg] = existing
-            elif (
-                isinstance(existing, list)
-                and id(existing) in self._array_tables
-                and existing
-                and isinstance(existing[-1], dict)
-            ):
-                existing = existing[-1]
-            elif isinstance(existing, dict):
-                if id(existing) in self._frozen_tables:
-                    raise ValueError("Cannot reopen inline TOML table %r" % seg)
-            else:
-                raise ValueError("TOML table conflict on %r" % seg)
-            cur = existing
-        leaf = parts[-1]
-        if is_array:
-            arr = cur.get(leaf)
-            if arr is None:
-                arr = []
-                cur[leaf] = arr
-                self._array_tables.add(id(arr))
-            elif not isinstance(arr, list) or id(arr) not in self._array_tables:
-                raise ValueError("TOML array-of-tables conflict on %r" % leaf)
-            item = {}
-            arr.append(item)
-            self._explicit_tables.add(id(item))
-            return item
-        existing = cur.get(leaf)
-        if existing is None:
-            existing = {}
-            cur[leaf] = existing
-            self._explicit_tables.add(id(existing))
-            return existing
-        if isinstance(existing, dict):
-            if (
-                id(existing) in self._explicit_tables
-                or id(existing) in self._dotted_tables
-                or id(existing) in self._frozen_tables
-            ):
-                raise ValueError("Duplicate TOML table %r" % ".".join(parts))
-            self._explicit_tables.add(id(existing))
-            return existing
-        raise ValueError("TOML table conflict on %r" % leaf)
-
-    def parse(self):
-        root = {}
-        current = root
-        while True:
-            self._skip_ws_and_comments()
-            if self._eof():
-                return root
-            if self._peek(2) == "[[":
-                self.pos += 2
-                parts = self._parse_dotted_key()
-                self._skip_hws()
-                if self._peek(2) != "]]":
-                    raise ValueError("Expected ']]' at offset %d" % self.pos)
-                self.pos += 2
-                self._expect_line_end()
-                current = self._ensure_table(root, parts, is_array=True)
-            elif self._peek(1) == "[":
-                self.pos += 1
-                parts = self._parse_dotted_key()
-                self._skip_hws()
-                if self._peek(1) != "]":
-                    raise ValueError("Expected ']' at offset %d" % self.pos)
-                self.pos += 1
-                self._expect_line_end()
-                current = self._ensure_table(root, parts, is_array=False)
-            else:
-                key_parts = self._parse_dotted_key()
-                self._skip_hws()
-                if self._peek(1) != "=":
-                    raise ValueError("Expected '=' at offset %d" % self.pos)
-                self.pos += 1
-                val = self._parse_value()
-                self._expect_line_end()
-                self._assign_nested(current, key_parts, val)
-
-
-def _parse_toml_fallback(text):
-    return _SimpleTomlParser(text).parse()
-
-
-def _parse_top_level_toml_strings_fallback(text):
-    data = _parse_toml_fallback(text)
-    return {
-        key: data[key]
-        for key in ("model", "model_reasoning_effort", "model_catalog_json")
-        if isinstance(data.get(key), str)
-    }
-
-
 def _wildmatch_ci(name, pattern):
     regex = "^" + re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".") + r"\Z"
     return bool(re.match(regex, name, re.IGNORECASE))
@@ -1065,15 +659,8 @@ def parse_profile_config(profile_path):
     except OSError as exc:
         raise CodexRunError("Failed to read profile config %s: %s" % (profile_path, exc)) from exc
     try:
-        import tomllib
-    except ImportError:
-        tomllib = None
-    try:
-        if tomllib is not None:
-            data = tomllib.loads(text)
-        else:
-            data = _parse_toml_fallback(text)
-    except Exception as exc:
+        data = pyzk_toml.loads(text)
+    except (pyzk_toml.TOMLDecodeError, ValueError, RecursionError) as exc:
         raise CodexRunError("Failed to parse profile config %s: %s" % (profile_path, exc)) from exc
     if not isinstance(data, dict):
         raise CodexRunError("Profile config %s must define a TOML table." % profile_path)
@@ -1547,31 +1134,23 @@ def acquire_thread_lock(thread_id, environment=None):
     )
     lock_path = active_dir / ("%s.lock" % thread_id)
     try:
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError as exc:
-        raise CodexRunError(
-            "Failed to open thread lock %s: %s" % (fs_to_utf8_text(lock_path), exc)
-        ) from exc
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        os.close(lock_fd)
+        return pyzk_file_lock.acquire(lock_path, blocking=False, mode=0o600)
+    except pyzk_file_lock.LockBusyError as exc:
         raise CodexRunError(
             "Thread %s already has an active codex-run turn running; use --steer or wait for it to finish."
             % thread_id
         ) from exc
-    return lock_fd
+    except OSError as exc:
+        raise CodexRunError(
+            "Failed to open thread lock %s: %s" % (fs_to_utf8_text(lock_path), exc)
+        ) from exc
 
 
-def release_thread_lock(lock_fd):
-    if lock_fd is None:
+def release_thread_lock(lock):
+    if lock is None:
         return
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-    except OSError:
-        pass
-    try:
-        os.close(lock_fd)
+        lock.release()
     except OSError:
         pass
 
@@ -3271,6 +2850,54 @@ def run_codex_app_server(
         transaction_committed = False
         output_backup_path = None
         output_old_symlink = None
+        meta_target = None
+        meta_prev_identity = None
+        meta_existed = False
+        meta_rollback_armed = False
+        meta_backup_path = None
+        meta_rollback_failed = False
+
+        def _backup_regular_file(target_path_obj, st_info):
+            for _ in range(8):
+                cand = os.path.join(
+                    str(target_path_obj.parent),
+                    ".%s.bak.%s" % (target_path_obj.name, uuid.uuid4().hex[:12]),
+                )
+                try:
+                    os.link(str(target_path_obj), cand)
+                    return cand
+                except FileExistsError:
+                    continue
+                except OSError:
+                    break
+            bak_fd = None
+            bak_path = None
+            try:
+                bak_fd, bak_path = tempfile.mkstemp(
+                    dir=str(target_path_obj.parent),
+                    prefix="." + target_path_obj.name + ".bak.",
+                )
+                try:
+                    os.fchmod(bak_fd, stat.S_IMODE(st_info.st_mode))
+                except OSError:
+                    pass
+                with os.fdopen(bak_fd, "wb") as bak_f:
+                    bak_fd = None
+                    with open(str(target_path_obj), "rb") as orig_f:
+                        shutil.copyfileobj(orig_f, bak_f)
+                    bak_f.flush()
+                    os.fsync(bak_f.fileno())
+                return bak_path
+            except OSError as exc:
+                if bak_fd is not None:
+                    os.close(bak_fd)
+                if bak_path is not None:
+                    try:
+                        os.unlink(bak_path)
+                    except OSError:
+                        pass
+                raise CodexRunError("Could not write file: %s" % target_path_obj) from exc
+
         try:
             if output_file:
                 staged_output = _stage_atomic_text(output_file, final_text + "\n")
@@ -3284,49 +2911,7 @@ def run_codex_app_server(
 
                 if prev_st is not None:
                     if stat.S_ISREG(prev_st.st_mode):
-                        bak_linked = False
-                        for _ in range(8):
-                            cand = os.path.join(
-                                str(output_target.parent),
-                                ".%s.bak.%s" % (output_target.name, uuid.uuid4().hex[:12]),
-                            )
-                            try:
-                                os.link(str(output_target), cand)
-                                output_backup_path = cand
-                                bak_linked = True
-                                break
-                            except FileExistsError:
-                                continue
-                            except OSError:
-                                break
-                        if not bak_linked:
-                            bak_fd = None
-                            bak_path = None
-                            try:
-                                bak_fd, bak_path = tempfile.mkstemp(
-                                    dir=str(output_target.parent),
-                                    prefix="." + output_target.name + ".bak.",
-                                )
-                                try:
-                                    os.fchmod(bak_fd, stat.S_IMODE(prev_st.st_mode))
-                                except OSError:
-                                    pass
-                                with os.fdopen(bak_fd, "wb") as bak_f:
-                                    bak_fd = None
-                                    with open(str(output_target), "rb") as orig_f:
-                                        shutil.copyfileobj(orig_f, bak_f)
-                                    bak_f.flush()
-                                    os.fsync(bak_f.fileno())
-                                output_backup_path = bak_path
-                            except OSError as exc:
-                                if bak_fd is not None:
-                                    os.close(bak_fd)
-                                if bak_path is not None:
-                                    try:
-                                        os.unlink(bak_path)
-                                    except OSError:
-                                        pass
-                                raise CodexRunError("Could not write file: %s" % output_target) from exc
+                        output_backup_path = _backup_regular_file(output_target, prev_st)
                     elif stat.S_ISLNK(prev_st.st_mode):
                         try:
                             output_old_symlink = os.readlink(str(output_target))
@@ -3341,12 +2926,55 @@ def run_codex_app_server(
                     raise CodexRunError("Could not write file: %s" % output_target) from exc
 
             if pending_thread_meta is not None:
+                meta_target = thread_meta_path(root_tid, environment)
+                try:
+                    prev_meta_st = os.lstat(str(meta_target))
+                except FileNotFoundError:
+                    prev_meta_st = None
+                except OSError as exc:
+                    raise CodexRunError(
+                        "Failed to save thread metadata for %s: %s" % (root_tid, exc)
+                    ) from exc
+                if prev_meta_st is not None:
+                    if not stat.S_ISREG(prev_meta_st.st_mode):
+                        raise CodexRunError("Could not write file: %s" % meta_target)
+                    meta_prev_identity = (prev_meta_st.st_dev, prev_meta_st.st_ino)
+                    meta_backup_path = _backup_regular_file(meta_target, prev_meta_st)
+                    meta_existed = True
+                else:
+                    meta_existed = False
+                meta_rollback_armed = True
                 committed_meta = dict(pending_thread_meta)
                 committed_meta["updated_at"] = time.time()
                 save_thread_meta(root_tid, committed_meta, environment)
             transaction_committed = True
         except BaseException as exc:
-            rollback_note = None
+            rollback_notes = []
+            if meta_rollback_armed and meta_target is not None:
+                try:
+                    cur_meta_st = os.lstat(str(meta_target))
+                    cur_meta_identity = (cur_meta_st.st_dev, cur_meta_st.st_ino)
+                except FileNotFoundError:
+                    cur_meta_identity = None
+                except OSError:
+                    cur_meta_identity = None
+                if meta_existed:
+                    if cur_meta_identity != meta_prev_identity:
+                        try:
+                            os.replace(meta_backup_path, meta_target)
+                            meta_backup_path = None
+                        except OSError as rb_exc:
+                            meta_rollback_failed = True
+                            rollback_notes.append(
+                                "metadata rollback failed (%s); previous metadata backup preserved at %s"
+                                % (rb_exc, meta_backup_path)
+                            )
+                elif cur_meta_identity is not None:
+                    try:
+                        os.unlink(meta_target)
+                    except OSError as rb_exc:
+                        meta_rollback_failed = True
+                        rollback_notes.append("metadata rollback failed (%s)" % rb_exc)
             if output_committed and output_target is not None:
                 try:
                     if output_backup_path is not None:
@@ -3370,13 +2998,14 @@ def run_codex_app_server(
                         os.unlink(output_target)
                 except OSError as rb_exc:
                     if output_backup_path is not None:
-                        rollback_note = (
+                        rollback_notes.append(
                             "rollback failed (%s); previous output backup preserved at %s"
                             % (rb_exc, output_backup_path)
                         )
                     else:
-                        rollback_note = "rollback failed (%s)" % rb_exc
-            if rollback_note is not None:
+                        rollback_notes.append("rollback failed (%s)" % rb_exc)
+            if rollback_notes:
+                rollback_note = "; ".join(rollback_notes)
                 if isinstance(exc, Exception):
                     detail = str(exc) or type(exc).__name__
                     raise CodexRunError("%s; %s" % (detail, rollback_note)) from exc
@@ -3391,6 +3020,11 @@ def run_codex_app_server(
             if output_backup_path is not None and (not output_committed or transaction_committed):
                 try:
                     os.unlink(output_backup_path)
+                except OSError:
+                    pass
+            if meta_backup_path is not None and not meta_rollback_failed:
+                try:
+                    os.unlink(meta_backup_path)
                 except OSError:
                     pass
 

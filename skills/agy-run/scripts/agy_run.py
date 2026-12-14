@@ -286,17 +286,19 @@ def install_agents(stdout, stderr, environment=None):
         )
         return 1
 
-    up_to_date, missing, conflicting = [], [], []
+    up_to_date, missing, conflicting, non_regular_conflicts = [], [], [], []
     for fname, want in sorted(expected.items()):
         fpath = agents_dir / fname
         if fpath.is_symlink():
             conflicting.append(fname)
+            non_regular_conflicts.append(fname)
             continue
         if not fpath.exists():
             missing.append(fname)
             continue
         if not fpath.is_file():
             conflicting.append(fname)
+            non_regular_conflicts.append(fname)
             continue
         try:
             actual = _normalize_text(fpath.read_text(encoding="utf-8"))
@@ -310,11 +312,17 @@ def install_agents(stdout, stderr, environment=None):
 
     if conflicting:
         refresh_cmd = f"{cmd} --write-agent-files {shlex.quote(str(agents_dir))}"
+        if non_regular_conflicts:
+            action_hint = (
+                f"Remove symlink/non-regular entry(s) ({', '.join(non_regular_conflicts)}) first, "
+                f"then run: {refresh_cmd}"
+            )
+        else:
+            action_hint = f"To overwrite all 6 definitions, run: {refresh_cmd}"
         core.write_stderr_utf8(
             stderr,
             f"agy-run: error: refusing to overwrite conflicting agent file(s) in {agents_dir}: "
-            f"{', '.join(conflicting)}. No files were modified. "
-            f"To overwrite all 6 definitions, run: {refresh_cmd}\n",
+            f"{', '.join(conflicting)}. No files were modified. {action_hint}\n",
         )
         return 1
 
@@ -1463,9 +1471,20 @@ def write_agent_files(directory):
     if not raw:
         raise RunError("--write-agent-files requires a non-empty directory path.")
     target_dir = Path(raw).expanduser()
+    defs = agent_definitions()
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        for name, text in agent_definitions().items():
+        unsafe = []
+        for name in sorted(defs):
+            p = target_dir / name
+            if p.is_symlink() or (p.exists() and not p.is_file()):
+                unsafe.append(name)
+        if unsafe:
+            raise RunError(
+                f"refusing to overwrite symlink or non-regular agent file(s) in {target_dir}: "
+                f"{', '.join(unsafe)}. Remove them first and re-run --write-agent-files."
+            )
+        for name, text in defs.items():
             core.atomic_write(target_dir / name, text)
     except OSError as exc:
         raise RunError(f"failed to write agent files into {target_dir}: {exc}") from exc

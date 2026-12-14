@@ -17,6 +17,8 @@ from pathlib import Path
 from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "codex_run.py"
+if str(SCRIPT_PATH.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_PATH.parent))
 SPEC = importlib.util.spec_from_file_location("codex_run", SCRIPT_PATH)
 codex_run = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(codex_run)
@@ -1088,7 +1090,7 @@ class CodexRunTest(unittest.TestCase):
         self.assertEqual(broken_proc.stdout.strip(), "")
         self.assertNotIn("gpt-6-alpha", broken_proc.stdout + broken_proc.stderr)
 
-    def test_profile_toml_fallback_parser_without_tomllib(self):
+    def test_profile_toml_parser_without_tomllib(self):
         sample_toml = (
             "# top-level comment\n"
             'model = "deepseek-v4-pro"  # inline comment\n'
@@ -1099,21 +1101,33 @@ class CodexRunTest(unittest.TestCase):
             'model = "must-ignore-nested-table-key"\n'
             'model_catalog_json = "must-ignore.json"\n'
         )
-        parsed = codex_run._parse_top_level_toml_strings_fallback(sample_toml)
-        self.assertEqual(
-            parsed,
-            {
-                "model": "deepseek-v4-pro",
-                "model_reasoning_effort": "high",
-                "model_catalog_json": "~/.codex/deepseek-models.json",
-            },
-        )
+        expected = {
+            "model": "deepseek-v4-pro",
+            "model_reasoning_effort": "high",
+            "model_catalog_json": "~/.codex/deepseek-models.json",
+        }
 
         profile_file = self.codex_home / "fallback.config.toml"
         profile_file.write_text(sample_toml, encoding="utf-8")
         with mock.patch.dict(sys.modules, {"tomllib": None}):
             via_loader = codex_run.parse_profile_top_level_config(profile_file)
-        self.assertEqual(via_loader, parsed)
+        self.assertEqual(via_loader, expected)
+
+        # Deeply nested TOML (RecursionError) or oversized int (ValueError) must become CodexRunError
+        deep_file = self.codex_home / "deep.config.toml"
+        deep_file.write_text("a = " + "[" * 2000 + "]" * 2000 + "\n", encoding="utf-8")
+        with self.assertRaises(codex_run.CodexRunError):
+            codex_run.parse_profile_config(deep_file)
+
+        huge_int_file = self.codex_home / "huge.config.toml"
+        huge_int_file.write_text("a = " + "9" * 5000 + "\n", encoding="utf-8")
+        with mock.patch.object(
+            codex_run.pyzk_toml,
+            "loads",
+            side_effect=ValueError("Exceeds the limit for integer string conversion"),
+        ):
+            with self.assertRaises(codex_run.CodexRunError):
+                codex_run.parse_profile_config(huge_int_file)
 
     def test_profile_toml_fallback_skips_multiline_triple_quoted_strings(self):
         multiline_toml = (
@@ -2283,6 +2297,97 @@ class CodexRunTest(unittest.TestCase):
             "read-only",
         )
 
+        # 4. If save_thread_meta() replaces threads/<tid>.json and then fails with
+        #    DirectorySyncError (dir fsync EIO), both -o and threads/<tid>.json MUST roll back
+        #    so escalated permissions never stick.
+        out_file.write_text("SACRED_READONLY_OUT\n", encoding="utf-8")
+        real_atomic_write = codex_run.pyzk_atomic_io.atomic_write_text
+        meta_path_real = os.path.realpath(str(codex_run.thread_meta_path(ROOT_TID, env)))
+
+        def dir_sync_fail_on_meta(path, text, *, encoding="utf-8", mode=0o600):
+            real_atomic_write(path, text, encoding=encoding, mode=mode)
+            if os.path.realpath(str(path)) == meta_path_real:
+                raise codex_run.pyzk_atomic_io.DirectorySyncError(
+                    errno.EIO, "simulated dir fsync failure", os.path.dirname(str(path))
+                )
+
+        with mock.patch.object(
+            codex_run.pyzk_atomic_io,
+            "atomic_write_text",
+            side_effect=dir_sync_fail_on_meta,
+        ):
+            with self.assertRaises(codex_run.CodexRunError):
+                codex_run.run_codex_app_server(
+                    task="Escalate with dir fsync fail",
+                    cwd=str(self.workspace),
+                    sandbox="danger-full-access",
+                    resume_thread_id=ROOT_TID,
+                    output_file=str(out_file),
+                    stderr=io.StringIO(),
+                    environment=self.base_env(FAKE_REPLY_TEXT="ESCALATED_DIR_SYNC"),
+                )
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "SACRED_READONLY_OUT\n")
+        self.assertEqual(
+            codex_run.load_thread_meta(ROOT_TID, env).get("sandbox"),
+            "read-only",
+        )
+        leftover_baks = [
+            p.name for p in (codex_run.state_root(env) / "threads").iterdir() if ".bak." in p.name
+        ]
+        self.assertEqual(leftover_baks, [])
+
+        # 5. Pre-check transient lstat OSError on threads/<tid>.json MUST NOT unlink existing metadata.
+        real_lstat = os.lstat
+        lstat_failed_once = [False]
+        meta_path_obj = codex_run.thread_meta_path(ROOT_TID, env)
+        meta_path_strs = {str(meta_path_obj), os.path.realpath(str(meta_path_obj))}
+
+        def flaky_meta_lstat(p, *args, **kwargs):
+            if str(p) in meta_path_strs and not lstat_failed_once[0]:
+                lstat_failed_once[0] = True
+                raise OSError(errno.EIO, "transient lstat error")
+            return real_lstat(p, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=flaky_meta_lstat):
+            with self.assertRaises(codex_run.CodexRunError):
+                codex_run.run_codex_app_server(
+                    task="Transient lstat fail",
+                    cwd=str(self.workspace),
+                    sandbox="danger-full-access",
+                    resume_thread_id=ROOT_TID,
+                    output_file=str(out_file),
+                    stderr=io.StringIO(),
+                    environment=self.base_env(FAKE_REPLY_TEXT="SHOULD_NOT_UNLINK_META"),
+                )
+        self.assertTrue(lstat_failed_once[0])
+        self.assertTrue(meta_path_obj.is_file(), "Pre-existing metadata must not be unlinked on lstat error")
+        self.assertEqual(codex_run.load_thread_meta(ROOT_TID, env).get("sandbox"), "read-only")
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "SACRED_READONLY_OUT\n")
+
+        # 6. Pre-existing symlink at threads/<tid>.json MUST be rejected WITHOUT unlinking the symlink.
+        saved_meta_text = meta_path_obj.read_text(encoding="utf-8")
+        ext_meta = self.root / "external_thread_meta.json"
+        ext_meta.write_text(saved_meta_text, encoding="utf-8")
+        meta_path_obj.unlink()
+        meta_path_obj.symlink_to(ext_meta)
+        try:
+            with self.assertRaises(codex_run.CodexRunError):
+                codex_run.run_codex_app_server(
+                    task="Symlink meta fail",
+                    cwd=str(self.workspace),
+                    sandbox="danger-full-access",
+                    resume_thread_id=ROOT_TID,
+                    output_file=str(out_file),
+                    stderr=io.StringIO(),
+                    environment=self.base_env(FAKE_REPLY_TEXT="SHOULD_NOT_UNLINK_SYMLINK"),
+                )
+            self.assertTrue(meta_path_obj.is_symlink(), "Pre-existing metadata symlink must not be unlinked")
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "SACRED_READONLY_OUT\n")
+        finally:
+            if meta_path_obj.is_symlink() or meta_path_obj.exists():
+                meta_path_obj.unlink()
+            meta_path_obj.write_text(saved_meta_text, encoding="utf-8")
+
     def test_save_thread_meta_failure_rollback_replace_failure_preserves_backup(self):
         out_file = self.root / "rollback_preserve.out"
         old_bytes = b"PREVIOUS_OUTPUT_EXACT_BYTES_\x00\xff_END\n"
@@ -3067,6 +3172,28 @@ class CodexRunTest(unittest.TestCase):
         self.assertTrue(created_zdotdirs)
         for zd in created_zdotdirs:
             self.assertFalse(Path(zd).exists(), "Leaked temporary ZDOTDIR: %s" % zd)
+
+    def test_acquire_thread_lock_distinguishes_oserror_from_lock_busy(self):
+        env = self.base_env()
+        active_dir = codex_run.state_root(env) / "active"
+        sym_lock = active_dir / ("%s.lock" % SUB_TID)
+        target = self.root / "lock_target.txt"
+        target.write_text("x", encoding="utf-8")
+        sym_lock.symlink_to(target)
+        with self.assertRaises(codex_run.CodexRunError) as ctx_sym:
+            codex_run.acquire_thread_lock(SUB_TID, env)
+        self.assertIn("Failed to open thread lock", str(ctx_sym.exception))
+        self.assertNotIn("already has an active codex-run turn running", str(ctx_sym.exception))
+
+        with mock.patch.object(
+            codex_run.pyzk_file_lock,
+            "acquire",
+            side_effect=OSError(errno.EIO, "simulated flock I/O error"),
+        ):
+            with self.assertRaises(codex_run.CodexRunError) as ctx_io:
+                codex_run.acquire_thread_lock(ROOT_TID, env)
+        self.assertIn("Failed to open thread lock", str(ctx_io.exception))
+        self.assertNotIn("already has an active codex-run turn running", str(ctx_io.exception))
 
     def _extract_meta(self, stderr_text):
         for line in reversed(stderr_text.splitlines()):
