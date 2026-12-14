@@ -340,27 +340,46 @@ class GeminiImageTests(unittest.TestCase):
         secret = "FAKE_SECRET_KEY_12345"
         redirect_followed = []
 
+        class _LocalHTTPServer(http.server.HTTPServer):
+            def server_bind(self) -> None:
+                # Skip HTTPServer's socket.getfqdn() reverse DNS lookup on 127.0.0.1,
+                # which can stall 30s+ on macOS CI runners.
+                super(http.server.HTTPServer, self).server_bind()
+                self.server_name = "127.0.0.1"
+                self.server_port = self.server_address[1]
+
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                # Drain the POST body before replying so closing the connection on
+                # macOS loopback does not emit TCP RST and truncate HTTPError.read().
+                req_len = int(self.headers.get("Content-Length") or "0")
+                if req_len > 0:
+                    self.rfile.read(req_len)
                 if self.path.startswith("/redirect"):
                     self.send_response(302)
                     self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/target")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 elif self.path.startswith("/echo-err"):
+                    body = json.dumps(
+                        {"error": {"status": "INVALID_ARGUMENT", "message": f"bad key {secret}"}}
+                    ).encode("utf-8")
                     self.send_response(400)
                     self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
-                    msg = json.dumps({"error": {"status": "INVALID_ARGUMENT", "message": f"bad key {secret}"}})
-                    self.wfile.write(msg.encode("utf-8"))
+                    self.wfile.write(body)
+                    self.wfile.flush()
                 else:
                     redirect_followed.append(self.headers.get("x-goog-api-key"))
                     self.send_response(200)
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
 
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        server = _LocalHTTPServer(("127.0.0.1", 0), Handler)
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         try:
@@ -388,6 +407,7 @@ class GeminiImageTests(unittest.TestCase):
             self.assertIn("[REDACTED]", str(ctx.exception))
         finally:
             server.shutdown()
+            t.join(timeout=2.0)
             server.server_close()
 
     def test_timeout_validation_and_urlerror_timeout_exit_124(self) -> None:
