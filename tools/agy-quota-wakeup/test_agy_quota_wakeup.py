@@ -128,15 +128,27 @@ class AgyQuotaWakeupTests(unittest.TestCase):
 
     def test_reset_timer_already_counting_down_even_if_fraction_rounds_to_1(self) -> None:
         now_utc = dt.datetime(2026, 11, 18, 5, 0, 0, tzinfo=dt.timezone.utc)
+        # 7d - 2h (< 7d - 1h grace) => clearly counting down
         bucket = {
             "id": "gemini-weekly",
             "window": "weekly",
             "remaining_fraction": 1,
-            "reset_time": "2026-11-25T04:00:00Z",
+            "reset_time": "2026-11-25T03:00:00Z",
         }
         active, reason, _ = mod.evaluate_bucket_activity(bucket, now_utc)
         self.assertTrue(active)
         self.assertEqual(reason, "reset_timer_counting_down")
+
+        # 7d - 20m (within 1h grace window for local clock skew) => enters drift check
+        skew_bucket = {
+            "id": "gemini-weekly",
+            "window": "weekly",
+            "remaining_fraction": 1,
+            "reset_time": "2026-11-25T04:40:00Z",
+        }
+        active_s, reason_s, _ = mod.evaluate_bucket_activity(skew_bucket, now_utc)
+        self.assertFalse(active_s)
+        self.assertEqual(reason_s, "unactivated_100pct")
 
     def test_pinned_reset_time_within_5m_vs_fresh_bonus_reset(self) -> None:
         activated_utc = dt.datetime(2026, 11, 18, 4, 0, 0, tzinfo=dt.timezone.utc)
@@ -544,7 +556,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             custom_state_dir=Path("/var/tmp/custom-agy-state"),
         )
         self.assertIn("Type=oneshot", service_txt)
-        self.assertIn("TimeoutStartSec=1320", service_txt)
+        self.assertIn("TimeoutStartSec=1500", service_txt)
         self.assertIn("--min-uptime 300", service_txt)
         self.assertIn("--agy-bin /opt/agy/bin/agy", service_txt)
         self.assertIn('Environment="AGY_QUOTA_WAKEUP_STATE_DIR=/var/tmp/custom-agy-state"', service_txt)
@@ -866,11 +878,26 @@ class AgyQuotaWakeupTests(unittest.TestCase):
         self.assertEqual(reason0, "exhausted_0pct")
         self.assertEqual(meta0["remaining_pct"], 0.0)
 
-        # Missing reset_time at 100% must not blindly fire probes.
-        no_reset = {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}
-        active_nr, reason_nr, _ = mod.evaluate_bucket_activity(no_reset, now_utc)
-        self.assertTrue(active_nr)
-        self.assertEqual(reason_nr, "missing_reset_time")
+        # Missing/empty reset_time at 100% is a valid unactivated state (Mode C: omitted reset_time).
+        for no_reset in (
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": None},
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": ""},
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": "   "},
+        ):
+            active_nr, reason_nr, meta_nr = mod.evaluate_bucket_activity(no_reset, now_utc)
+            self.assertFalse(active_nr)
+            self.assertEqual(reason_nr, "unactivated_missing_reset")
+            self.assertIsNone(meta_nr["reset_time"])
+            self.assertEqual(meta_nr["reset_time_kind"], "absent")
+
+        # Malformed or wrong-type reset_time must raise ValueError (fail-loud, never silently ok).
+        for bad_rt in ("broken", 0, False, [], {}):
+            with self.assertRaises(ValueError, msg=f"bad_rt={bad_rt!r}"):
+                mod.evaluate_bucket_activity(
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": bad_rt},
+                    now_utc,
+                )
 
         # User manually sent a tiny request 2m ago: fraction still 1.0, reset_time = now + 7d - 2m (fixed, not drifting).
         with tempfile.TemporaryDirectory() as td:
@@ -1415,9 +1442,9 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIsNone(meta["reset_time"], f"zero_rt={zero_rt!r}")
             self.assertIsNone(meta["seconds_until_reset"], f"zero_rt={zero_rt!r}")
 
-        # Segment 2: 1970-01-02 UTC < reset_time <= now_utc -> reset_time_expired_pending
+        # Segment 2a: within 5m rollover grace (now_utc - 300s <= reset_time <= now_utc) -> reset_time_expired_pending
         for expired_rt in (
-            "1970-01-02T00:00:01Z",
+            "2026-11-25T11:55:00Z",  # exact 300s boundary
             "2026-11-25T11:59:59Z",
             "2026-11-25T12:00:00Z",  # inclusive boundary == now_utc
         ):
@@ -1427,6 +1454,18 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             )
             self.assertTrue(active, f"expired_rt={expired_rt!r}")
             self.assertEqual(reason, "reset_time_expired_pending", f"expired_rt={expired_rt!r}")
+
+        # Segment 2b: stale expired (> 5m past reset_time) at 100% -> unactivated_expired_reset (prefer waking over missing)
+        for stale_rt in (
+            "1970-01-02T00:00:01Z",
+            "2026-11-25T11:54:59Z",
+        ):
+            active_st, reason_st, _ = mod.evaluate_bucket_activity(
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": stale_rt},
+                now_utc,
+            )
+            self.assertFalse(active_st, f"stale_rt={stale_rt!r}")
+            self.assertEqual(reason_st, "unactivated_expired_reset", f"stale_rt={stale_rt!r}")
 
         # Segment 3: now_utc < reset_time < now_utc + 7d - grace -> reset_timer_counting_down
         for active_rt in (
@@ -1582,7 +1621,9 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             st1 = d / "st1"
             with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st1)}):
                 with mock.patch.object(mod.time, "sleep"):
-                    with mock.patch.object(mod, "fetch_usage_with_retries", side_effect=[(zero_u, 1), (zero_u, 1)]):
+                    with mock.patch.object(
+                        mod, "fetch_usage_with_retries", side_effect=[(zero_u, 1), (zero_u, 1), (zero_u, 1), (zero_u, 1)]
+                    ):
                         with mock.patch.object(
                             mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
                         ):
@@ -1597,7 +1638,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIs(saved1["pools"]["3p"]["verified_active"], False)
             self.assertIsNone(saved1["pools"]["3p"]["locked_reset_time"])
 
-            # Case 2: zero -> zero confirmed -> wakeup -> +1s jumped to future & +4s locked (no 3rd recheck needed)
+            # Case 2: zero -> direct wakeup (no redundant pre-check) -> +1s jumped to future & +3.5s locked (no 3rd recheck needed)
             st2 = d / "st2"
             now_utc = dt.datetime.now(dt.timezone.utc)
             locked_rt = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1608,7 +1649,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                     with mock.patch.object(
                         mod,
                         "fetch_usage_with_retries",
-                        side_effect=[(zero_u, 1), (zero_u, 1), (locked_u, 1), (locked_u, 1)],
+                        side_effect=[(zero_u, 1), (locked_u, 1), (locked_u, 1)],
                     ) as mock_fetch2:
                         with mock.patch.object(
                             mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
@@ -1617,7 +1658,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                                 with redirect_stdout(out2):
                                     rc2 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
             self.assertEqual(rc2, 0)
-            self.assertEqual(mock_fetch2.call_count, 4)
+            self.assertEqual(mock_fetch2.call_count, 3)
             rec2 = json.loads(out2.getvalue().strip())
             self.assertEqual(rec2["status"], "activated")
             self.assertTrue(rec2["pools"]["3p"]["verified_active_after"])
@@ -1626,7 +1667,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIs(saved2["pools"]["3p"]["verified_active"], True)
             self.assertEqual(saved2["pools"]["3p"]["locked_reset_time"], locked_rt)
 
-            # Case 3a: +1s still zero -> +4s jumps to future window -> 3rd conditional recheck locks -> verified_active=True
+            # Case 3a: +1s still zero -> +3.5s jumps to future window -> 3rd conditional recheck locks -> verified_active=True
             st3a = d / "st3a"
             out3a = io.StringIO()
             with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st3a)}):
@@ -1634,7 +1675,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                     with mock.patch.object(
                         mod,
                         "fetch_usage_with_retries",
-                        side_effect=[(zero_u, 1), (zero_u, 1), (zero_u, 1), (locked_u, 1), (locked_u, 1)],
+                        side_effect=[(zero_u, 1), (zero_u, 1), (locked_u, 1), (locked_u, 1)],
                     ) as mock_fetch3a:
                         with mock.patch.object(
                             mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
@@ -1643,7 +1684,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                                 with redirect_stdout(out3a):
                                     rc3a = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
             self.assertEqual(rc3a, 0)
-            self.assertEqual(mock_fetch3a.call_count, 5)
+            self.assertEqual(mock_fetch3a.call_count, 4)
             rec3a = json.loads(out3a.getvalue().strip())
             self.assertEqual(rec3a["status"], "activated")
             self.assertEqual(rec3a["pools"]["3p"]["reason_after"], "reset_time_locked")
@@ -1651,7 +1692,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIs(saved3a["pools"]["3p"]["verified_active"], True)
             self.assertEqual(saved3a["pools"]["3p"]["locked_reset_time"], locked_rt)
 
-            # Case 3b: +1s still zero -> +4s jumps to future window -> 3rd recheck keeps drifting -> verified_active=False
+            # Case 3b: +1s still zero -> +3.5s jumps to future window -> 3rd recheck keeps drifting -> verified_active=False
             st3b = d / "st3b"
             drifted_rt = (now_utc + dt.timedelta(days=7, seconds=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
             drifted_u = make_usage(drifted_rt)
@@ -1661,7 +1702,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                     with mock.patch.object(
                         mod,
                         "fetch_usage_with_retries",
-                        side_effect=[(zero_u, 1), (zero_u, 1), (zero_u, 1), (locked_u, 1), (drifted_u, 1)],
+                        side_effect=[(zero_u, 1), (zero_u, 1), (locked_u, 1), (drifted_u, 1)],
                     ):
                         with mock.patch.object(
                             mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
@@ -1677,7 +1718,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIs(saved3b["pools"]["3p"]["verified_active"], False)
             self.assertIsNone(saved3b["pools"]["3p"]["locked_reset_time"])
 
-            # Case 4: +1s returns reset_time_expired_pending -> MUST NOT short-circuit -> runs +4s recheck -> still unverified
+            # Case 4: +1s returns reset_time_expired_pending -> MUST NOT short-circuit -> runs R2 & R3 rechecks -> still unverified
             st4 = d / "st4"
             expired_rt = (now_utc - dt.timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
             expired_u = make_usage(expired_rt)
@@ -1687,7 +1728,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                     with mock.patch.object(
                         mod,
                         "fetch_usage_with_retries",
-                        side_effect=[(zero_u, 1), (zero_u, 1), (expired_u, 1), (zero_u, 1)],
+                        side_effect=[(zero_u, 1), (expired_u, 1), (zero_u, 1), (zero_u, 1)],
                     ) as mock_fetch4:
                         with mock.patch.object(
                             mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
@@ -1701,41 +1742,57 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIs(saved4["pools"]["3p"]["verified_active"], False)
             self.assertIsNone(saved4["pools"]["3p"]["locked_reset_time"])
 
-            # Case 5: Cross-mode switches in 2.2s window (zero->drift & drift->zero) skip conservatively
+            # Case 5: Drift -> zero cross-mode switch during 2.5s drift check skips conservatively
             st5 = d / "st5"
-            for first_u, second_u, expected_reason in (
-                (zero_u, locked_u, "reset_time_already_locked"),
-                (locked_u, zero_u, "reset_time_mode_changed"),
-            ):
-                out5 = io.StringIO()
-                with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st5)}):
-                    with mock.patch.object(mod.time, "sleep"):
-                        with mock.patch.object(
-                            mod, "fetch_usage_with_retries", side_effect=[(first_u, 1), (second_u, 1)]
-                        ):
-                            with mock.patch.object(mod, "send_wakeup_request") as mock_send5:
-                                with redirect_stdout(out5):
-                                    rc5 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
-                self.assertEqual(rc5, 0)
-                mock_send5.assert_not_called()
-                rec5 = json.loads(out5.getvalue().strip())
-                self.assertEqual(rec5["pools"]["3p"]["reason"], expected_reason)
+            out5 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st5)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod, "fetch_usage_with_retries", side_effect=[(locked_u, 1), (zero_u, 1)]
+                    ):
+                        with mock.patch.object(mod, "send_wakeup_request") as mock_send5:
+                            with redirect_stdout(out5):
+                                rc5 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc5, 0)
+            mock_send5.assert_not_called()
+            rec5 = json.loads(out5.getvalue().strip())
+            self.assertEqual(rec5["pools"]["3p"]["reason"], "reset_time_mode_changed")
 
-            # Case 6: Far-future drifting timestamp (> now + 7d + 600s) is rejected as reset_time_out_of_range
+            # Case 6: Future timestamp beyond now+7d (e.g. local clock behind UTC) enters drift check instead of erroring:
+            # fixed far-future skips safely as reset_time_already_locked; genuinely drifting >7d wakes cleanly.
             st6 = d / "st6"
-            far1 = make_usage("2099-01-01T00:00:00Z")
-            far2 = make_usage("2099-01-01T00:00:03Z")
-            out6 = io.StringIO()
+            skew_rt1 = (now_utc + dt.timedelta(days=7, hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            skew_rt2 = (now_utc + dt.timedelta(days=7, hours=2, seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            skew_u1 = make_usage(skew_rt1)
+            skew_u2 = make_usage(skew_rt2)
+            out6a = io.StringIO()
             with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st6)}):
                 with mock.patch.object(mod.time, "sleep"):
-                    with mock.patch.object(mod, "fetch_usage_with_retries", side_effect=[(far1, 1), (far2, 1)]):
-                        with mock.patch.object(mod, "send_wakeup_request") as mock_send6:
-                            with redirect_stdout(out6):
-                                rc6 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
-            self.assertEqual(rc6, 0)
-            mock_send6.assert_not_called()
-            rec6 = json.loads(out6.getvalue().strip())
-            self.assertEqual(rec6["pools"]["3p"]["reason"], "reset_time_out_of_range")
+                    with mock.patch.object(mod, "fetch_usage_with_retries", side_effect=[(skew_u1, 1), (skew_u1, 1)]):
+                        with mock.patch.object(mod, "send_wakeup_request") as mock_send6a:
+                            with redirect_stdout(out6a):
+                                rc6a = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc6a, 0)
+            mock_send6a.assert_not_called()
+            self.assertEqual(json.loads(out6a.getvalue().strip())["pools"]["3p"]["reason"], "reset_time_already_locked")
+
+            out6b = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st6)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(skew_u1, 1), (skew_u2, 1), (skew_u2, 1), (skew_u2, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe) as mock_send6b:
+                                with redirect_stdout(out6b):
+                                    rc6b = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc6b, 0)
+            self.assertEqual(mock_send6b.call_count, 1)
+            self.assertEqual(json.loads(out6b.getvalue().strip())["status"], "activated")
 
     def test_format_record_line_and_status_probe_labels(self) -> None:
         # 1) unactivated_zero_reset displays `unactivated` (both None and legacy 1970 string)
@@ -1961,9 +2018,9 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                 },
             }
 
-        first_u = make_both_usage(1.0, "1970-01-01T00:00:00Z", 1.0, "1970-01-01T00:00:00Z")
-        second_u = make_both_usage(1.5, "1970-01-01T00:00:00Z", 1.0, "1970-01-01T00:00:00Z")
-        after_u = make_both_usage(1.0, "1970-01-01T00:00:00Z", 1.0, locked_rt)
+        first_u = make_both_usage(1.0, locked_rt, 1.0, "1970-01-01T00:00:00Z")
+        second_u = make_both_usage(1.5, locked_rt, 1.0, "1970-01-01T00:00:00Z")
+        after_u = make_both_usage(1.0, locked_rt, 1.0, locked_rt)
         ok_probe = ({"status": "SUCCESS", "response": "OK", "usage": {"total_tokens": 500}}, "chat_only", None)
 
         with tempfile.TemporaryDirectory() as td:
@@ -2000,6 +2057,1315 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             self.assertIn("out-of-range", rec["pools"]["gemini"]["error"])
             self.assertEqual(rec["pools"]["3p"]["action"], "probed")
             self.assertTrue(rec["pools"]["3p"]["verified_active_after"])
+
+    def test_missing_reset_time_end_to_end_delayed_lock_and_usage_without_reset(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        locked_rt = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def make_3p_usage(bucket: dict) -> dict:
+            return {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [bucket],
+                            }
+                        ]
+                    },
+                },
+            }
+
+        absent_u = make_3p_usage({"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1})
+        locked_u = make_3p_usage(
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": locked_rt}
+        )
+        used_no_rt_u = make_3p_usage({"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9999})
+        ok_probe = (
+            {"status": "SUCCESS", "response": "OK", "duration_seconds": "invalid-str", "usage": {"total_tokens": 820}},
+            "chat_only",
+            None,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.32'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            # 1) Absent -> direct wakeup -> +1s still absent -> +3.5s future -> +6s locked (3rd recheck!)
+            st1 = d / "st1"
+            out1 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st1)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(absent_u, 1), (absent_u, 1), (locked_u, 1), (locked_u, 1)],
+                    ) as mock_f1:
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe):
+                                with redirect_stdout(out1):
+                                    rc1 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(mock_f1.call_count, 4)
+            rec1 = json.loads(out1.getvalue().strip())
+            self.assertEqual(rec1["status"], "activated")
+            self.assertEqual(rec1["agy_version"], "1.5.32")
+            self.assertIsNone(rec1["pools"]["3p"]["probe"]["duration_s"])
+            self.assertTrue(rec1["pools"]["3p"]["verified_active_after"])
+            self.assertEqual(rec1["pools"]["3p"]["reason_after"], "reset_time_locked")
+
+            # 2) Usage dropped (<1.0) without reset_time must NOT falsely report verified_active_after=True
+            st2 = d / "st2"
+            err2 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st2)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(absent_u, 1), (used_no_rt_u, 1), (used_no_rt_u, 1), (used_no_rt_u, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe):
+                                with redirect_stderr(err2):
+                                    rc2 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc2, 1)
+            rec2 = json.loads(err2.getvalue().strip())
+            self.assertEqual(rec2["status"], "partial_error")
+            self.assertFalse(rec2["pools"]["3p"]["verified_active_after"])
+            self.assertEqual(rec2["pools"]["3p"]["reason_after"], "usage_without_reset_time")
+
+            # 3) R2 still absent -> R3 runs and verifies late activation!
+            st3 = d / "st3"
+            used_with_rt_u = make_3p_usage(
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9999, "reset_time": locked_rt}
+            )
+            out3 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st3)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(absent_u, 1), (absent_u, 1), (absent_u, 1), (used_with_rt_u, 1)],
+                    ) as mock_f3:
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe):
+                                with redirect_stdout(out3):
+                                    rc3 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(mock_f3.call_count, 4)
+            rec3 = json.loads(out3.getvalue().strip())
+            self.assertEqual(rec3["status"], "activated")
+            self.assertTrue(rec3["pools"]["3p"]["verified_active_after"])
+
+    def test_guardrails_caps_corrupted_state_pending_escalation_and_force_limits(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        now_ep = now_utc.timestamp()
+        absent_b = {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}
+
+        # 1) Rolling 7-day cap (12) & consecutive unverified cap (3)
+        weekly_cap_state = {
+            "last_probe_epoch": now_ep - 10000,
+            "verified_active": True,
+            "locked_reset_time": (now_utc + dt.timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "probe_epochs": [now_ep - (i + 1) * 3600 for i in range(mod.MAX_PROBES_PER_WEEK)],
+            "unverified_streak": 0,
+        }
+        act_wc, rsn_wc, _ = mod.evaluate_bucket_activity(absent_b, now_utc, weekly_cap_state)
+        self.assertTrue(act_wc)
+        self.assertEqual(rsn_wc, "weekly_wakeup_cap_reached")
+
+        unver_cap_state = {
+            "last_probe_epoch": now_ep - 10000,
+            "verified_active": False,
+            "locked_reset_time": None,
+            "probe_epochs": [now_ep - 30000, now_ep - 20000, now_ep - 10000],
+            "unverified_streak": mod.MAX_UNVERIFIED_STREAK,
+        }
+        act_uc, rsn_uc, _ = mod.evaluate_bucket_activity(absent_b, now_utc, unver_cap_state)
+        self.assertTrue(act_uc)
+        self.assertEqual(rsn_uc, "unverified_wakeup_backoff")
+
+        # After 24h, unverified_wakeup_backoff auto-recovers for a daily retry (until rolling 12/week cap)
+        act_rec, rsn_rec, _ = mod.evaluate_bucket_activity(
+            absent_b, now_utc + dt.timedelta(hours=25), unver_cap_state
+        )
+        self.assertFalse(act_rec)
+        self.assertEqual(rsn_rec, "unactivated_missing_reset")
+
+        # 2) Single-fault corrupt state.json: backs up once with visible warning; 2nd corruption within 24h halts (exit 1)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.32'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            healthy_3p_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.8,
+                                        "reset_time": (now_utc + dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+
+            st_bad = d / "st_bad"
+            st_bad.mkdir()
+            (st_bad / "state.json").write_text("{corrupted json", encoding="utf-8")
+            # `status` (read-only) surfaces corrupted state warning without touching the file
+            st_out = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_bad)}):
+                with mock.patch.object(mod.platform, "system", return_value="OtherOS"):
+                    with redirect_stdout(st_out):
+                        self.assertEqual(mod.main(["status"]), 0)
+            self.assertIn("State warning:", st_out.getvalue())
+            self.assertTrue((st_bad / "state.json").exists())
+
+            # First real run recovers by moving state.json -> state.json.corrupt with visible warning
+            out_bad1 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_bad)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(healthy_3p_u, 1)):
+                    with redirect_stdout(out_bad1):
+                        rc_bad1 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_bad1, 0)
+            rec_bad1 = json.loads(out_bad1.getvalue().strip())
+            self.assertIn("backed up to state.json.corrupt", rec_bad1.get("warning", ""))
+            self.assertTrue((st_bad / "state.json.corrupt").exists())
+
+            # Second corruption within 24h must halt loudly (exit 1) and never probe
+            (st_bad / "state.json").write_text("{corrupted again", encoding="utf-8")
+            err_bad2 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_bad)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries") as mock_f_bad2:
+                    with redirect_stderr(err_bad2):
+                        rc_bad2 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_bad2, 1)
+            mock_f_bad2.assert_not_called()
+            self.assertIn("corrupted repeatedly", json.loads(err_bad2.getvalue().strip())["error"])
+
+            # 3) Missing one target pool under `--pools all` fails loud (exit 1)
+            only_gemini_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.8,
+                                        "reset_time": (now_utc + dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            st_miss = d / "st_miss"
+            err_miss = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_miss)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(only_gemini_u, 1)):
+                    with redirect_stderr(err_miss):
+                        rc_miss = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_miss, 1)
+            rec_miss = json.loads(err_miss.getvalue().strip())
+            self.assertEqual(rec_miss["status"], "error")
+            self.assertEqual(rec_miss["pools"]["3p"]["action"], "error")
+
+            # 4) Recently expired (<=5m) defers with explicit reason tag; stale expired (>5m) wakes proactively
+            recent_expired_rt = (now_utc - dt.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            stale_expired_rt = (now_utc - dt.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            locked_new_rt = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            recent_expired_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 1.0,
+                                        "reset_time": recent_expired_rt,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            stale_expired_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 1.0,
+                                        "reset_time": stale_expired_rt,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            activated_after_stale_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.9999,
+                                        "reset_time": locked_new_rt,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            st_pend = d / "st_pend"
+            out_p1 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_pend)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(recent_expired_u, 1)):
+                    with redirect_stdout(out_p1):
+                        rc_p1 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_p1, 0)
+            self.assertIn("[reset_time_expired_pending]", mod.format_record_line(json.loads(out_p1.getvalue().strip())))
+
+            out_p2 = io.StringIO()
+            ok_probe_st = ({"status": "SUCCESS", "response": "OK", "usage": {"total_tokens": 300}}, "chat_only", None)
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_pend)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(stale_expired_u, 1), (activated_after_stale_u, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe_st) as mock_s_st:
+                                with redirect_stdout(out_p2):
+                                    rc_p2 = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_p2, 0)
+            self.assertEqual(mock_s_st.call_count, 1)
+            rec_p2 = json.loads(out_p2.getvalue().strip())
+            self.assertEqual(rec_p2["status"], "activated")
+            self.assertEqual(rec_p2["pools"]["3p"]["reason"], "unactivated_expired_reset")
+
+            # 5) --force overrides 24h unverified_wakeup_backoff, while still blocked by rolling 12/week cap
+            st_cap = d / "st_cap"
+            mod.atomic_write_json(st_cap / "state.json", {"pools": {"3p": unver_cap_state}})
+            absent_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [absent_b],
+                            }
+                        ]
+                    },
+                },
+            }
+            out_fc = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_cap)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(absent_u, 1), (activated_after_stale_u, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe_st) as mock_s_fc:
+                                with redirect_stdout(out_fc):
+                                    rc_fc = mod.main(["run", "--force", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_fc, 0)
+            self.assertEqual(mock_s_fc.call_count, 1)
+
+            st_wcap = d / "st_wcap"
+            mod.atomic_write_json(st_wcap / "state.json", {"pools": {"3p": weekly_cap_state}})
+            err_wc = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_wcap)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(absent_u, 1)):
+                    with mock.patch.object(mod, "send_wakeup_request") as mock_s_wc:
+                        with redirect_stderr(err_wc):
+                            rc_wc = mod.main(["run", "--force", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_wc, 1)
+            mock_s_wc.assert_not_called()
+
+    def test_models_header_spinner_runtime_fallback_and_maybe_sent_recheck(self) -> None:
+        # 1) parse_models_output strips spinner carriage-returns, ANSI escapes, and table headers
+        noisy_stdout = (
+            "\r⠋ Fetching available models...\r\x1b[2Kgemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+            "ID  NAME\n"
+            "MODEL  DESCRIPTION\n"
+            "----  ----\n"
+            "claude-sonnet-5-5-low  Claude Sonnet 5.5 (Low)\n"
+            "random-unknown-junk  Some Warning\n"
+        )
+        parsed = mod.parse_models_output(noisy_stdout)
+        ids = [m[0] for m in parsed]
+        self.assertIn("gemini-4-hydrogen-low", ids)
+        self.assertIn("claude-sonnet-5-5-low", ids)
+        self.assertNotIn("ID", ids)
+        self.assertNotIn("MODEL", ids)
+        # pick_wakeup_model("3p", ...) rejects unknown non-family entries when known 3p families are absent
+        with self.assertRaises(RuntimeError):
+            mod.pick_wakeup_model("3p", [("random-unknown-junk", "Some Warning"), ("gemini-4-hydrogen-low", "H")])
+
+        # 2) Runtime AGY_ERROR containing "cannot unmarshal" must NOT trigger standard fallback
+        self.assertFalse(
+            mod._should_fallback_to_standard(
+                RuntimeError("agy exited with 1: AGY_ERROR: cannot unmarshal model response")
+            )
+        )
+
+        # 3) Sibling 5h bucket exhaustion blocks weekly wakeup
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        sib_buckets = [
+            {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+            {
+                "id": "3p-5h",
+                "window": "5h",
+                "remaining_fraction": 0.0,
+                "reset_time": (now_utc + dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        ]
+        self.assertTrue(mod._is_sibling_5h_exhausted(sib_buckets, now_utc))
+        act_5h, rsn_5h, _ = mod.evaluate_bucket_activity(sib_buckets[0], now_utc, sibling_5h_exhausted=True)
+        self.assertTrue(act_5h)
+        self.assertEqual(rsn_5h, "five_hour_exhausted")
+
+        # 4) Drift sub-second jitter (+0.1s) is treated as locked (<= 1.0s), NOT drifting
+        t1 = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        t2_jitter = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.100Z")
+
+        def make_u(rt: str) -> dict:
+            return {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt}],
+                            }
+                        ]
+                    },
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.32'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            st_jit = d / "st_jit"
+            out_jit = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_jit)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod, "fetch_usage_with_retries", side_effect=[(make_u(t1), 1), (make_u(t2_jitter), 1)]
+                    ):
+                        with mock.patch.object(mod, "send_wakeup_request") as mock_s_jit:
+                            with redirect_stdout(out_jit):
+                                rc_jit = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_jit, 0)
+            mock_s_jit.assert_not_called()
+            self.assertEqual(json.loads(out_jit.getvalue().strip())["pools"]["3p"]["reason"], "reset_time_already_locked")
+
+            # 5) Timeout (maybe_sent=True) still runs read-only post-wake recheck and self-heals state.json if locked
+            st_to = d / "st_to"
+            absent_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}],
+                            }
+                        ]
+                    },
+                },
+            }
+            activated_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.9999,
+                                        "reset_time": (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            err_to = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_to)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(absent_u, 1), (activated_u, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                        ):
+                            with mock.patch.object(
+                                mod, "send_wakeup_request", side_effect=subprocess.TimeoutExpired(["agy"], 90)
+                            ):
+                                with redirect_stderr(err_to):
+                                    rc_to = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_to, 1)
+            saved_to = mod.load_state_file(st_to / "state.json")
+            self.assertIs(saved_to["pools"]["3p"]["verified_active"], True)
+            self.assertEqual(saved_to["pools"]["3p"]["unverified_streak"], 0)
+            self.assertIsNotNone(saved_to["pools"]["3p"]["locked_reset_time"])
+
+    def test_cold_review_regressions_dual_pool_force_state_schema_and_fallback(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        now_ep = now_utc.timestamp()
+        locked_rt = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        active_rt = (now_utc + dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        expired_rt = (now_utc - dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # B1: generic "cannot unmarshal" must NOT trigger fallback; fallback runtime error preserves maybe_sent=True
+        self.assertFalse(
+            mod._should_fallback_to_standard(
+                RuntimeError("agy exited with 1: cannot unmarshal model response\nAGY_ERROR: rpc error: deadline exceeded")
+            )
+        )
+        self.assertFalse(
+            mod._should_fallback_to_standard(RuntimeError("agy exited with 1: cannot unmarshal model response"))
+        )
+
+        def runner_flag_then_runtime(cmd, env, timeout_s=75, with_chat_only_agent=False):
+            if with_chat_only_agent:
+                raise RuntimeError("agy exited with 2: flag provided but not defined: -disable-slash-commands")
+            raise RuntimeError("agy returned non-SUCCESS status: 'ERROR'")
+
+        with self.assertRaises(mod.WakeupSendError) as ctx_ws:
+            mod.send_wakeup_request("agy", "claude-sonnet-5-5-low", {}, runner=runner_flag_then_runtime)
+        self.assertTrue(ctx_ws.exception.maybe_sent)
+
+        # M3: parse_models_output splits on '\n' so '\r'-overwritten old model names are discarded
+        cr_overwritten = "claude-opus-5-5-low\tOld\rclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n"
+        self.assertEqual(
+            mod.parse_models_output(cr_overwritten),
+            [("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)")],
+        )
+
+        # M1: empty weekly bucket id raises ValueError; window="5h" is never treated as weekly even if id contains "weekly"
+        with self.assertRaises(ValueError):
+            mod.extract_weekly_buckets(
+                {
+                    "status": "SUCCESS",
+                    "command": {
+                        "name": "usage",
+                        "data": {"groups": [{"name": "3p", "buckets": [{"id": "", "window": "weekly", "remaining_fraction": 1}]}]},
+                    },
+                }
+            )
+        with self.assertRaises(ValueError):
+            mod.extract_weekly_buckets(
+                {
+                    "status": "SUCCESS",
+                    "command": {
+                        "name": "usage",
+                        "data": {
+                            "groups": [
+                                {
+                                    "name": "Claude",
+                                    "buckets": [{"id": "3p-weekly", "window": "5h", "remaining_fraction": 1}],
+                                }
+                            ]
+                        },
+                    },
+                }
+            )
+
+        # I4: legacy state.json with only last_probe_epoch counts toward rolling 7d budget
+        legacy_state = {"last_probe_epoch": now_ep - 3600, "verified_active": True, "locked_reset_time": locked_rt}
+        self.assertEqual(len(mod._recent_probe_epochs(legacy_state, now_ep)), 1)
+
+        # I5: malformed or negative sibling 5h bucket degrades gracefully (False) instead of blocking weekly wakeup
+        self.assertFalse(
+            mod._is_sibling_5h_exhausted(
+                [{"id": "3p-5h", "window": "5h", "remaining_fraction": -0.5, "reset_time": active_rt}], now_utc
+            )
+        )
+        # Clear 0% exhaustion with unparseable reset_time still conservatively blocks as exhausted
+        self.assertTrue(
+            mod._is_sibling_5h_exhausted(
+                [{"id": "3p-5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": "bad-ts"}], now_utc
+            )
+        )
+
+        def make_both(g_b: dict, p3_b: dict, p3_5h: dict = None) -> dict:
+            p3_buckets = [p3_b] + ([p3_5h] if p3_5h is not None else [])
+            return {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {"name": "Gemini Models", "buckets": [g_b]},
+                            {"name": "Claude and GPT models", "buckets": p3_buckets},
+                        ]
+                    },
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.32'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            # I2: non-object root or non-object `pools` container still fails strict load_state_file,
+            # while extra/unknown per-pool fields never self-lock healthy pools
+            for bad_obj in (
+                ["not-a-dict"],
+                {"pools": "not-a-dict"},
+            ):
+                st_schema = d / f"st_schema_{abs(hash(json.dumps(bad_obj, sort_keys=True)))}"
+                st_schema.mkdir(exist_ok=True)
+                (st_schema / "state.json").write_text(json.dumps(bad_obj), encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    mod.load_state_file(st_schema / "state.json")
+
+            # I1: --force at remaining < 1.0 (0.8) STILL blocked by weekly cap, 5h exhaustion, and explicit 0.0
+            st_fcap = d / "st_fcap"
+            mod.atomic_write_json(
+                st_fcap / "state.json",
+                {
+                    "pools": {
+                        "3p": {
+                            "last_probe_epoch": now_ep - 3600,
+                            "verified_active": True,
+                            "locked_reset_time": active_rt,
+                            "probe_epochs": [now_ep - (i + 1) * 3600 for i in range(mod.MAX_PROBES_PER_WEEK)],
+                            "unverified_streak": 0,
+                        }
+                    }
+                },
+            )
+            u_active_3p = make_both(
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt},
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt},
+            )
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_fcap)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(u_active_3p, 1)):
+                    with mock.patch.object(mod, "send_wakeup_request") as mock_s_fcap:
+                        with redirect_stderr(io.StringIO()):
+                            rc_fcap = mod.main(["run", "--force", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_fcap, 1)
+            mock_s_fcap.assert_not_called()
+
+            # --force at remaining=0.8 with 5h exhausted OR explicit remaining=0.0 is blocked
+            five_h_rt = (now_utc + dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            u_5h_ex = make_both(
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt},
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt},
+                p3_5h={"id": "3p-5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": five_h_rt},
+            )
+            st_f5h = d / "st_f5h"
+            err_f5h = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_f5h)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(u_5h_ex, 1)):
+                    with mock.patch.object(mod, "send_wakeup_request") as mock_s_f5h:
+                        with redirect_stderr(err_f5h):
+                            rc_f5h = mod.main(["run", "--force", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_f5h, 1)
+            self.assertIn("five_hour_exhausted", err_f5h.getvalue())
+            mock_s_f5h.assert_not_called()
+
+            u_zero_rem = make_both(
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt},
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.0, "reset_time": active_rt},
+            )
+            st_f0 = d / "st_f0"
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_f0)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(u_zero_rem, 1)):
+                    with mock.patch.object(mod, "send_wakeup_request") as mock_s_f0:
+                        with redirect_stderr(io.StringIO()):
+                            rc_f0 = mod.main(["run", "--force", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_f0, 1)
+            mock_s_f0.assert_not_called()
+
+            # I3: unverified streak=2 must NOT reset when remaining<1.0 has expired or missing reset_time
+            st_rec = d / "st_rec"
+            mod.atomic_write_json(
+                st_rec / "state.json",
+                {
+                    "pools": {
+                        "3p": {
+                            "last_probe_epoch": now_ep - 10000,
+                            "verified_active": False,
+                            "locked_reset_time": None,
+                            "probe_epochs": [now_ep - 20000, now_ep - 10000],
+                            "unverified_streak": 2,
+                        }
+                    }
+                },
+            )
+            u_expired_used = make_both(
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt},
+                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9, "reset_time": expired_rt},
+            )
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_rec)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(u_expired_used, 1)):
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)]), 0)
+            after_rec = mod.load_state_file(st_rec / "state.json")
+            self.assertEqual(after_rec["pools"]["3p"]["unverified_streak"], 2)
+            self.assertIs(after_rec["pools"]["3p"]["verified_active"], False)
+
+            # B2: dual-pool sequential: first pool times out, second pool refreshes and skips when absent -> locked_rt
+            g_absent = {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0}
+            p3_absent = {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}
+            p3_newly_locked = {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": locked_rt}
+            g_activated = {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9999, "reset_time": locked_rt}
+
+            u_both_absent = make_both(g_absent, p3_absent)
+            u_3p_now_locked = make_both(g_absent, p3_newly_locked)
+            u_g_activated = make_both(g_activated, p3_newly_locked)
+
+            st_b2 = d / "st_b2"
+            err_b2 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_b2)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[
+                            (u_both_absent, 1),  # initial
+                            (u_3p_now_locked, 1),  # pre-send refresh for 3p after gemini timeout!
+                            (u_g_activated, 1),  # post-wake recheck for gemini (maybe_sent)
+                        ],
+                    ):
+                        with mock.patch.object(
+                            mod,
+                            "fetch_available_models",
+                            return_value=[
+                                ("gemini-4-hydrogen-low", "Hydrogen Low"),
+                                ("claude-sonnet-5-5-low", "Sonnet Low"),
+                            ],
+                        ):
+                            with mock.patch.object(
+                                mod, "send_wakeup_request", side_effect=subprocess.TimeoutExpired(["agy"], 90)
+                            ) as mock_s_b2:
+                                with redirect_stderr(err_b2):
+                                    rc_b2 = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_b2, 1)
+            # Only gemini attempted send; 3p skipped via shared transition verifier (absent -> now+7d)
+            self.assertEqual(mock_s_b2.call_count, 1)
+            rec_b2 = json.loads(err_b2.getvalue().strip())
+            self.assertEqual(rec_b2["pools"]["3p"]["action"], "none")
+            self.assertEqual(rec_b2["pools"]["3p"]["reason"], "reset_time_already_locked")
+            saved_b2 = mod.load_state_file(st_b2 / "state.json")
+            self.assertIs(saved_b2["pools"]["gemini"]["verified_active"], True)
+            self.assertNotIn("3p", saved_b2["pools"])
+
+            # I6: dual-pool post-wake recheck: gemini verified on round 1, 3p fails round 2 -> gemini stays persisted as verified
+            ok_probe = ({"status": "SUCCESS", "response": "OK", "usage": {"total_tokens": 500}}, "chat_only", None)
+            u_r1_partial = make_both(g_activated, p3_absent)
+            st_i6 = d / "st_i6"
+            err_i6 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_i6)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[
+                            (u_both_absent, 1),  # initial
+                            (u_both_absent, 1),  # pre-send refresh for 3p
+                            (u_r1_partial, 1),   # post-wake round 1: gemini verified, 3p still absent
+                            RuntimeError("round 2 blip"),  # post-wake round 2 fails
+                        ],
+                    ):
+                        with mock.patch.object(
+                            mod,
+                            "fetch_available_models",
+                            return_value=[
+                                ("gemini-4-hydrogen-low", "Hydrogen Low"),
+                                ("claude-sonnet-5-5-low", "Sonnet Low"),
+                            ],
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe):
+                                with redirect_stderr(err_i6):
+                                    rc_i6 = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_i6, 1)
+            saved_i6 = mod.load_state_file(st_i6 / "state.json")
+            self.assertIs(saved_i6["pools"]["gemini"]["verified_active"], True)
+            self.assertEqual(saved_i6["pools"]["gemini"]["unverified_streak"], 0)
+            self.assertIs(saved_i6["pools"]["3p"]["verified_active"], False)
+
+            # Round-2 cold-review regressions:
+            # 1) B1: non-zero exit with SUCCESS JSON stdout + frontmatter warning on stderr must NOT trigger fallback
+            fake_json_exit = d / "agy-json-nonzero"
+            fake_json_exit.write_text(
+                '#!/bin/sh\n'
+                'echo \'{"status":"SUCCESS","usage":{"total_tokens":42},"response":"OK"}\'\n'
+                'echo "warning: ignoring frontmatter field" >&2\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_json_exit.chmod(0o755)
+            with self.assertRaises(RuntimeError) as ctx_je:
+                mod.run_agy_json([str(fake_json_exit)], env=mod.build_clean_env())
+            self.assertFalse(mod._should_fallback_to_standard(ctx_je.exception))
+            self.assertFalse(
+                mod._should_fallback_to_standard(RuntimeError("failed to parse model response for agent quota-wakeup"))
+            )
+            self.assertFalse(
+                mod._should_fallback_to_standard(RuntimeError("response decode error: yaml: invalid syntax"))
+            )
+
+            # 2) Partial/legacy per-pool nulls load cleanly instead of self-locking state.json
+            for benign_partial in (
+                {"pools": {"3p": {"last_probe_epoch": None, "unverified_streak": 2, "verified_active": False}}},
+                {"pools": {"3p": {"last_probe_epoch": now_ep - 100, "probe_epochs": None}}},
+                {"pools": {"3p": {"last_probe_epoch": now_ep - 100, "unverified_streak": None}}},
+            ):
+                p_null = d / f"null_state_{abs(hash(json.dumps(benign_partial, sort_keys=True)))}.json"
+                p_null.write_text(json.dumps(benign_partial), encoding="utf-8")
+                self.assertIsInstance(mod.load_state_file(p_null), dict)
+
+            # 3) I2: --dry-run --force and real --force behave identically on natural recovery (0.8 + valid future reset)
+            st_dry_force = d / "st_dry_force"
+            mod.atomic_write_json(
+                st_dry_force / "state.json",
+                {
+                    "pools": {
+                        "3p": {
+                            "last_probe_epoch": now_ep - 10000,
+                            "verified_active": False,
+                            "locked_reset_time": None,
+                            "probe_epochs": [now_ep - 30000, now_ep - 20000, now_ep - 10000],
+                            "unverified_streak": mod.MAX_UNVERIFIED_STREAK,
+                        }
+                    }
+                },
+            )
+            out_df = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_dry_force)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(u_active_3p, 1)):
+                    with mock.patch.object(
+                        mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                    ):
+                        with redirect_stdout(out_df):
+                            rc_df = mod.main(["run", "--dry-run", "--force", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_df, 0)
+            self.assertEqual(json.loads(out_df.getvalue().strip())["pools"]["3p"]["action"], "dry_run_would_wake")
+            # Ensure --dry-run did not mutate state.json on disk
+            self.assertEqual(
+                mod.load_state_file(st_dry_force / "state.json")["pools"]["3p"]["unverified_streak"],
+                mod.MAX_UNVERIFIED_STREAK,
+            )
+
+            # 4) I3: non-string weekly id, conflicting 5h id in weekly window, far-future 5h reset, and "5h " padding
+            for bad_weekly_b in (
+                {"id": 123, "window": "weekly", "remaining_fraction": 1.0},
+                {"id": ["3p-weekly"], "window": "weekly", "remaining_fraction": 1.0},
+                {"id": "3p-5h", "window": "weekly", "remaining_fraction": 1.0},
+            ):
+                with self.assertRaises(ValueError):
+                    mod.extract_weekly_buckets(
+                        {
+                            "status": "SUCCESS",
+                            "command": {"name": "usage", "data": {"groups": [{"name": "3p", "buckets": [bad_weekly_b]}]}},
+                        }
+                    )
+            far_5h_rt = (now_utc + dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.assertFalse(
+                mod._is_sibling_5h_exhausted(
+                    [{"id": "3p-5h", "window": "5h", "remaining_fraction": 0.5, "reset_time": far_5h_rt}], now_utc
+                )
+            )
+            self.assertTrue(
+                mod._is_sibling_5h_exhausted(
+                    [{"id": "3p-5h", "window": "5h ", "remaining_fraction": 0.0, "reset_time": (now_utc + dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")}],
+                    now_utc,
+                )
+            )
+
+            # 5) M1: real subprocess fetch_available_models preserves raw '\r' overwrites AND handles CRLF '\r\n'
+            fake_models_agy = d / "agy-models-cr"
+            fake_models_agy.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "sys.stdout.buffer.write(\n"
+                "    b'claude-sonnet-99-low\\tOld\\rclaude-sonnet-5-5-low\\tClaude Sonnet 5.5 (Low)\\r\\n'\n"
+                "    b'gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)\\r\\n'\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            fake_models_agy.chmod(0o755)
+            fetched_models = mod.fetch_available_models(str(fake_models_agy), mod.build_clean_env())
+            self.assertEqual(
+                fetched_models,
+                [
+                    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+                    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+                ],
+            )
+
+            # 6) Round-3 B1: multi-line JSON non-zero exit, frontmatter warning + HTTP 503, and signal exit never fallback
+            fake_multiline_json = d / "agy-multiline-nonzero"
+            fake_multiline_json.write_text(
+                "#!/bin/sh\n"
+                "cat <<'EOF'\n"
+                "{\n"
+                '  "status": "SUCCESS",\n'
+                '  "usage": {"total_tokens": 42},\n'
+                '  "response": "OK"\n'
+                "}\n"
+                "EOF\n"
+                'echo "warning: ignoring frontmatter field" >&2\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_multiline_json.chmod(0o755)
+            with self.assertRaises(RuntimeError) as ctx_ml:
+                mod.run_agy_json([str(fake_multiline_json)], env=mod.build_clean_env())
+            self.assertFalse(mod._should_fallback_to_standard(ctx_ml.exception))
+
+            fake_sig = d / "agy-sig"
+            fake_sig.write_text('#!/bin/sh\necho "unknown frontmatter key" >&2\nexit 137\n', encoding="utf-8")
+            fake_sig.chmod(0o755)
+            with self.assertRaises(RuntimeError) as ctx_sig:
+                mod.run_agy_json([str(fake_sig)], env=mod.build_clean_env())
+            self.assertFalse(mod._should_fallback_to_standard(ctx_sig.exception))
+            # Warning prefix alone does NOT veto CLI flag fallback (runtime error tokens still veto it)
+            self.assertTrue(
+                mod._should_fallback_to_standard(
+                    RuntimeError("agy exited with 2: warning: unknown flag --disable-slash-commands")
+                )
+            )
+            self.assertFalse(
+                mod._should_fallback_to_standard(
+                    RuntimeError("agy exited with 1: warning: ignoring frontmatter field\nHTTP 503 Service Unavailable")
+                )
+            )
+            fake_mixed = d / "agy-mixed-warn-503"
+            fake_mixed.write_text(
+                '#!/bin/sh\necho "HTTP 503 Service Unavailable"\necho "warning: ignoring unknown flag --disable-slash-commands" >&2\nexit 1\n',
+                encoding="utf-8",
+            )
+            fake_mixed.chmod(0o755)
+            with self.assertRaises(RuntimeError) as ctx_mx:
+                mod.run_agy_json([str(fake_mixed)], env=mod.build_clean_env())
+            self.assertFalse(mod._should_fallback_to_standard(ctx_mx.exception))
+
+    def test_simplification_invariants_weak_lock_rollback_description_isolation_and_ascii_stdio(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        now_ep = now_utc.timestamp()
+        locked_rt = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1) English description ("You have used 0%") must NOT veto wakeup
+        desc_bucket = {
+            "id": "3p-weekly",
+            "window": "weekly",
+            "remaining_fraction": 1.0,
+            "description": "You have used 0% of your weekly quota",
+        }
+        act_desc, rsn_desc, _ = mod.evaluate_bucket_activity(desc_bucket, now_utc)
+        self.assertFalse(act_desc)
+        self.assertEqual(rsn_desc, "unactivated_missing_reset")
+
+        # 2) Unrelated malformed weekly bucket does not crash healthy weekly pools
+        mixed_payload = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {"name": "Broken", "buckets": [{"id": "", "window": "weekly", "remaining_fraction": 1.0}]},
+                        {"name": "Conflict", "buckets": [{"id": "misc-5h", "window": "weekly", "remaining_fraction": 1.0}]},
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}],
+                        },
+                    ]
+                },
+            },
+        }
+        extracted = mod.extract_weekly_buckets(mixed_payload)
+        self.assertEqual([x["pool"] for x in extracted], ["3p"])
+
+        # 3) Weak lock (verified_active=True with valid locked_reset_time & streak=1) shows zero false 2h cooldown,
+        # while 3 fluke weak locks hit unverified_wakeup_backoff (24h).
+        weak_lock_1 = {
+            "last_probe_epoch": now_ep - 600,
+            "verified_active": True,
+            "locked_reset_time": locked_rt,
+            "probe_epochs": [now_ep - 600],
+            "unverified_streak": 1,
+        }
+        self.assertIsNone(mod._check_probe_budget_block(weak_lock_1, now_ep))
+        weak_lock_3 = {
+            **weak_lock_1,
+            "probe_epochs": [now_ep - 1800, now_ep - 1200, now_ep - 600],
+            "unverified_streak": 3,
+        }
+        self.assertEqual(mod._check_probe_budget_block(weak_lock_3, now_ep), "unverified_wakeup_backoff")
+
+        # 4) maybe_sent=False rolls back pre-persisted pool state cleanly
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.32'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+            st_rb = d / "st_rb"
+            absent_u = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0}],
+                            }
+                        ]
+                    },
+                },
+            }
+            err_rb = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_rb)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(absent_u, 1)):
+                    with mock.patch.object(
+                        mod, "fetch_available_models", return_value=[("claude-sonnet-5-5-low", "Sonnet Low")]
+                    ):
+                        with mock.patch.object(
+                            mod,
+                            "send_wakeup_request",
+                            side_effect=mod.WakeupSendError("flag rejected locally", maybe_sent=False),
+                        ):
+                            with redirect_stderr(err_rb):
+                                rc_rb = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_rb, 1)
+            saved_rb = mod.load_state_file(st_rb / "state.json")
+            self.assertNotIn("3p", saved_rb.get("pools", {}))
+
+        # 5) Strict ASCII stdio handles Unicode text & JSON cleanly without UnicodeEncodeError
+        raw_buf = io.BytesIO()
+        ascii_stream = io.TextIOWrapper(raw_buf, encoding="ascii", errors="strict")
+        mod._safe_print("告警：中文路径 /tmp/测试", stream=ascii_stream)
+        mod._safe_print_json({"warning": "告警：中文"}, stream=ascii_stream)
+        ascii_stream.flush()
+        lines = raw_buf.getvalue().decode("ascii").splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(json.loads(lines[1])["warning"], "告警：中文")
+
+    def test_cold_review_p1_p2_regressions(self) -> None:
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        locked_rt = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        active_rt = (now_utc + dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        five_h_rt = (now_utc + dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # P1-4: non-fatal frontmatter warning + runtime error must NOT fallback, and fallback frontmatter warning keeps maybe_sent=True
+        self.assertFalse(
+            mod._should_fallback_to_standard(
+                RuntimeError("agy exited with 1: warning: ignoring unknown frontmatter field\nerror: failed to save conversation")
+            )
+        )
+        self.assertFalse(
+            mod._should_fallback_to_standard(
+                RuntimeError("agy exited with 1: warning: unknown frontmatter field\nerror: failed to save conversation")
+            )
+        )
+
+        def runner_flag_then_fm_warn(cmd, env, timeout_s=75, with_chat_only_agent=False):
+            if with_chat_only_agent:
+                raise RuntimeError("agy exited with 2: flag provided but not defined: -disable-slash-commands")
+            raise RuntimeError("agy exited with 1: unknown frontmatter key excludeDefaultComponents")
+
+        with self.assertRaises(mod.WakeupSendError) as ctx_fb:
+            mod.send_wakeup_request("agy", "claude-sonnet-5-5-low", {}, runner=runner_flag_then_fm_warn)
+        self.assertTrue(ctx_fb.exception.maybe_sent)
+
+        def make_usage(g_buckets, p3_buckets):
+            return {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {"name": "Gemini Models", "buckets": g_buckets},
+                            {"name": "Claude and GPT models", "buckets": p3_buckets},
+                        ]
+                    },
+                },
+            }
+
+        healthy_u = make_usage(
+            [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt}],
+            [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9, "reset_time": active_rt}],
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.32'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            # P1-2 & P1-3: 48h-old invalid UTF-8 state.json recovers once AND stamps backup mtime so immediate 2nd corruption halts
+            st_utf = d / "st_utf"
+            st_utf.mkdir()
+            st_file = st_utf / "state.json"
+            st_file.write_bytes(b"\xff\xfe\xfd")
+            old_ts = now_utc.timestamp() - 48 * 3600
+            os.utime(st_file, (old_ts, old_ts))
+            out_u1 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_utf)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(healthy_u, 1)):
+                    with redirect_stdout(out_u1):
+                        rc_u1 = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_u1, 0)
+            self.assertIn("corrupted UTF-8", json.loads(out_u1.getvalue())["warning"])
+
+            st_file.write_text("{corrupt again", encoding="utf-8")
+            err_u2 = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_utf)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries") as mock_u2:
+                    with redirect_stderr(err_u2):
+                        rc_u2 = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_u2, 1)
+            mock_u2.assert_not_called()
+            self.assertIn("corrupted repeatedly", json.loads(err_u2.getvalue())["error"])
+
+            # P2-6: dirty string `unverified_streak: "bad"` in state.json heals cleanly on confirmed active quota
+            st_dirty = d / "st_dirty"
+            mod.atomic_write_json(
+                st_dirty / "state.json",
+                {"pools": {"3p": {"last_probe_epoch": now_utc.timestamp() - 600, "verified_active": True, "unverified_streak": "bad"}}},
+            )
+            out_d = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_dirty)}):
+                with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(healthy_u, 1)):
+                    with redirect_stdout(out_d):
+                        rc_d = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_d, 0)
+            self.assertEqual(mod.load_state_file(st_dirty / "state.json")["pools"]["3p"]["unverified_streak"], 0)
+
+            # P1-5: Mixed dual-pool (gemini absent direct + 3p near-7d drift): 2nd /usage shows gemini 5h exhausted -> skips gemini!
+            rt_t1 = (now_utc + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rt_t2 = (now_utc + dt.timedelta(days=7, seconds=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            u_mix1 = make_usage(
+                [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0}],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t1}],
+            )
+            u_mix2 = make_usage(
+                [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": five_h_rt},
+                ],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t2}],
+            )
+            u_mix_after = make_usage(
+                [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.0, "reset_time": five_h_rt},
+                ],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9999, "reset_time": rt_t2}],
+            )
+            ok_probe = ({"status": "SUCCESS", "response": "OK", "usage": {"total_tokens": 500}}, "chat_only", None)
+            st_mix = d / "st_mix"
+            out_mix = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_mix)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod, "fetch_usage_with_retries", side_effect=[(u_mix1, 1), (u_mix2, 1), (u_mix_after, 1)]
+                    ):
+                        with mock.patch.object(
+                            mod,
+                            "fetch_available_models",
+                            return_value=[("gemini-4-hydrogen-low", "H"), ("claude-sonnet-5-5-low", "S")],
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe) as mock_s_mix:
+                                with redirect_stdout(out_mix):
+                                    rc_mix = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_mix, 0)
+            self.assertEqual(mock_s_mix.call_count, 1)
+            self.assertEqual(mock_s_mix.call_args[0][1], "claude-sonnet-5-5-low")
+            rec_mix = json.loads(out_mix.getvalue())
+            self.assertEqual(rec_mix["pools"]["gemini"]["reason"], "five_hour_exhausted")
+
+            # P2-7: Drift pre-check rejects changed bucket_id; 2nd pool pre-send refresh skips when previously drifting pool stops advancing
+            u_id1 = make_usage(
+                [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt}],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t1}],
+            )
+            u_id2 = make_usage(
+                [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.8, "reset_time": active_rt}],
+                [{"id": "3p-weekly-v2", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t2}],
+            )
+            st_bid = d / "st_bid"
+            err_bid = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_bid)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(mod, "fetch_usage_with_retries", side_effect=[(u_id1, 1), (u_id2, 1)]):
+                        with mock.patch.object(mod, "send_wakeup_request") as mock_s_bid:
+                            with redirect_stderr(err_bid):
+                                rc_bid = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_bid, 1)
+            mock_s_bid.assert_not_called()
+            self.assertIn("bucket id changed", json.loads(err_bid.getvalue())["pools"]["3p"]["error"])
+
+            u_seq1 = make_usage(
+                [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0}],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t1}],
+            )
+            u_seq2 = make_usage(
+                [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1.0}],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t2}],
+            )
+            # After gemini sends, 3p's reset_time stays fixed at rt_t2 (already locked!) -> must skip 3p
+            u_seq_refresh = make_usage(
+                [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9999, "reset_time": locked_rt}],
+                [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_time": rt_t2}],
+            )
+            st_seq = d / "st_seq"
+            out_seq = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_seq)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(u_seq1, 1), (u_seq2, 1), (u_seq_refresh, 1), (u_seq_refresh, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod,
+                            "fetch_available_models",
+                            return_value=[("gemini-4-hydrogen-low", "H"), ("claude-sonnet-5-5-low", "S")],
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe) as mock_s_seq:
+                                with redirect_stdout(out_seq):
+                                    rc_seq = mod.main(["run", "--pools", "all", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc_seq, 0)
+            self.assertEqual(mock_s_seq.call_count, 1)
+            self.assertEqual(mock_s_seq.call_args[0][1], "gemini-4-hydrogen-low")
+            self.assertEqual(json.loads(out_seq.getvalue())["pools"]["3p"]["reason"], "reset_time_already_locked")
+
+    def test_pre_launch_setup_failure_rolls_back_budget_without_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td).resolve()
+            st_dir = d / "state"
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho 'agy 1.5.8'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            base_ep = 1850000000
+            cur_dt = dt.datetime.fromtimestamp(base_ep, tz=dt.timezone.utc)
+            usage_unact = {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 1.0,
+                                    }
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_dir)}):
+                with mock.patch.object(mod.time, "sleep"), mock.patch.object(mod.time, "time", return_value=float(base_ep)):
+                    with mock.patch.object(mod.dt, "datetime", wraps=dt.datetime) as mock_dt:
+                        mock_dt.now.return_value = cur_dt
+                        with mock.patch.object(mod, "ensure_min_agy_version", return_value="1.5.8"):
+                            with mock.patch.object(mod, "fetch_usage_with_retries", return_value=(usage_unact, 1)):
+                                with mock.patch.object(
+                                    mod, "fetch_available_models", return_value=[("gemini-4-hydrogen-low", "H")]
+                                ):
+                                    with mock.patch.object(
+                                        mod, "write_chat_only_agent", side_effect=OSError("disk full")
+                                    ):
+                                        with mock.patch.object(
+                                            mod.subprocess, "run", side_effect=AssertionError("must not spawn agy")
+                                        ):
+                                            err1 = io.StringIO()
+                                            with redirect_stderr(err1):
+                                                rc1 = mod.main(["run", "--pools", "gemini", "--agy-bin", str(fake_agy)])
+                                    self.assertEqual(rc1, 1)
+                                    rec1 = json.loads(err1.getvalue())
+                                    self.assertIs(rec1["pools"]["gemini"]["probe"]["maybe_sent"], False)
+                                    # Budget/cooldown rolled back: immediate next tick is still eligible to wake!
+                                    out2 = io.StringIO()
+                                    with redirect_stdout(out2):
+                                        rc2 = mod.main(["run", "--dry-run", "--pools", "gemini", "--agy-bin", str(fake_agy)])
+                                    self.assertEqual(rc2, 0)
+                                    self.assertEqual(json.loads(out2.getvalue())["pools"]["gemini"]["action"], "dry_run_would_wake")
 
 
 if __name__ == "__main__":

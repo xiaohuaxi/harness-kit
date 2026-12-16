@@ -3,9 +3,10 @@
 
 Checks Codex subscription rate limits via `codex app-server` stdio JSON-RPC
 (`account/read` + `account/rateLimits/read`, zero token usage, no session files
-created). Only when the weekly subscription quota window (~10080m / 7d) is
-sitting at 100% remaining (0% used) with its 7-day reset clock confirmed to be
-drifting unactivated does it send a single minimal, isolated, ephemeral,
+created). When the weekly subscription quota window (~10080m / 7d) is sitting
+at 100% remaining (0% used) with an unactivated reset state (absent/zero/stale-
+expired `resetsAt`, or a near-7-day `resetsAt` confirmed to be drifting forward
+with wall-clock time), it sends a single minimal, isolated, ephemeral,
 read-only `codex exec` request from an empty temporary directory to start the
 7-day countdown.
 
@@ -53,21 +54,53 @@ WEEK_SECONDS = 7 * 86400
 WEEK_MINUTES = 7 * 24 * 60  # 10080
 WEEK_MINUTES_MIN = 9500  # ~10080 * 0.95 (matches Codex TUI `is_approximate_window`)
 WEEK_MINUTES_MAX = 10600  # ~10080 * 1.05
-COUNTDOWN_GRACE_SECONDS = 900  # 15m tolerance for fast local clock skew; drift check guards inside 15m
+COUNTDOWN_GRACE_SECONDS = 3600  # 1h tolerance for fast local clock skew; drift check guards inside 1h
+POST_WAKE_MAX_SKEW_SECONDS = 86400  # generous slack above now+window so minor clock skew never causes false errors
+EXPIRED_ROLLOVER_GRACE_SECONDS = 300  # brief grace for normal reset rollover before treating expired 100% as unactivated
 UNVERIFIED_COOLDOWN_SECONDS = 7200  # 2h cooldown between unverified wakeup attempts
-JUST_ACTIVATED_WINDOW_SECONDS = 960  # seamlessly bridges the 15m grace window right after activation
-MAX_PROBES_PER_WEEK = 3  # hard rolling 7-day wakeup cap per account identity
+UNVERIFIED_EXTENDED_COOLDOWN_SECONDS = 86400  # 24h backoff after 3 consecutive unverified wakeups (auto-recovers daily)
+JUST_ACTIVATED_WINDOW_SECONDS = 3720  # seamlessly bridges the 1h grace window right after activation
+CORRUPT_BACKUP_GUARD_SECONDS = 86400  # auto-backup corrupted state.json once per 24h; halt if corruption repeats
+MAX_PROBES_PER_WEEK = 12  # rolling 7-day wakeup cap per account (allows frequent bonus resets while capping runaway loops)
+MAX_UNVERIFIED_STREAK = 3  # escalate to 24h backoff alert after 3 consecutive unverified wakeups
+DRIFT_MIN_ADVANCE_SECONDS = 1.0  # matches post-wake 1s rounding jitter tolerance
 CLOCK_BACKWARD_TOLERANCE_SECONDS = 300  # tolerate minor NTP / WSL2 resume clock rollbacks
+ZERO_RESET_SENTINEL_UTC = dt.datetime(1970, 1, 2, tzinfo=dt.timezone.utc)
 PROCESS_KILL_GRACE_SECONDS = 1.5
 
 TRUSTED_CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/"
 TRUSTED_CHATGPT_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
-CONFIRMED_ACTIVE_REASONS = ("used_above_0pct", "reset_timer_counting_down")
-FORCE_OVERRIDABLE_REASONS = (
-    "used_above_0pct",
-    "reset_timer_counting_down",
-    "pinned_reset_time_just_activated",
-    "reset_window_rollover_pending",
+CONFIRMED_ACTIVE_REASONS = frozenset({"used_above_0pct", "reset_timer_counting_down"})
+NO_RESET_UNACTIVATED_REASONS = frozenset(
+    {
+        "unactivated_missing_reset",
+        "unactivated_zero_reset",
+        "unactivated_expired_reset",
+    }
+)
+CAP_ERROR_REASONS = frozenset(
+    {
+        "weekly_wakeup_cap_reached",
+        "unverified_wakeup_backoff",
+    }
+)
+FORCE_OVERRIDABLE_REASONS = frozenset(
+    {
+        "used_above_0pct",
+        "reset_timer_counting_down",
+        "pinned_reset_time_just_activated",
+        "reset_window_rollover_pending",
+        "unverified_probe_cooldown",
+        "unverified_wakeup_backoff",
+    }
+)
+QUIET_STATUS_REASONS = frozenset(
+    {
+        "used_above_0pct",
+        "reset_timer_counting_down",
+        "pinned_reset_time_just_activated",
+        "reset_time_already_locked",
+    }
 )
 
 # Strip environment variables that could divert Codex away from the official
@@ -142,16 +175,76 @@ def fmt_iso(ts: dt.datetime) -> str:
     return ts.isoformat(timespec="seconds")
 
 
-def epoch_to_utc(raw: Any) -> Optional[dt.datetime]:
-    if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        return None
-    val = float(raw)
-    if not math.isfinite(val) or val <= 0:
-        return None
+def _safe_print(text: str, stream: Any = None) -> None:
+    target = sys.stdout if stream is None else stream
     try:
-        return dt.datetime.fromtimestamp(val, tz=dt.timezone.utc)
+        print(text, file=target)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="backslashreplace").decode(enc, errors="replace")
+        print(safe, file=target)
+
+
+def _safe_print_json(obj: Any, stream: Any = None) -> None:
+    target = sys.stdout if stream is None else stream
+    # Always emit ASCII-escaped JSON so stdout/stderr stay valid RFC 8259 JSON even on
+    # ASCII streams configured with `backslashreplace` (which would otherwise emit invalid `\xe9` / `\U...`).
+    print(json.dumps(obj, ensure_ascii=True), file=target)
+
+
+def _configure_safe_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(errors="backslashreplace")
+            except Exception:
+                pass
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _safe_nonneg_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return default
+
+
+def classify_resets_at(win: Mapping[str, Any]) -> Tuple[str, Optional[dt.datetime], Optional[int]]:
+    """Classify a rate-limit window's `resetsAt` into absent / zero / timestamp / invalid."""
+    if "resetsAt" not in win:
+        return "absent", None, None
+    raw = win.get("resetsAt")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return "absent", None, None
+    if not _is_finite_number(raw):
+        return "invalid", None, None
+    val = float(raw)
+    if val < 0:
+        return "invalid", None, None
+    if val == 0:
+        return "zero", None, None
+    try:
+        utc_dt = dt.datetime.fromtimestamp(val, tz=dt.timezone.utc)
     except (OverflowError, OSError, ValueError):
-        return None
+        return "invalid", None, None
+    if utc_dt <= ZERO_RESET_SENTINEL_UTC:
+        return "zero", None, None
+    return "timestamp", utc_dt, int(round(val))
+
+
+def in_valid_post_wake_window(
+    reset_utc: Optional[dt.datetime],
+    now_utc: dt.datetime,
+    window_seconds: float = float(WEEK_SECONDS),
+) -> bool:
+    """Return True when `reset_utc` is in the future and within `window_seconds + POST_WAKE_MAX_SKEW_SECONDS`."""
+    if reset_utc is None:
+        return False
+    delta_s = (reset_utc - now_utc).total_seconds()
+    return 0.0 < delta_s <= (window_seconds + POST_WAKE_MAX_SKEW_SECONDS)
 
 
 def custom_state_dir_override() -> Optional[Path]:
@@ -433,6 +526,75 @@ def load_json_dict(path: Path) -> Dict[str, Any]:
         return {}
 
 
+def _load_state_with_recovery(path: Path, allow_recover: bool = False) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Load persisted state.json with optional single-fault corruption recovery.
+
+    Returns (state_dict, warning_message). Missing file -> ({}, None).
+    Read/permission errors always raise. Corrupted UTF-8/JSON or invalid root/`pools`/`accounts`
+    container raises unless `allow_recover=True` and no `.corrupt` backup was written within
+    the last 24h, in which case the corrupt file is moved aside once and execution continues
+    with an empty state plus a visible warning.
+    """
+    try:
+        raw_bytes = path.read_bytes()
+    except FileNotFoundError:
+        return {}, None
+    except OSError as exc:
+        raise RuntimeError(f"State file {path} is unreadable: {exc}") from exc
+
+    corrupt_reason: Optional[str] = None
+    obj: Any = None
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+        obj = json.loads(raw_text)
+    except UnicodeDecodeError as exc:
+        corrupt_reason = f"corrupted UTF-8 ({exc})"
+    except Exception as exc:
+        corrupt_reason = f"corrupted JSON ({exc})"
+    else:
+        if not isinstance(obj, dict):
+            corrupt_reason = "root value is not a JSON object"
+        else:
+            for section in ("pools", "accounts"):
+                if section in obj and not isinstance(obj[section], dict):
+                    corrupt_reason = f"invalid non-object `{section}` field"
+                    break
+
+    if corrupt_reason is None:
+        assert isinstance(obj, dict)
+        return obj, None
+
+    if not allow_recover:
+        raise RuntimeError(f"State file {path} is corrupted: {corrupt_reason}")
+
+    backup_path = path.with_name(path.name + ".corrupt")
+    try:
+        if backup_path.exists():
+            age_s = time.time() - backup_path.stat().st_mtime
+            if -CLOCK_BACKWARD_TOLERANCE_SECONDS <= age_s < CORRUPT_BACKUP_GUARD_SECONDS:
+                raise RuntimeError(
+                    f"State file {path} corrupted repeatedly ({corrupt_reason}; recent backup {backup_path.name} already exists)"
+                )
+        os.replace(path, backup_path)
+        try:
+            # Stamp backup mtime to recovery time so an older corrupt file cannot bypass the 24h guard.
+            os.utime(backup_path, None)
+        except OSError:
+            pass
+    except RuntimeError:
+        raise
+    except OSError as exc:
+        raise RuntimeError(f"State file {path} is corrupted ({corrupt_reason}) and backup failed: {exc}") from exc
+
+    return {}, f"State file {path.name} was corrupted ({corrupt_reason}); backed up to {backup_path.name} and reset"
+
+
+def load_state_file(path: Path) -> Dict[str, Any]:
+    """Read-only strict loader for state.json (never mutates files on disk)."""
+    state, _ = _load_state_with_recovery(path, allow_recover=False)
+    return state
+
+
 def append_jsonl_with_rotation(log_path: Path, record: Dict[str, Any], max_bytes: int = MAX_LOG_BYTES) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, ensure_ascii=False) + "\n"
@@ -528,7 +690,8 @@ def _compact_cli_error(raw: str, limit: int = 460) -> str:
     return f"{core[:head_len]} ... {core[-tail_len:]}"
 
 
-def ensure_min_codex_version(codex_bin: str, env: Dict[str, str]) -> None:
+def ensure_min_codex_version(codex_bin: str, env: Dict[str, str]) -> str:
+    """Require `codex` >= MIN_CODEX_VERSION and return the parsed version string."""
     min_str = ".".join(str(x) for x in MIN_CODEX_VERSION)
     try:
         proc = subprocess.run(
@@ -554,11 +717,12 @@ def ensure_min_codex_version(codex_bin: str, env: Dict[str, str]) -> None:
             f"Could not parse version from `codex --version` output {combined[:120]!r} (need >= {min_str})."
         )
     ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    found_str = ".".join(str(x) for x in ver)
     if ver < MIN_CODEX_VERSION:
-        found_str = ".".join(str(x) for x in ver)
         raise RuntimeError(
             f"`codex` >= {min_str} is required for isolated ephemeral quota wakeup (found {found_str}); run `codex update`."
         )
+    return found_str
 
 
 def build_app_server_probe_cmd(codex_bin: str) -> List[str]:
@@ -894,11 +1058,30 @@ def extract_workspace_account_id(snap_bundle: Mapping[str, Any]) -> str:
     return ""
 
 
-def extract_account_identity_key(snap_bundle: Mapping[str, Any]) -> Optional[str]:
-    """Derive a privacy-safe workspace+user identity key; returns None if workspace ID is absent."""
+def _extract_workspace_identity_key(snap_bundle: Mapping[str, Any]) -> Optional[str]:
     aid = extract_workspace_account_id(snap_bundle)
     if not aid:
         return None
+    digest = hashlib.sha256(aid.encode("utf-8")).hexdigest()[:24]
+    return f"ws:{digest}"
+
+
+def _extract_email_identity_key(snap_bundle: Mapping[str, Any]) -> Optional[str]:
+    acct_resp = snap_bundle.get("account")
+    if isinstance(acct_resp, dict):
+        acct_obj = acct_resp.get("account")
+        if isinstance(acct_obj, dict):
+            raw_email = acct_obj.get("email")
+            if isinstance(raw_email, str) and raw_email.strip():
+                email = raw_email.strip().lower()
+                digest = hashlib.sha256(email.encode("utf-8")).hexdigest()[:24]
+                return f"email:{digest}"
+    return None
+
+
+def extract_account_identity_key(snap_bundle: Mapping[str, Any]) -> Optional[str]:
+    """Derive a privacy-safe identity key: prefer workspace `accountId` (+ email hash), fall back to hashed email."""
+    aid = extract_workspace_account_id(snap_bundle)
     email = ""
     acct_resp = snap_bundle.get("account")
     if isinstance(acct_resp, dict):
@@ -907,8 +1090,165 @@ def extract_account_identity_key(snap_bundle: Mapping[str, Any]) -> Optional[str
             raw_email = acct_obj.get("email")
             if isinstance(raw_email, str) and raw_email.strip():
                 email = raw_email.strip().lower()
-    digest = hashlib.sha256(f"{aid}\0{email}".encode("utf-8")).hexdigest()[:24]
-    return f"id:{digest}"
+    if aid:
+        digest = hashlib.sha256(f"{aid}\0{email}".encode("utf-8")).hexdigest()[:24]
+        return f"id:{digest}"
+    return _extract_email_identity_key(snap_bundle)
+
+
+def _merge_state_candidates(candidates: Sequence[Dict[str, Any]], now_epoch: float) -> Optional[Dict[str, Any]]:
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return dict(candidates[0])
+
+    def _entry_epoch(e: Mapping[str, Any]) -> float:
+        val = e.get("last_probe_epoch")
+        return float(val) if _is_finite_number(val) else -1.0
+
+    best = max(candidates, key=_entry_epoch)
+    merged = dict(best)
+    merged_epochs: List[float] = []
+    for c in candidates:
+        for ep in _recent_probe_epochs(c, now_epoch):
+            if not any(abs(ep - existing) < 1e-3 for existing in merged_epochs):
+                merged_epochs.append(ep)
+    merged_epochs.sort()
+    if merged_epochs:
+        merged["probe_epochs"] = merged_epochs[-20:]
+
+    best_ep = _entry_epoch(best)
+    best_confirmed_clear = (
+        best.get("verified_active") is True and _effective_unverified_streak(best, now_epoch) == 0
+    )
+    if best_confirmed_clear and not any(
+        c.get("verified_active") is False and abs(_entry_epoch(c) - best_ep) <= 1.0 for c in candidates
+    ):
+        merged["verified_active"] = True
+        raw_best_streak = best.get("unverified_streak")
+        if raw_best_streak is None or (
+            isinstance(raw_best_streak, int) and not isinstance(raw_best_streak, bool) and raw_best_streak >= 0
+        ):
+            merged["unverified_streak"] = 0
+    else:
+        max_streak = max(_effective_unverified_streak(c, now_epoch) for c in candidates)
+        if max_streak > 0:
+            merged["unverified_streak"] = max_streak
+        if any(c.get("verified_active") is False and abs(_entry_epoch(c) - best_ep) <= 1.0 for c in candidates):
+            merged["verified_active"] = False
+    return merged
+
+
+def _entry_is_compatible_identity(
+    account_key: Optional[str],
+    workspace_key: Optional[str],
+    email_key: Optional[str],
+    ent: Mapping[str, Any],
+) -> bool:
+    """Return True if `ent` explicitly shares an identity key, workspace, or email without conflict."""
+    ent_ak = str(ent.get("account_key") or "")
+    ent_wk = ent.get("workspace_key") if isinstance(ent.get("workspace_key"), str) and ent.get("workspace_key") else None
+    ent_ek = ent.get("email_key") if isinstance(ent.get("email_key"), str) and ent.get("email_key") else None
+    if not ent_ek and ent_ak.startswith("email:"):
+        ent_ek = ent_ak
+
+    if account_key and ent_ak == account_key:
+        return True
+    if workspace_key and ent_wk and workspace_key != ent_wk:
+        return False
+    if email_key and ent_ek and email_key != ent_ek:
+        return False
+    if account_key and account_key.startswith("id:") and ent_ak.startswith("id:"):
+        if email_key and ent_ek:
+            return False
+
+    if workspace_key and ent_wk and workspace_key == ent_wk:
+        return True
+    if email_key and ent_ek and email_key == ent_ek:
+        return True
+    return False
+
+
+def _find_related_account_entries(
+    account_key: Optional[str],
+    workspace_key: Optional[str],
+    email_key: Optional[str],
+    account_states: Mapping[str, Any],
+    pool_states: Mapping[str, Any],
+) -> List[Tuple[Optional[str], Dict[str, Any]]]:
+    """Single source of truth for state entries explicitly linked to the current identity."""
+    related: List[Tuple[Optional[str], Dict[str, Any]]] = []
+    seen_ids = set()
+
+    def _add(map_key: Optional[str], entry: Any) -> None:
+        if isinstance(entry, dict) and id(entry) not in seen_ids:
+            seen_ids.add(id(entry))
+            related.append((map_key, entry))
+
+    legacy = pool_states.get("codex")
+    if not account_key:
+        if isinstance(legacy, dict) and not legacy.get("account_key"):
+            _add(None, legacy)
+        return related
+
+    if isinstance(account_states.get(account_key), dict):
+        _add(account_key, account_states[account_key])
+    if isinstance(legacy, dict) and legacy.get("account_key") == account_key:
+        _add(None, legacy)
+
+    for k, ent in account_states.items():
+        if isinstance(ent, dict) and _entry_is_compatible_identity(account_key, workspace_key, email_key, ent):
+            _add(str(k), ent)
+    if isinstance(legacy, dict) and _entry_is_compatible_identity(account_key, workspace_key, email_key, legacy):
+        _add(None, legacy)
+
+    # Degraded workspace-only lookup (email transiently absent): link `email:` fallback entries
+    # explicitly referenced by matched same-workspace records, without guessing across unrelated users.
+    if workspace_key and not email_key:
+        inferred_eks = {
+            str(ent["email_key"])
+            for _, ent in related
+            if isinstance(ent.get("email_key"), str) and ent.get("email_key")
+        }
+        if inferred_eks:
+            for k, ent in account_states.items():
+                if not isinstance(ent, dict):
+                    continue
+                ks = str(k)
+                ent_ak = str(ent.get("account_key") or "")
+                if ks in inferred_eks or ent_ak in inferred_eks:
+                    _add(ks, ent)
+            if isinstance(legacy, dict) and str(legacy.get("account_key") or "") in inferred_eks:
+                _add(None, legacy)
+
+    return related
+
+
+def _resolve_account_states(
+    account_key: Optional[str],
+    workspace_key: Optional[str],
+    email_key: Optional[str],
+    account_states: Mapping[str, Any],
+    pool_states: Mapping[str, Any],
+    now_epoch: float,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Return `(own_state, guard_state)`:
+
+    - `own_state`: records owned directly by `account_key` (used as write base so fallback keys
+      never copy workspace-A history onto workspace-B).
+    - `guard_state`: read-only merge across explicitly linked entries from `_find_related_account_entries`.
+    """
+    related = _find_related_account_entries(account_key, workspace_key, email_key, account_states, pool_states)
+    own_list: List[Dict[str, Any]] = []
+    guard_list: List[Dict[str, Any]] = []
+    for map_k, ent in related:
+        guard_list.append(ent)
+        if account_key:
+            if map_k == account_key or ent.get("account_key") == account_key:
+                own_list.append(ent)
+        elif not ent.get("account_key"):
+            own_list.append(ent)
+    return _merge_state_candidates(own_list, now_epoch), _merge_state_candidates(guard_list, now_epoch)
 
 
 def fetch_quota_with_retries(
@@ -994,20 +1334,53 @@ def extract_weekly_window(rate_limits_payload: Dict[str, Any]) -> Dict[str, Any]
     }
 
 
+def _window_seconds_for(
+    win: Mapping[str, Any], default_seconds: float = float(WEEK_SECONDS), label: str = "window"
+) -> float:
+    win_mins = win.get("windowDurationMins")
+    if win_mins is None:
+        return default_seconds
+    if not _is_finite_number(win_mins) or float(win_mins) <= 0.0:
+        raise ValueError(f"Invalid `windowDurationMins` in {label}: {win_mins!r}")
+    return float(win_mins) * 60.0
+
+
 def _sibling_window_exhausted(snap: Dict[str, Any], weekly_slot: str, now_utc: dt.datetime) -> bool:
+    """Return True only when a sibling window clearly indicates active exhaustion; degrade gracefully on malformed fields."""
     other_key = "secondary" if weekly_slot == "primary" else "primary"
     other = snap.get(other_key)
     if not isinstance(other, dict):
         return False
     other_used = other.get("usedPercent")
-    if other_used is None or isinstance(other_used, bool) or not isinstance(other_used, (int, float)):
+    if not _is_finite_number(other_used):
         return False
-    if float(other_used) < 100.0:
+    other_used_pct = float(other_used)
+    if not (0.0 <= other_used_pct <= 100.0) or other_used_pct < 100.0:
         return False
-    other_reset_utc = epoch_to_utc(other.get("resetsAt"))
-    if other_reset_utc is not None and other_reset_utc <= now_utc:
+    other_kind, other_reset_utc, _ = classify_resets_at(other)
+    if other_kind == "timestamp" and other_reset_utc is not None and other_reset_utc <= now_utc:
         return False
     return True
+
+
+def _is_quota_exhausted_or_blocked(weekly_item: Dict[str, Any], now_utc: dt.datetime, used_pct: float) -> bool:
+    """Validate rate-limit block flags & sibling window and return True when quota is exhausted/blocked."""
+    snap = weekly_item["snapshot"]
+    slot = str(weekly_item.get("slot") or "primary")
+    ordinary_allowed = weekly_item.get("ordinary_usage_allowed")
+    if ordinary_allowed is not None and not isinstance(ordinary_allowed, bool):
+        raise ValueError(f"Invalid non-boolean `ordinaryUsageAllowed`: {ordinary_allowed!r}")
+    spend_ctrl = snap.get("spendControlReached")
+    if spend_ctrl is not None and not isinstance(spend_ctrl, bool):
+        raise ValueError(f"Invalid non-boolean `spendControlReached`: {spend_ctrl!r}")
+    sibling_exhausted = _sibling_window_exhausted(snap, slot, now_utc)
+    return bool(
+        ordinary_allowed is False
+        or spend_ctrl is True
+        or snap.get("rateLimitReachedType") is not None
+        or used_pct >= 100.0
+        or sibling_exhausted
+    )
 
 
 def _recent_probe_epochs(last_pool_state: Optional[Dict[str, Any]], now_epoch: float) -> List[float]:
@@ -1017,35 +1390,39 @@ def _recent_probe_epochs(last_pool_state: Optional[Dict[str, Any]], now_epoch: f
     kept: List[float] = []
     if isinstance(raw_list, list):
         for item in raw_list:
-            if isinstance(item, (int, float)) and not isinstance(item, bool) and math.isfinite(float(item)):
+            if _is_finite_number(item):
                 val = float(item)
                 if -CLOCK_BACKWARD_TOLERANCE_SECONDS <= (now_epoch - val) < WEEK_SECONDS:
                     kept.append(val)
-    return kept[-10:]
+    elif _is_finite_number(last_pool_state.get("last_probe_epoch")):
+        val = float(last_pool_state["last_probe_epoch"])
+        if -CLOCK_BACKWARD_TOLERANCE_SECONDS <= (now_epoch - val) < WEEK_SECONDS:
+            kept.append(val)
+    return kept[-20:]
 
 
 def _check_probe_budget_block(
-    last_pool_state: Optional[Dict[str, Any]], now_epoch: float, has_explicit_model: bool
+    last_pool_state: Optional[Dict[str, Any]], now_epoch: float
 ) -> Optional[str]:
     if not isinstance(last_pool_state, dict):
         return None
     recent_probes = _recent_probe_epochs(last_pool_state, now_epoch)
-    max_weekly_probes = 2 if has_explicit_model else MAX_PROBES_PER_WEEK
-    if len(recent_probes) >= max_weekly_probes:
+    if len(recent_probes) >= MAX_PROBES_PER_WEEK:
         return "weekly_wakeup_cap_reached"
 
-    streak = _effective_unverified_streak(last_pool_state, now_epoch)
-    max_unverified = 1 if has_explicit_model else 2
-    if streak >= max_unverified:
-        return "unverified_wakeup_cap_reached"
-
     last_epoch = last_pool_state.get("last_probe_epoch")
-    verified = last_pool_state.get("verified_active")
+    elapsed = (now_epoch - float(last_epoch)) if _is_finite_number(last_epoch) else None
+
+    streak = _effective_unverified_streak(last_pool_state, now_epoch)
+    if streak >= MAX_UNVERIFIED_STREAK:
+        if elapsed is not None and -CLOCK_BACKWARD_TOLERANCE_SECONDS <= elapsed < UNVERIFIED_EXTENDED_COOLDOWN_SECONDS:
+            return "unverified_wakeup_backoff"
+        return None
+
     if (
-        (verified is False or streak > 0)
-        and isinstance(last_epoch, (int, float))
-        and not isinstance(last_epoch, bool)
-        and -CLOCK_BACKWARD_TOLERANCE_SECONDS <= (now_epoch - float(last_epoch)) < UNVERIFIED_COOLDOWN_SECONDS
+        last_pool_state.get("verified_active") is False
+        and elapsed is not None
+        and -CLOCK_BACKWARD_TOLERANCE_SECONDS <= elapsed < UNVERIFIED_COOLDOWN_SECONDS
     ):
         return "unverified_probe_cooldown"
     return None
@@ -1054,25 +1431,24 @@ def _check_probe_budget_block(
 def _effective_unverified_streak(last_pool_state: Optional[Dict[str, Any]], now_epoch: float) -> int:
     if not isinstance(last_pool_state, dict):
         return 0
-    raw = last_pool_state.get("unverified_streak")
-    has_positive_streak = isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
-    if last_pool_state.get("verified_active") is not False and not has_positive_streak:
-        return 0
     last_epoch = last_pool_state.get("last_probe_epoch")
-    if not isinstance(last_epoch, (int, float)) or isinstance(last_epoch, bool):
+    if not _is_finite_number(last_epoch):
         return 0
     if not (-CLOCK_BACKWARD_TOLERANCE_SECONDS <= (now_epoch - float(last_epoch)) < WEEK_SECONDS):
         return 0
+    raw = last_pool_state.get("unverified_streak")
+    has_positive_streak = isinstance(raw, int) and not isinstance(raw, bool) and raw > 0
     if has_positive_streak:
         return int(raw)
-    return 1
+    if last_pool_state.get("verified_active") is False:
+        return 1
+    return 0
 
 
 def evaluate_weekly_activity(
     weekly_item: Dict[str, Any],
     now_utc: dt.datetime,
     last_pool_state: Optional[Dict[str, Any]] = None,
-    has_explicit_model: bool = False,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """Return (is_active_or_skip, reason, summary_fields).
 
@@ -1080,30 +1456,35 @@ def evaluate_weekly_activity(
     clock is already active, quota is exhausted/blocked, or a safety cooldown/cap
     applies). `False` means the weekly window is sitting at 100% unactivated.
     """
-    snap = weekly_item["snapshot"]
     win = weekly_item["window"]
     slot = str(weekly_item.get("slot") or "primary")
-    ordinary_allowed = weekly_item.get("ordinary_usage_allowed")
 
     used_raw = win.get("usedPercent")
-    if used_raw is None or isinstance(used_raw, bool) or not isinstance(used_raw, (int, float)):
-        raise ValueError("Weekly rate-limit window missing numeric `usedPercent`")
+    if not _is_finite_number(used_raw):
+        raise ValueError(f"Weekly rate-limit window missing numeric `usedPercent`: {used_raw!r}")
     used_pct = float(used_raw)
-    if not math.isfinite(used_pct):
-        raise ValueError(f"Invalid `usedPercent` in weekly window: {used_raw!r}")
+    if not (0.0 <= used_pct <= 100.0):
+        raise ValueError(f"Out-of-range `usedPercent` in weekly window: {used_raw!r}")
     remaining_pct = round(max(0.0, min(100.0, 100.0 - used_pct)), 4)
 
     win_mins = win.get("windowDurationMins")
-    window_seconds = float(win_mins) * 60.0 if is_weekly_window_duration(win_mins) else float(WEEK_SECONDS)
+    window_seconds = _window_seconds_for(win, default_seconds=float(WEEK_SECONDS), label="weekly window")
 
-    resets_raw = win.get("resetsAt")
-    reset_utc = epoch_to_utc(resets_raw)
-    resets_at_epoch = int(round(float(resets_raw))) if reset_utc is not None else None
+    reset_kind, reset_utc, resets_at_epoch = classify_resets_at(win)
+    if reset_kind == "invalid":
+        raise ValueError(f"Malformed `resetsAt` in weekly window: {win.get('resetsAt')!r}")
+
     seconds_until_reset: Optional[float] = None
     if reset_utc is not None:
         seconds_until_reset = (reset_utc - now_utc).total_seconds()
 
-    local_reset_str = fmt_iso(reset_utc.astimezone()) if reset_utc is not None else ""
+    local_reset_str = ""
+    if reset_utc is not None:
+        try:
+            local_reset_str = fmt_iso(reset_utc.astimezone())
+        except OverflowError:
+            local_reset_str = fmt_iso(reset_utc)
+
     meta: Dict[str, Any] = {
         "plan_type": weekly_item.get("plan_type"),
         "window_slot": slot,
@@ -1112,48 +1493,55 @@ def evaluate_weekly_activity(
         "remaining_pct": remaining_pct,
         "resets_at": resets_at_epoch,
         "reset_time": local_reset_str,
+        "reset_time_kind": reset_kind,
         "seconds_until_reset": round(seconds_until_reset, 1) if seconds_until_reset is not None else None,
     }
 
-    if (
-        ordinary_allowed is False
-        or snap.get("spendControlReached") is True
-        or snap.get("rateLimitReachedType") is not None
-        or used_pct >= 100.0
-        or _sibling_window_exhausted(snap, slot, now_utc)
-    ):
+    if _is_quota_exhausted_or_blocked(weekly_item, now_utc, used_pct):
         return True, "quota_exhausted_or_blocked", meta
 
     if used_pct > 0.0:
         return True, "used_above_0pct", meta
 
-    if reset_utc is None or resets_at_epoch is None:
-        return True, "missing_reset_time", meta
+    now_epoch = now_utc.timestamp()
 
-    if seconds_until_reset is not None and seconds_until_reset <= 0:
-        return True, "reset_window_rollover_pending", meta
+    if reset_kind in ("absent", "zero"):
+        budget_block = _check_probe_budget_block(last_pool_state, now_epoch)
+        if budget_block is not None:
+            return True, budget_block, meta
+        return (
+            False,
+            "unactivated_missing_reset" if reset_kind == "absent" else "unactivated_zero_reset",
+            meta,
+        )
 
-    if seconds_until_reset is not None and seconds_until_reset < (window_seconds - COUNTDOWN_GRACE_SECONDS):
+    assert reset_utc is not None and resets_at_epoch is not None and seconds_until_reset is not None
+    if seconds_until_reset <= 0.0:
+        if -seconds_until_reset <= EXPIRED_ROLLOVER_GRACE_SECONDS:
+            return True, "reset_window_rollover_pending", meta
+        budget_block = _check_probe_budget_block(last_pool_state, now_epoch)
+        if budget_block is not None:
+            return True, budget_block, meta
+        return False, "unactivated_expired_reset", meta
+
+    if seconds_until_reset < (window_seconds - COUNTDOWN_GRACE_SECONDS):
         return True, "reset_timer_counting_down", meta
 
     if isinstance(last_pool_state, dict):
-        now_epoch = now_utc.timestamp()
         last_epoch = last_pool_state.get("last_probe_epoch")
         locked_epoch = last_pool_state.get("locked_resets_at")
         verified = last_pool_state.get("verified_active")
 
         if (
             verified is True
-            and isinstance(last_epoch, (int, float))
-            and not isinstance(last_epoch, bool)
+            and _is_finite_number(last_epoch)
             and -CLOCK_BACKWARD_TOLERANCE_SECONDS <= (now_epoch - float(last_epoch)) < JUST_ACTIVATED_WINDOW_SECONDS
-            and isinstance(locked_epoch, (int, float))
-            and not isinstance(locked_epoch, bool)
-            and abs(resets_at_epoch - int(locked_epoch)) <= 30
+            and _is_finite_number(locked_epoch)
+            and abs(resets_at_epoch - int(round(float(locked_epoch)))) <= 30
         ):
             return True, "pinned_reset_time_just_activated", meta
 
-        budget_block = _check_probe_budget_block(last_pool_state, now_epoch, has_explicit_model)
+        budget_block = _check_probe_budget_block(last_pool_state, now_epoch)
         if budget_block is not None:
             return True, budget_block, meta
 
@@ -1222,7 +1610,13 @@ def run_codex_exec(
     timed_out = False
     deadline = t0 + timeout_s
 
-    with tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-exec-") as tmpdir:
+    try:
+        tmpdir_ctx = tempfile.TemporaryDirectory(prefix=f"{APP_NAME}-exec-")
+        tmpdir = tmpdir_ctx.__enter__()
+    except OSError as exc:
+        raise CodexPreSendError(f"Failed to prepare codex exec temp dir: {exc}") from exc
+
+    try:
         try:
             try:
                 proc = subprocess.Popen(
@@ -1278,6 +1672,8 @@ def run_codex_exec(
                 t_out.join(timeout=0.2)
             if t_err is not None:
                 t_err.join(timeout=0.2)
+    finally:
+        tmpdir_ctx.__exit__(None, None, None)
 
     duration_s = round(time.monotonic() - t0, 3)
     stdout = "".join(stdout_lines).strip()
@@ -1404,6 +1800,8 @@ def get_system_uptime_seconds() -> Optional[float]:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             if proc.returncode != 0:
@@ -1446,6 +1844,64 @@ def wait_for_min_uptime(min_uptime_s: int, quiet: bool = False) -> float:
     return remaining
 
 
+def _is_post_wake_verified(
+    active: bool,
+    reason: str,
+    win: Mapping[str, Any],
+    window_seconds: float,
+    sample_utc: dt.datetime,
+) -> Tuple[bool, str]:
+    """Confirm that a quota sample proves a live, valid 7-day countdown timer."""
+    if not active or reason not in CONFIRMED_ACTIVE_REASONS:
+        return False, reason
+    if reason == "reset_timer_counting_down":
+        return True, reason
+    reset_kind, reset_utc, _ = classify_resets_at(win)
+    if reset_kind == "timestamp" and in_valid_post_wake_window(reset_utc, sample_utc, window_seconds):
+        return True, reason
+    return False, "usage_without_reset_time"
+
+
+def _eval_post_wake_sample(
+    weekly_item: Dict[str, Any],
+    sample_utc: dt.datetime,
+) -> Tuple[bool, str, Dict[str, Any], str, Optional[dt.datetime], float]:
+    win = weekly_item["window"]
+    win_secs = _window_seconds_for(win, default_seconds=float(WEEK_SECONDS))
+    active, reason, meta = evaluate_weekly_activity(weekly_item, sample_utc, None)
+    verified, eff_reason = _is_post_wake_verified(active, reason, win, win_secs, sample_utc)
+    reset_kind, reset_utc, _ = classify_resets_at(win)
+    return verified, eff_reason, meta, reset_kind, reset_utc, win_secs
+
+
+def _safe_duration_seconds(raw: Any) -> Optional[float]:
+    if not _is_finite_number(raw):
+        return None
+    val = float(raw)
+    if val < 0.0:
+        return None
+    return round(val, 3)
+
+
+def _check_force_safety_block(
+    weekly_item: Dict[str, Any],
+    now_utc: dt.datetime,
+    pool_state: Optional[Dict[str, Any]],
+) -> Optional[str]:
+    """Safety guards that `--force` may never bypass (allows manual override of 2h cooldown / 24h backoff)."""
+    used_raw = weekly_item["window"].get("usedPercent")
+    if not _is_finite_number(used_raw):
+        raise ValueError(f"Weekly rate-limit window missing numeric `usedPercent`: {used_raw!r}")
+    used_pct = float(used_raw)
+    if not (0.0 <= used_pct <= 100.0):
+        raise ValueError(f"Out-of-range `usedPercent` in weekly window: {used_raw!r}")
+    if _is_quota_exhausted_or_blocked(weekly_item, now_utc, used_pct):
+        return "quota_exhausted_or_blocked"
+    if len(_recent_probe_epochs(pool_state, now_utc.timestamp())) >= MAX_PROBES_PER_WEEK:
+        return "weekly_wakeup_cap_reached"
+    return None
+
+
 def execute_run(args: argparse.Namespace) -> int:
     raw_min_uptime = getattr(args, "min_uptime", 0)
     min_uptime = 0 if raw_min_uptime is None else int(raw_min_uptime)
@@ -1484,7 +1940,7 @@ def execute_run(args: argparse.Namespace) -> int:
                 "error": f"Another {APP_NAME} instance is currently holding wakeup.lock",
             }
             if not args.quiet:
-                print(json.dumps(rec, ensure_ascii=False))
+                _safe_print_json(rec, stream=sys.stdout)
             return 0
 
         retry_delays = (
@@ -1493,7 +1949,26 @@ def execute_run(args: argparse.Namespace) -> int:
             else parse_retry_delays_arg(str(args.retry_delays or ""))
         )
         env = build_clean_env(state_dir=state_dir)
-        state = load_json_dict(state_path)
+        warnings: List[str] = []
+        try:
+            state, state_warning = _load_state_with_recovery(state_path, allow_recover=not args.dry_run)
+        except Exception as exc:
+            rec = {
+                "ts": fmt_iso(started_at),
+                "status": "error",
+                "stage": "load_state",
+                "attempts": 0,
+                "duration_ms": int((time.monotonic() - start_mono) * 1000),
+                "error": _compact_cli_error(str(exc), limit=320),
+            }
+            if not args.dry_run:
+                append_jsonl_with_rotation(log_path, rec)
+            if not args.quiet:
+                _safe_print_json(rec, stream=sys.stderr)
+            return 1
+        if state_warning:
+            warnings.append(state_warning)
+
         if not isinstance(state.get("pools"), dict):
             state["pools"] = {}
         if not isinstance(state.get("accounts"), dict):
@@ -1501,34 +1976,73 @@ def execute_run(args: argparse.Namespace) -> int:
         pool_states: Dict[str, Any] = state["pools"]
         account_states: Dict[str, Any] = state["accounts"]
 
-        def _persist_account_state(acct_k: Optional[str], entry_state: Optional[Dict[str, Any]]) -> None:
+        def _persist_account_state(
+            acct_k: Optional[str],
+            entry_state: Optional[Dict[str, Any]],
+            *,
+            clear_related_streaks: bool = False,
+        ) -> None:
+            next_pools = dict(pool_states)
+            next_accounts = dict(account_states)
             if entry_state is None:
                 if acct_k:
-                    account_states.pop(acct_k, None)
-                if not acct_k or (isinstance(pool_states.get("codex"), dict) and pool_states["codex"].get("account_key") == acct_k):
-                    pool_states.pop("codex", None)
+                    next_accounts.pop(acct_k, None)
+                if not acct_k or (
+                    isinstance(next_pools.get("codex"), dict) and next_pools["codex"].get("account_key") == acct_k
+                ):
+                    next_pools.pop("codex", None)
             else:
-                pool_states["codex"] = entry_state
+                next_pools["codex"] = entry_state
                 if acct_k:
-                    account_states[acct_k] = entry_state
-                    while len(account_states) > 16:
+                    next_accounts[acct_k] = entry_state
+                    # Only on genuine confirmed recovery/activation (never on pre-send rollback),
+                    # clear stale unverified streaks across the exact same related-entry set used for reads.
+                    if (
+                        clear_related_streaks
+                        and entry_state.get("verified_active") is True
+                        and _safe_nonneg_int(entry_state.get("unverified_streak"), default=1) == 0
+                    ):
+                        ek = entry_state.get("email_key") if isinstance(entry_state.get("email_key"), str) else None
+                        wk = entry_state.get("workspace_key") if isinstance(entry_state.get("workspace_key"), str) else None
+                        for rel_k, rel_v in _find_related_account_entries(
+                            acct_k, wk, ek, next_accounts, next_pools
+                        ):
+                            if not rel_k or rel_k == acct_k:
+                                continue
+                            if rel_v.get("verified_active") is False or _safe_nonneg_int(
+                                rel_v.get("unverified_streak"), default=1
+                            ) > 0:
+                                cleared = dict(rel_v)
+                                cleared["verified_active"] = True
+                                cleared["unverified_streak"] = 0
+                                next_accounts[rel_k] = cleared
+                    while len(next_accounts) > 16:
                         oldest_k = min(
-                            account_states.keys(),
-                            key=lambda k: float((account_states.get(k) or {}).get("last_probe_epoch") or 0.0),
+                            next_accounts.keys(),
+                            key=lambda k: (
+                                float(next_accounts[k]["last_probe_epoch"])
+                                if isinstance(next_accounts.get(k), dict)
+                                and _is_finite_number(next_accounts[k].get("last_probe_epoch"))
+                                else 0.0
+                            ),
                         )
-                        if oldest_k == acct_k and len(account_states) > 1:
-                            other_keys = [k for k in account_states.keys() if k != acct_k]
+                        if oldest_k == acct_k and len(next_accounts) > 1:
+                            other_keys = [k for k in next_accounts.keys() if k != acct_k]
                             oldest_k = other_keys[0]
-                        account_states.pop(oldest_k, None)
-            atomic_write_json(state_path, state)
+                        next_accounts.pop(oldest_k, None)
+            atomic_write_json(state_path, {**state, "pools": next_pools, "accounts": next_accounts})
+            pool_states.clear()
+            pool_states.update(next_pools)
+            account_states.clear()
+            account_states.update(next_accounts)
 
-        has_explicit_model = bool(args.model and args.model.strip())
         attempts_box: List[int] = [0]
         pools_report: Dict[str, Any] = {}
+        codex_version: Optional[str] = None
         try:
             codex_bin = resolve_codex_bin(args.codex_bin, env)
             ensure_bin_dir_in_path(env, codex_bin)
-            ensure_min_codex_version(codex_bin, env)
+            codex_version = ensure_min_codex_version(codex_bin, env)
             snap_bundle, attempts = fetch_quota_with_retries(
                 codex_bin,
                 env=env,
@@ -1541,36 +2055,35 @@ def execute_run(args: argparse.Namespace) -> int:
                 "ts": fmt_iso(started_at),
                 "status": "error",
                 "stage": "check_quota",
+                "codex_version": codex_version,
                 "attempts": attempts_box[0],
                 "duration_ms": int((time.monotonic() - start_mono) * 1000),
                 "error": _compact_cli_error(str(exc), limit=320),
             }
+            if warnings:
+                rec["warning"] = "; ".join(warnings)
             if not args.dry_run:
                 append_jsonl_with_rotation(log_path, rec)
             if not args.quiet:
-                print(json.dumps(rec, ensure_ascii=False), file=sys.stderr)
+                _safe_print_json(rec, stream=sys.stderr)
             return 1
 
         check_utc = dt.datetime.now(dt.timezone.utc)
         pool = "codex"
         account_key = extract_account_identity_key(snap_bundle)
-        if account_key:
-            raw_prev = account_states.get(account_key)
-            if not isinstance(raw_prev, dict):
-                legacy = pool_states.get(pool)
-                raw_prev = legacy if isinstance(legacy, dict) and legacy.get("account_key") == account_key else None
-        else:
-            legacy = pool_states.get(pool)
-            raw_prev = legacy if isinstance(legacy, dict) and not legacy.get("account_key") else None
-        prev_pool_state: Optional[Dict[str, Any]] = dict(raw_prev) if isinstance(raw_prev, dict) else None
+        workspace_key = _extract_workspace_identity_key(snap_bundle)
+        email_key = _extract_email_identity_key(snap_bundle)
+        if account_key and account_key.startswith("email:"):
+            warnings.append("Workspace accountId absent; falling back to hashed email identity key")
+        own_pstate, guard_pstate = _resolve_account_states(
+            account_key, workspace_key, email_key, account_states, pool_states, check_utc.timestamp()
+        )
 
         probe_errors: List[str] = []
         should_wake = False
 
         try:
-            active, reason, meta = evaluate_weekly_activity(
-                weekly_item, check_utc, prev_pool_state, has_explicit_model=has_explicit_model
-            )
+            active, reason, meta = evaluate_weekly_activity(weekly_item, check_utc, guard_pstate)
             entry: Dict[str, Any] = {
                 "limit_id": weekly_item["limit_id"],
                 "active_before": active,
@@ -1578,40 +2091,75 @@ def execute_run(args: argparse.Namespace) -> int:
                 **meta,
                 "action": "none",
             }
-            if (
-                not args.dry_run
-                and reason in CONFIRMED_ACTIVE_REASONS
-                and isinstance(prev_pool_state, dict)
-                and (
-                    prev_pool_state.get("verified_active") is False
-                    or int(prev_pool_state.get("unverified_streak") or 0) > 0
-                )
-            ):
-                prev_pool_state["verified_active"] = True
-                prev_pool_state["unverified_streak"] = 0
-                if account_key:
-                    prev_pool_state["account_key"] = account_key
-                _persist_account_state(account_key, prev_pool_state)
+            win_secs = _window_seconds_for(weekly_item["window"], default_seconds=float(WEEK_SECONDS))
+            verified_recovery, _ = _is_post_wake_verified(
+                active, reason, weekly_item["window"], win_secs, check_utc
+            )
+            if isinstance(guard_pstate, dict) and verified_recovery:
+                def _is_nonzero_or_dirty(entry_obj: Any) -> bool:
+                    if not isinstance(entry_obj, dict):
+                        return False
+                    rs = entry_obj.get("unverified_streak")
+                    return rs is not None and (not isinstance(rs, int) or isinstance(rs, bool) or rs != 0)
 
-            if args.force and reason in FORCE_OVERRIDABLE_REASONS:
-                budget_block = _check_probe_budget_block(
-                    prev_pool_state, check_utc.timestamp(), has_explicit_model
-                )
-                if budget_block is not None:
+                if (
+                    guard_pstate.get("verified_active") is False
+                    or _is_nonzero_or_dirty(guard_pstate)
+                    or (isinstance(own_pstate, dict) and (own_pstate.get("verified_active") is False or _is_nonzero_or_dirty(own_pstate)))
+                ):
+                    guard_pstate["verified_active"] = True
+                    guard_pstate["unverified_streak"] = 0
+                    recovered_own = dict(own_pstate) if isinstance(own_pstate, dict) else {}
+                    recovered_own["verified_active"] = True
+                    recovered_own["unverified_streak"] = 0
+                    if recovered_own.get("last_probe_epoch") is None:
+                        # A brand-new read-only recovery record has sent 0 probes of its own; never
+                        # let a borrowed `last_probe_epoch` be counted as a legacy probe later.
+                        if not isinstance(recovered_own.get("probe_epochs"), list):
+                            recovered_own["probe_epochs"] = []
+                        if guard_pstate.get("last_probe_epoch") is not None:
+                            recovered_own["last_probe_epoch"] = guard_pstate["last_probe_epoch"]
+                    if meta.get("resets_at") is not None:
+                        recovered_own["locked_resets_at"] = meta["resets_at"]
+                        recovered_own["locked_reset_time"] = meta["reset_time"]
+                    if account_key:
+                        recovered_own["account_key"] = account_key
+                    if workspace_key:
+                        recovered_own["workspace_key"] = workspace_key
+                    if email_key:
+                        recovered_own["email_key"] = email_key
+                    own_pstate = recovered_own
+                    if not args.dry_run:
+                        try:
+                            _persist_account_state(account_key, recovered_own, clear_related_streaks=True)
+                        except Exception as exc:
+                            probe_errors.append(f"failed to persist recovered pool state: {exc}")
+
+            if account_key is None:
+                active = True
+                reason = "missing_account_identity"
+                err_id = "missing account identity (no workspace accountId or login email)"
+                entry["active_before"] = True
+                entry["reason"] = reason
+                entry["action"] = "error"
+                entry["error"] = err_id
+                probe_errors.append(f"{pool}: {err_id}")
+            elif args.force and (not active or reason in FORCE_OVERRIDABLE_REASONS):
+                force_block = _check_force_safety_block(weekly_item, check_utc, guard_pstate)
+                if force_block is not None:
                     active = True
-                    reason = budget_block
+                    reason = force_block
                     entry["active_before"] = True
-                    entry["reason"] = budget_block
+                    entry["reason"] = force_block
                 else:
                     active = False
                     reason = "forced"
                     entry["active_before"] = False
                     entry["reason"] = "forced"
-            if not active and account_key is None:
-                active = True
-                reason = "missing_account_identity"
-                entry["active_before"] = True
-                entry["reason"] = reason
+            if reason in CAP_ERROR_REASONS:
+                probe_errors.append(
+                    f"{pool}: {reason} (wakeup paused by safety guardrail; inspect state.json/logs)"
+                )
             pools_report[pool] = entry
             should_wake = not active
         except Exception as exc:
@@ -1626,53 +2174,98 @@ def execute_run(args: argparse.Namespace) -> int:
             snap_bundle["config_layers"] if isinstance(snap_bundle.get("config_layers"), list) else None
         )
 
-        # Confirm genuine forward drift across two ~2.2s intervals (`t1 < t2 < t3`) on the SAME
-        # account identity before sending a wakeup turn.
-        if should_wake and not args.force:
+        # For near-7d `unactivated_100pct`, re-check free quota once (~2.5s later) on the SAME
+        # account identity to confirm forward drift > 1s. Absent/zero/expired modes proceed directly.
+        if should_wake and not args.force and pools_report[pool].get("reason") == "unactivated_100pct":
             try:
                 t_prev = pools_report[pool].get("resets_at")
-                for _ in range(2):
-                    time.sleep(2.2)
-                    drift_bundle, extra_att = fetch_quota_with_retries(
-                        codex_bin,
-                        env=env,
-                        retry_delays=[],
+                time.sleep(2.5)
+                drift_bundle, extra_att = fetch_quota_with_retries(
+                    codex_bin,
+                    env=env,
+                    retry_delays=[2.0],
+                )
+                attempts += extra_att
+                drift_key = extract_account_identity_key(drift_bundle)
+                if drift_key is None:
+                    err_id = "missing account identity during pre-wakeup check (no workspace accountId or login email)"
+                    pools_report[pool].update(
+                        {
+                            "active_before": True,
+                            "reason": "missing_account_identity",
+                            "action": "error",
+                            "error": err_id,
+                        }
                     )
-                    attempts += extra_att
-                    if extract_account_identity_key(drift_bundle) != account_key:
-                        pools_report[pool].update(
-                            {
-                                "active_before": True,
-                                "reason": "account_changed_during_check",
-                            }
-                        )
-                        should_wake = False
-                        break
+                    probe_errors.append(f"{pool}: {err_id}")
+                    should_wake = False
+                elif drift_key != account_key:
+                    pools_report[pool].update(
+                        {
+                            "active_before": True,
+                            "reason": "account_changed_during_check",
+                        }
+                    )
+                    should_wake = False
+                else:
+                    active_workspace_id = extract_workspace_account_id(drift_bundle) or active_workspace_id
                     if isinstance(drift_bundle.get("config"), dict):
                         parsed_config = drift_bundle["config"]
                         if isinstance(drift_bundle.get("config_layers"), list):
                             parsed_layers = drift_bundle["config_layers"]
                     w_next = extract_weekly_window(drift_bundle["rate_limits"])
                     drift_utc = dt.datetime.now(dt.timezone.utc)
-                    act_n, rsn_n, meta_n = evaluate_weekly_activity(
-                        w_next, drift_utc, prev_pool_state, has_explicit_model=has_explicit_model
-                    )
-                    t_curr = meta_n.get("resets_at")
-                    if act_n or (isinstance(t_prev, int) and isinstance(t_curr, int) and t_curr <= t_prev):
+                    act_n, rsn_n, meta_n = evaluate_weekly_activity(w_next, drift_utc, guard_pstate)
+                    if act_n:
                         pools_report[pool].update(
                             {
                                 "active_before": True,
-                                "reason": rsn_n if act_n else "reset_time_already_locked",
+                                "reason": rsn_n,
+                                **meta_n,
+                            }
+                        )
+                        if rsn_n in CAP_ERROR_REASONS:
+                            probe_errors.append(
+                                f"{pool}: {rsn_n} (wakeup paused by safety guardrail; inspect state.json/logs)"
+                            )
+                        should_wake = False
+                    elif rsn_n != "unactivated_100pct":
+                        pools_report[pool].update(
+                            {
+                                "active_before": True,
+                                "reason": "reset_time_mode_changed",
                                 **meta_n,
                             }
                         )
                         should_wake = False
-                        break
-                    weekly_item = w_next
-                    pools_report[pool].update(meta_n)
-                    t_prev = t_curr
+                    else:
+                        t_curr = meta_n.get("resets_at")
+                        if not isinstance(t_prev, int) or not isinstance(t_curr, int):
+                            raise ValueError("missing valid integer `resets_at` during pre-wakeup drift check")
+                        delta_s = float(t_curr - t_prev)
+                        if delta_s < -DRIFT_MIN_ADVANCE_SECONDS:
+                            pools_report[pool].update(
+                                {
+                                    "active_before": True,
+                                    "reason": "reset_time_mode_changed",
+                                    **meta_n,
+                                }
+                            )
+                            should_wake = False
+                        elif delta_s <= DRIFT_MIN_ADVANCE_SECONDS:
+                            pools_report[pool].update(
+                                {
+                                    "active_before": True,
+                                    "reason": "reset_time_already_locked",
+                                    **meta_n,
+                                }
+                            )
+                            should_wake = False
+                        else:
+                            weekly_item = w_next
+                            pools_report[pool].update(meta_n)
             except Exception as exc:
-                probe_errors.append(f"pre-wakeup drift confirmation failed: {exc}")
+                probe_errors.append(f"pre-wakeup confirmation failed: {exc}")
                 should_wake = False
 
         if (
@@ -1693,15 +2286,18 @@ def execute_run(args: argparse.Namespace) -> int:
             rec = {
                 "ts": fmt_iso(started_at),
                 "status": "dry_run" if args.dry_run else "ok",
+                "codex_version": codex_version,
                 "attempts": attempts,
                 "duration_ms": int((time.monotonic() - start_mono) * 1000),
                 "pools": pools_report,
                 "error": None,
             }
+            if warnings:
+                rec["warning"] = "; ".join(warnings)
             if not args.dry_run:
                 append_jsonl_with_rotation(log_path, rec)
             if not args.quiet:
-                print(json.dumps(rec, ensure_ascii=False))
+                _safe_print_json(rec, stream=sys.stdout)
             return 0
 
         may_have_sent_probe = False
@@ -1709,7 +2305,7 @@ def execute_run(args: argparse.Namespace) -> int:
 
         if should_wake:
             entry = pools_report[pool]
-            prev_streak = _effective_unverified_streak(prev_pool_state, time.time())
+            prev_streak = _effective_unverified_streak(guard_pstate, time.time())
             auth_overrides: List[str] = []
             model_id = args.model.strip() if (args.model and args.model.strip()) else None
             effort = args.effort.strip().lower() if (args.effort and args.effort.strip()) else "low"
@@ -1734,14 +2330,18 @@ def execute_run(args: argparse.Namespace) -> int:
                     effective_label = model_id or "(codex-default)"
                     now_probe_epoch = time.time()
                     next_streak = prev_streak + 1
-                    next_probe_epochs = _recent_probe_epochs(prev_pool_state, now_probe_epoch) + [now_probe_epoch]
+                    # Record ONLY this identity key's own probe epochs so fallback keys never copy
+                    # workspace-A's history into workspace-B.
+                    next_probe_epochs = _recent_probe_epochs(own_pstate, now_probe_epoch) + [now_probe_epoch]
                     # Persist pending unverified cooldown, streak & rolling 7-day counter BEFORE
                     # spawning `codex exec` so timeouts, drops, or signals cannot loop every 30m.
                     pending_state = {
                         "account_key": account_key,
+                        "workspace_key": workspace_key,
+                        "email_key": email_key,
                         "last_probe_epoch": now_probe_epoch,
                         "last_probe_ts": fmt_iso(now_local()),
-                        "probe_epochs": next_probe_epochs,
+                        "probe_epochs": next_probe_epochs[-20:],
                         "model": effective_label,
                         "model_source": model_source,
                         "verified_active": False,
@@ -1750,139 +2350,189 @@ def execute_run(args: argparse.Namespace) -> int:
                         "locked_reset_time": None,
                         "used_pct_after": None,
                     }
-                    _persist_account_state(account_key, pending_state)
-                    may_have_sent_probe = True
-
                     try:
-                        probe_res, wake_mode = send_wakeup_request(
-                            codex_bin,
-                            model_id=model_id,
-                            effort=effort,
-                            env=env,
-                            auth_overrides=auth_overrides,
-                        )
-                        probe_info: Dict[str, Any] = {
-                            "ok": True,
-                            "mode": wake_mode,
-                            "model": effective_label,
-                            "effort": effort,
-                            "model_source": model_source,
-                            "thread_id": probe_res.get("thread_id"),
-                            "duration_s": round(float(probe_res.get("duration_seconds") or 0.0), 3),
-                            "total_tokens": probe_res.get("total_tokens"),
-                            "response": str(probe_res.get("response") or "").strip()[:80],
-                        }
-                        entry["action"] = "probed"
-                        entry["probe"] = probe_info
-                        sent_probe_cleanly = True
-                    except CodexPreSendError as exc:
-                        may_have_sent_probe = False
-                        _persist_account_state(account_key, prev_pool_state)
-                        probe_errors.append(f"{pool} ({effective_label}): {exc}")
-                        entry["action"] = "probe_failed"
-                        entry["probe"] = {
-                            "ok": False,
-                            "model": effective_label,
-                            "effort": effort,
-                            "model_source": model_source,
-                            "error": str(exc),
-                        }
+                        _persist_account_state(account_key, pending_state)
                     except Exception as exc:
-                        err_msg = f"{pool} ({effective_label}): wakeup failed: {exc}"
-                        probe_errors.append(err_msg)
-                        entry["action"] = "probe_failed"
-                        entry["probe"] = {
-                            "ok": False,
-                            "model": effective_label,
-                            "effort": effort,
-                            "model_source": model_source,
-                            "error": str(exc),
-                        }
+                        probe_errors.append(f"{pool} ({effective_label}): failed to persist pre-wakeup cooldown state: {exc}")
+                        entry["action"] = "error"
+                        entry["error"] = str(exc)
+                    else:
+                        may_have_sent_probe = True
+                        try:
+                            probe_res, wake_mode = send_wakeup_request(
+                                codex_bin,
+                                model_id=model_id,
+                                effort=effort,
+                                env=env,
+                                auth_overrides=auth_overrides,
+                            )
+                            probe_info: Dict[str, Any] = {
+                                "ok": True,
+                                "mode": wake_mode,
+                                "model": effective_label,
+                                "effort": effort,
+                                "model_source": model_source,
+                                "thread_id": probe_res.get("thread_id"),
+                                "duration_s": _safe_duration_seconds(probe_res.get("duration_seconds")),
+                                "total_tokens": probe_res.get("total_tokens"),
+                                "response": str(probe_res.get("response") or "").strip()[:80],
+                            }
+                            entry["action"] = "probed"
+                            entry["probe"] = probe_info
+                            sent_probe_cleanly = True
+                        except CodexPreSendError as exc:
+                            may_have_sent_probe = False
+                            try:
+                                _persist_account_state(account_key, own_pstate)
+                            except Exception as rb_exc:
+                                probe_errors.append(f"{pool}: failed to roll back pre-wakeup state: {rb_exc}")
+                            probe_errors.append(f"{pool} ({effective_label}): {exc}")
+                            entry["action"] = "probe_failed"
+                            entry["probe"] = {
+                                "ok": False,
+                                "model": effective_label,
+                                "effort": effort,
+                                "model_source": model_source,
+                                "error": str(exc),
+                            }
+                        except Exception as exc:
+                            err_msg = f"{pool} ({effective_label}): wakeup failed: {exc}"
+                            probe_errors.append(err_msg)
+                            entry["action"] = "probe_failed"
+                            entry["probe"] = {
+                                "ok": False,
+                                "model": effective_label,
+                                "effort": effort,
+                                "model_source": model_source,
+                                "error": str(exc),
+                            }
 
-        # Re-check `account/rateLimits/read` whenever a wakeup request may have reached the server.
+        # Re-check `account/rateLimits/read` in a bounded loop (up to 3 rounds) whenever a wakeup
+        # request may have reached the server.
         if may_have_sent_probe and not args.dry_run:
-            time.sleep(1.0)
-            recheck_epoch = time.time()
+            fallback_recheck_epoch = time.time()
             try:
-                after_bundle, _ = fetch_quota_with_retries(codex_bin, env=env, retry_delays=[3.0])
-                if extract_account_identity_key(after_bundle) != account_key:
-                    entry = pools_report[pool]
+                round_configs = (
+                    (1.0, [3.0]),
+                    (2.5, [2.0]),
+                    (2.5, [2.0]),
+                )
+                account_changed_recheck = False
+                verified_after = False
+                reason_after = "unknown"
+                meta_after: Dict[str, Any] = {}
+                prev_kind: Optional[str] = None
+                prev_dt: Optional[dt.datetime] = None
+                prev_utc: Optional[dt.datetime] = None
+                prev_win_secs = float(WEEK_SECONDS)
+                final_kind = "absent"
+                final_dt: Optional[dt.datetime] = None
+                final_utc = dt.datetime.now(dt.timezone.utc)
+                final_win_secs = float(WEEK_SECONDS)
+
+                for round_idx, (delay_s, r_delays) in enumerate(round_configs):
+                    time.sleep(delay_s)
+                    bundle, _ = fetch_quota_with_retries(codex_bin, env=env, retry_delays=r_delays)
+                    if extract_account_identity_key(bundle) != account_key:
+                        account_changed_recheck = True
+                        break
+                    cur_w = extract_weekly_window(bundle["rate_limits"])
+                    cur_utc = dt.datetime.now(dt.timezone.utc)
+                    cur_ver, cur_rsn, cur_meta, cur_kind, cur_dt, cur_win_secs = _eval_post_wake_sample(cur_w, cur_utc)
+
+                    continue_next_round = False
+                    if not cur_ver:
+                        cur_valid_future = cur_kind == "timestamp" and in_valid_post_wake_window(
+                            cur_dt, cur_utc, cur_win_secs
+                        )
+                        prev_valid_future = (
+                            prev_utc is not None
+                            and prev_kind == "timestamp"
+                            and prev_dt is not None
+                            and in_valid_post_wake_window(prev_dt, prev_utc, prev_win_secs)
+                        )
+                        if cur_rsn == "unactivated_100pct" and cur_valid_future and prev_valid_future:
+                            assert cur_dt is not None and prev_dt is not None
+                            if abs((cur_dt - prev_dt).total_seconds()) <= 1.0:
+                                cur_ver = True
+                                cur_rsn = "reset_time_locked"
+                        elif round_idx == 0:
+                            continue_next_round = True
+                        elif round_idx == 1:
+                            if cur_kind in ("absent", "zero") or (
+                                cur_kind == "timestamp" and cur_dt is not None and cur_dt <= cur_utc
+                            ):
+                                continue_next_round = True
+                            elif cur_rsn == "unactivated_100pct" and cur_valid_future and not prev_valid_future:
+                                continue_next_round = True
+
+                    verified_after, reason_after, meta_after = cur_ver, cur_rsn, cur_meta
+                    final_kind, final_dt, final_utc, final_win_secs = cur_kind, cur_dt, cur_utc, cur_win_secs
+                    prev_kind, prev_dt, prev_utc, prev_win_secs = cur_kind, cur_dt, cur_utc, cur_win_secs
+                    if verified_after or not continue_next_round:
+                        break
+
+                entry = pools_report[pool]
+                if account_changed_recheck:
                     entry["verified_active_after"] = False
                     entry["reason_after"] = "account_changed_during_recheck"
-                    probe_errors.append(f"{pool}: active Codex account changed before post-wakeup recheck completed")
+                    probe_errors.append(
+                        f"{pool}: active Codex account changed before post-wakeup recheck completed"
+                    )
                 else:
-                    after_w = extract_weekly_window(after_bundle["rate_limits"])
-                    after_utc = dt.datetime.now(dt.timezone.utc)
-                    _, reason_after, meta_after = evaluate_weekly_activity(after_w, after_utc, None)
-                    verified_after = reason_after in CONFIRMED_ACTIVE_REASONS
-                    account_changed_sec = False
+                    confirmed_after = verified_after and reason_after in CONFIRMED_ACTIVE_REASONS
+                    has_valid_locked_ts = (
+                        verified_after
+                        and final_kind == "timestamp"
+                        and in_valid_post_wake_window(final_dt, final_utc, final_win_secs)
+                    )
+                    entry["verified_active_after"] = verified_after
+                    entry["reason_after"] = reason_after
+                    entry["used_pct_after"] = meta_after["used_pct"]
+                    entry["remaining_pct_after"] = meta_after["remaining_pct"]
+                    entry["resets_at_after"] = meta_after["resets_at"]
+                    entry["reset_time_after"] = meta_after["reset_time"]
+                    entry["reset_time_kind_after"] = meta_after.get("reset_time_kind")
 
-                    if not verified_after and reason_after == "unactivated_100pct":
-                        time.sleep(2.5)
-                        sec_bundle, _ = fetch_quota_with_retries(codex_bin, env=env, retry_delays=[2.0])
-                        if extract_account_identity_key(sec_bundle) != account_key:
-                            account_changed_sec = True
-                        else:
-                            sec_w = extract_weekly_window(sec_bundle["rate_limits"])
-                            sec_utc = dt.datetime.now(dt.timezone.utc)
-                            _, reason2, meta2 = evaluate_weekly_activity(sec_w, sec_utc, None)
-                            verified2 = reason2 in CONFIRMED_ACTIVE_REASONS
-                            t1 = meta_after.get("resets_at")
-                            t2 = meta2.get("resets_at")
-                            if (
-                                not verified2
-                                and reason2 == "unactivated_100pct"
-                                and isinstance(t1, int)
-                                and isinstance(t2, int)
-                                and int(sec_utc.timestamp()) < t2
-                                and abs(t2 - t1) <= 1
-                            ):
-                                verified2 = True
-                                reason2 = "reset_time_locked"
-                            verified_after, reason_after, meta_after = verified2, reason2, meta2
+                    cur_saved = (account_states.get(account_key) if account_key else pool_states.get(pool)) or {}
+                    used_src = entry["probe"]["model_source"]
+                    saved_probe_epoch = (
+                        float(cur_saved["last_probe_epoch"])
+                        if _is_finite_number(cur_saved.get("last_probe_epoch"))
+                        and float(cur_saved["last_probe_epoch"]) > 0.0
+                        else fallback_recheck_epoch
+                    )
+                    saved_probe_ts = (
+                        cur_saved["last_probe_ts"]
+                        if isinstance(cur_saved.get("last_probe_ts"), str) and cur_saved["last_probe_ts"]
+                        else fmt_iso(now_local())
+                    )
 
-                    entry = pools_report[pool]
-                    if account_changed_sec:
-                        entry["verified_active_after"] = False
-                        entry["reason_after"] = "account_changed_during_recheck"
+                    # Preserve `unverified_streak` on 2-sample `reset_time_locked` until a later
+                    # check confirms real usage/countdown, while `verified_active=True` prevents
+                    # spurious 2h cooldown warnings in `status`.
+                    updated_state = {
+                        "account_key": account_key,
+                        "workspace_key": workspace_key,
+                        "email_key": email_key,
+                        "last_probe_epoch": saved_probe_epoch,
+                        "last_probe_ts": saved_probe_ts,
+                        "probe_epochs": _recent_probe_epochs(cur_saved, saved_probe_epoch) or [saved_probe_epoch],
+                        "model": entry["probe"]["model"],
+                        "model_source": used_src,
+                        "verified_active": verified_after,
+                        "unverified_streak": (
+                            0 if confirmed_after else (_safe_nonneg_int(cur_saved.get("unverified_streak"), default=1) or 1)
+                        ),
+                        "locked_resets_at": meta_after["resets_at"] if has_valid_locked_ts else None,
+                        "locked_reset_time": meta_after["reset_time"] if has_valid_locked_ts else None,
+                        "used_pct_after": meta_after["used_pct"],
+                    }
+                    _persist_account_state(account_key, updated_state, clear_related_streaks=confirmed_after)
+                    if sent_probe_cleanly and not verified_after:
                         probe_errors.append(
-                            f"{pool}: active Codex account changed before post-wakeup recheck completed"
+                            f"{pool}: wakeup request sent ({entry['probe']['model']}) but 7-day timer did not lock (reason={reason_after})"
                         )
-                    else:
-                        confirmed_after = reason_after in CONFIRMED_ACTIVE_REASONS
-                        entry["verified_active_after"] = verified_after
-                        entry["reason_after"] = reason_after
-                        entry["used_pct_after"] = meta_after["used_pct"]
-                        entry["remaining_pct_after"] = meta_after["remaining_pct"]
-                        entry["resets_at_after"] = meta_after["resets_at"]
-                        entry["reset_time_after"] = meta_after["reset_time"]
-
-                        cur_saved = (account_states.get(account_key) if account_key else pool_states.get(pool)) or {}
-                        used_src = entry["probe"]["model_source"]
-
-                        # Preserve `unverified_streak` on 2-sample `reset_time_locked` until a later
-                        # check independently observes `CONFIRMED_ACTIVE_REASONS` (`used_above_0pct`
-                        # or `reset_timer_counting_down`), preventing false-lock resend loops.
-                        updated_state = {
-                            "account_key": account_key,
-                            "last_probe_epoch": recheck_epoch,
-                            "last_probe_ts": fmt_iso(now_local()),
-                            "probe_epochs": _recent_probe_epochs(cur_saved, recheck_epoch),
-                            "model": entry["probe"]["model"],
-                            "model_source": used_src,
-                            "verified_active": verified_after,
-                            "unverified_streak": (
-                                0 if confirmed_after else int(cur_saved.get("unverified_streak") or 1)
-                            ),
-                            "locked_resets_at": meta_after["resets_at"] if verified_after else None,
-                            "locked_reset_time": meta_after["reset_time"] if verified_after else None,
-                            "used_pct_after": meta_after["used_pct"],
-                        }
-                        _persist_account_state(account_key, updated_state)
-                        if sent_probe_cleanly and not verified_after:
-                            probe_errors.append(
-                                f"{pool}: wakeup request sent ({entry['probe']['model']}) but 7-day timer did not lock (reason={reason_after})"
-                            )
             except Exception as exc:
                 probe_errors.append(f"post-wakeup rate-limit recheck failed: {exc}")
 
@@ -1898,16 +2548,19 @@ def execute_run(args: argparse.Namespace) -> int:
         rec = {
             "ts": fmt_iso(started_at),
             "status": overall_status,
+            "codex_version": codex_version,
             "attempts": attempts,
             "duration_ms": int((time.monotonic() - start_mono) * 1000),
             "pools": pools_report,
             "error": "; ".join(probe_errors) if probe_errors else None,
         }
+        if warnings:
+            rec["warning"] = "; ".join(warnings)
         if not args.dry_run:
             append_jsonl_with_rotation(log_path, rec)
         if not args.quiet:
             stream = sys.stderr if overall_status in ("error", "partial_error") else sys.stdout
-            print(json.dumps(rec, ensure_ascii=False), file=stream)
+            _safe_print_json(rec, stream=stream)
         return 1 if overall_status in ("error", "partial_error") else 0
     finally:
         if prev_sigterm is not None:
@@ -2077,7 +2730,7 @@ def build_systemd_units(
         "Description=Codex weekly quota reset detector and wakeup tool\n\n"
         "[Service]\n"
         "Type=oneshot\n"
-        "TimeoutStartSec=1320\n"
+        "TimeoutStartSec=1500\n"
         "Nice=19\n"
         f"{env_block}\n"
         f"ExecStart={exe} run --quiet --min-uptime {DEFAULT_SCHEDULED_MIN_UPTIME_SECONDS}{extra}\n"
@@ -2119,6 +2772,8 @@ def linux_linger_status() -> str:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
             if proc.returncode == 0:
@@ -2145,6 +2800,8 @@ def _run_scheduler_cmd(cmd: Sequence[str], timeout_s: float = 15.0) -> subproces
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
@@ -2694,9 +3351,30 @@ def format_record_line(rec: Dict[str, Any]) -> str:
     if isinstance(pools, dict):
         info = pools.get("codex")
         if isinstance(info, dict):
-            pct = info.get("remaining_pct_after", info.get("remaining_pct", "?"))
-            rst = info.get("reset_time_after", info.get("reset_time", "?"))
+            has_after = "reset_time_after" in info or "reason_after" in info
+            pct = info.get("remaining_pct_after") if has_after else info.get("remaining_pct", "?")
+            if pct is None:
+                pct = info.get("remaining_pct", "?")
+            raw_rst = info.get("reset_time_after") if has_after else info.get("reset_time")
+            eff_reason = info.get("reason_after") if has_after else info.get("reason")
+            if not raw_rst:
+                if eff_reason == "unactivated_missing_reset":
+                    rst = "unactivated(absent)"
+                elif eff_reason == "unactivated_zero_reset":
+                    rst = "unactivated"
+                else:
+                    rst = "-"
+            else:
+                rst = str(raw_rst)
             act = info.get("action", "none")
+            reason_tag = ""
+            if (
+                eff_reason
+                and eff_reason not in QUIET_STATUS_REASONS
+                and eff_reason not in NO_RESET_UNACTIVATED_REASONS
+                and eff_reason not in ("unactivated_100pct", "forced", "reset_time_locked")
+            ):
+                reason_tag = f"[{eff_reason}]"
             if act == "probed":
                 probe_meta = info.get("probe") or {}
                 model = probe_meta.get("model", "?")
@@ -2704,13 +3382,16 @@ def format_record_line(rec: Dict[str, Any]) -> str:
                 ver = info.get("verified_active_after")
                 mode_tag = f",{mode}" if mode != "ephemeral_exec" else ""
                 label = "ACTIVATED" if ver is True else "WAKE_SENT"
-                parts.append(f"codex:{label}({model}{mode_tag},verified={ver})->{pct}%@{rst}")
+                parts.append(f"codex:{label}({model}{mode_tag},verified={ver})->{pct}%@{rst}{reason_tag}")
             elif act != "none":
-                parts.append(f"codex:{act}({pct}%@{rst})")
+                parts.append(f"codex:{act}({pct}%@{rst}){reason_tag}")
             else:
-                parts.append(f"codex:{pct}%@{rst}")
+                parts.append(f"codex:{pct}%@{rst}{reason_tag}")
+    warn = rec.get("warning")
     err = rec.get("error")
     summary = " | ".join(parts) if parts else ""
+    if warn:
+        summary = f"{summary} | warn={warn}" if summary else f"warn={warn}"
     if err:
         summary = f"{summary} | err={err}" if summary else f"err={err}"
     return f"{ts}  [{status}] ({dur}ms)  {summary}".rstrip()
@@ -2721,8 +3402,8 @@ def execute_status(args: argparse.Namespace) -> int:
     log_path = state_dir / "wakeup.jsonl"
     sys_name = platform.system()
 
-    print(f"State dir: {state_dir}")
-    print(f"Log file:  {log_path}")
+    _safe_print(f"State dir: {state_dir}")
+    _safe_print(f"Log file:  {log_path}")
 
     if sys_name == "Darwin":
         plist_path = launchd_plist_path()
@@ -2792,25 +3473,55 @@ def execute_status(args: argparse.Namespace) -> int:
 
     saved_proxy = load_saved_proxy_env(state_dir)
     if saved_proxy:
-        print(f"Proxy env: {format_proxy_summary(saved_proxy)} (saved)")
+        _safe_print(f"Proxy env: {format_proxy_summary(saved_proxy)} (saved)")
+
+    state_path = state_dir / "state.json"
+    try:
+        persisted_state = load_state_file(state_path)
+    except Exception as exc:
+        _safe_print(f"State warning: {exc}")
+        persisted_state = {}
+    corrupt_backup = state_path.with_name(state_path.name + ".corrupt")
+    try:
+        if corrupt_backup.exists() and (time.time() - corrupt_backup.stat().st_mtime) < CORRUPT_BACKUP_GUARD_SECONDS:
+            _safe_print(f"State warning: recent corrupted state backup present ({corrupt_backup.name})")
+    except OSError:
+        pass
+    p_states = persisted_state.get("pools")
+    a_states = persisted_state.get("accounts")
+    if isinstance(p_states, dict):
+        ps = p_states.get("codex")
+        if isinstance(ps, dict):
+            now_ep = time.time()
+            ak = ps.get("account_key") if isinstance(ps.get("account_key"), str) else None
+            wk = ps.get("workspace_key") if isinstance(ps.get("workspace_key"), str) else None
+            ek = ps.get("email_key") if isinstance(ps.get("email_key"), str) else None
+            if not ek and ak and ak.startswith("email:"):
+                ek = ak
+            _, guard_ps = _resolve_account_states(
+                ak, wk, ek, a_states if isinstance(a_states, dict) else {}, p_states, now_ep
+            )
+            block = _check_probe_budget_block(guard_ps or ps, now_ep)
+            if block:
+                _safe_print(f"Pool guards: codex:{block}")
 
     records = read_all_log_records(state_dir)
     if not records:
-        print("Logs: no runs recorded yet.")
+        _safe_print("Logs: no runs recorded yet.")
         return 0
 
     activations = [r for r in records if record_has_probe(r)]
     errors = [r for r in records if r.get("status") in ("error", "partial_error")]
-    print(f"Total recorded runs: {len(records)} | Activations: {len(activations)} | Errors: {len(errors)}")
+    _safe_print(f"Total recorded runs: {len(records)} | Activations: {len(activations)} | Errors: {len(errors)}")
     if activations:
-        print(f"Last activation: {format_record_line(activations[-1])}")
+        _safe_print(f"Last activation: {format_record_line(activations[-1])}")
     if errors:
-        print(f"Last error:      {format_record_line(errors[-1])}")
+        _safe_print(f"Last error:      {format_record_line(errors[-1])}")
 
     tail_n = max(1, args.lines)
-    print(f"\nRecent {min(tail_n, len(records))} runs:")
+    _safe_print(f"\nRecent {min(tail_n, len(records))} runs:")
     for r in records[-tail_n:]:
-        print("  " + format_record_line(r))
+        _safe_print("  " + format_record_line(r))
     return 0
 
 
@@ -2823,9 +3534,9 @@ def execute_logs(args: argparse.Namespace) -> int:
     tail = records[-max(1, args.lines) :]
     for r in tail:
         if args.json:
-            print(json.dumps(r, ensure_ascii=False))
+            _safe_print_json(r)
         else:
-            print(format_record_line(r))
+            _safe_print(format_record_line(r))
     return 0
 
 
@@ -2900,6 +3611,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    _configure_safe_stdio()
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if not raw_args or (raw_args[0].startswith("-") and raw_args[0] not in ("-h", "--help")):
         raw_args = ["run", *raw_args]
