@@ -4522,6 +4522,124 @@ class TestLayer2Integration(unittest.TestCase):
         finally:
             t_uv.join(timeout=5.0)
 
+    def test_i40_max_sandbox_and_allow_domain_validation_and_non_persistence(self) -> None:
+        # (a) Unit checks for domain pattern validation & normalization
+        self.assertEqual(
+            core.normalize_allow_domains([
+                "Registry.NPMJS.org",
+                "*.GitHubUserContent.com:443",
+                "registry.npmjs.org",
+                "localhost:8080",
+                "127.0.0.1:9000",
+                "[::1]:443",
+            ]),
+            ["registry.npmjs.org", "*.githubusercontent.com:443", "localhost:8080", "127.0.0.1:9000", "[::1]:443"],
+        )
+        for bad in ("", " ", "*", "*.com", "*.", "foo.*.com", "https://pypi.org",
+                    "pypi.org/simple", "pypi.org:0", "pypi.org:70000", "pypi.org:0443",
+                    "no-dot", ".example.com", "example.com.", "*.1.2", "::1", "[::1%lo0]", "a b.com"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    core.validate_allow_domain(bad)
+
+        # build_workspace_write_settings never mutates WORKSPACE_WRITE_SETTINGS
+        orig_ww = json.dumps(core.WORKSPACE_WRITE_SETTINGS, sort_keys=True)
+        cfg_net = core.build_workspace_write_settings(["pypi.org", "*.pythonhosted.org"])
+        self.assertEqual(cfg_net["sandbox"]["network"]["allowedDomains"], ["pypi.org", "*.pythonhosted.org"])
+        self.assertEqual(json.dumps(core.WORKSPACE_WRITE_SETTINGS, sort_keys=True), orig_ww)
+        self.assertNotIn("network", core.build_workspace_write_settings()["sandbox"])
+
+        # (b) CLI static exclusions (exit 2)
+        for argv in (
+            ["-C", self.ws, "--allow-domain", "pypi.org", "ro-disallowed"],
+            ["-C", self.ws, "-s", "read-only", "--allow-domain", "pypi.org", "ro-disallowed"],
+            ["-C", self.ws, "--yolo", "--allow-domain", "pypi.org", "yolo-disallowed"],
+            ["-C", self.ws, "--write", "--allow-domain", "*", "bare-star"],
+            ["-C", self.ws, "--write", "--allow-domain", "*.com", "broad-tld"],
+            ["-C", self.ws, "--yolo", "--max-sandbox", "workspace-write", "exceeds"],
+            ["-C", self.ws, "--write", "--max-sandbox", "read-only", "exceeds-ro"],
+            ["--list-models", "--allow-domain", "pypi.org"],
+            ["--list-models", "--max-sandbox", "workspace-write"],
+        ):
+            cp = _run_cli_subprocess(argv, env=self._env())
+            self.assertEqual(cp.returncode, 2, (argv, cp.stderr.decode("utf-8", "replace")))
+        # Non-UTF-8 bytes in --allow-domain must fail cleanly with exit 2 (not uncaught exception)
+        bad_bytes_domain = os.fsdecode(b"pypi.org\xff")
+        cp_bad_utf8 = _run_cli_subprocess(
+            ["-C", self.ws, "--write", "--allow-domain", bad_bytes_domain, "bad-utf8"],
+            env=self._env(),
+        )
+        self.assertEqual(cp_bad_utf8.returncode, 2, cp_bad_utf8.stderr.decode("utf-8", "replace"))
+        self.assertNotIn(b"Traceback", cp_bad_utf8.stderr)
+
+        # (c) --write + --allow-domain injects allowedDomains, does NOT persist to --resume,
+        # and --resume --allow-domain works on saved workspace-write but fails on read-only
+        sid_w = os.path.join(self.root, "i40_w.sid")
+        self.fake.set_spec({"scenario": "basic", "version": "2.1.335", "sandbox_enabled": True})
+        cp1 = _run_cli_subprocess(
+            ["-C", self.ws, "--write", "--allow-domain", "registry.npmjs.org", "--allow-domain", "*.npmjs.org",
+             "--session-id-file", sid_w, "install step"],
+            env=self._env(),
+        )
+        self.assertEqual(cp1.returncode, 0, cp1.stderr.decode("utf-8", "replace"))
+        meta1 = _parse_meta(cp1.stderr.decode("utf-8"))
+        assert meta1 is not None
+        self.assertEqual(meta1["allowed_domains"], ["registry.npmjs.org", "*.npmjs.org"])
+        # Directly verify persisted session metadata file never stores allowed_domains
+        persisted_path = core.session_meta_path(self.state, meta1["session_id"])
+        with open(persisted_path, "r", encoding="utf-8") as fh:
+            persisted_raw = fh.read()
+        persisted_meta = json.loads(persisted_raw)
+        self.assertNotIn("allowed_domains", persisted_meta)
+        self.assertNotIn("registry.npmjs.org", persisted_raw)
+
+        cp2 = _run_cli_subprocess(["--resume", sid_w, "offline follow-up"], env=self._env())
+        self.assertEqual(cp2.returncode, 0, cp2.stderr.decode("utf-8", "replace"))
+        meta2 = _parse_meta(cp2.stderr.decode("utf-8"))
+        assert meta2 is not None
+        self.assertEqual(meta2["allowed_domains"], [])
+
+        cp3 = _run_cli_subprocess(["--resume", sid_w, "--allow-domain", "pypi.org", "second net"], env=self._env())
+        self.assertEqual(cp3.returncode, 0, cp3.stderr.decode("utf-8", "replace"))
+
+        calls = self.fake.calls()
+        s1 = json.loads(calls[-3]["argv"][calls[-3]["argv"].index("--settings") + 1])["sandbox"]
+        s2 = json.loads(calls[-2]["argv"][calls[-2]["argv"].index("--settings") + 1])["sandbox"]
+        s3 = json.loads(calls[-1]["argv"][calls[-1]["argv"].index("--settings") + 1])["sandbox"]
+        self.assertEqual(s1["network"]["allowedDomains"], ["registry.npmjs.org", "*.npmjs.org"])
+        self.assertNotIn("network", s2)
+        self.assertEqual(s3["network"]["allowedDomains"], ["pypi.org"])
+
+        # Saved read-only session rejects --resume --allow-domain under lock
+        sid_ro = os.path.join(self.root, "i40_ro.sid")
+        cp_ro = _run_cli_subprocess(["-C", self.ws, "--session-id-file", sid_ro, "ro init"], env=self._env())
+        self.assertEqual(cp_ro.returncode, 0, cp_ro.stderr.decode("utf-8", "replace"))
+        cp_ro_net = _run_cli_subprocess(["--resume", sid_ro, "--allow-domain", "pypi.org", "bad"], env=self._env())
+        self.assertEqual(cp_ro_net.returncode, 1)
+        meta_rn = _parse_meta(cp_ro_net.stderr.decode("utf-8"))
+        assert meta_rn is not None
+        self.assertEqual(meta_rn["reason"], "network_requires_workspace_write")
+
+        # (d) --max-sandbox blocks resuming a saved --yolo session under lock and omits --yolo hint on sandbox failure
+        sid_y = os.path.join(self.root, "i40_yolo.sid")
+        self.fake.set_spec({"scenario": "basic", "version": "2.1.335", "sandbox_enabled": False})
+        cp_y = _run_cli_subprocess(["-C", self.ws, "--yolo", "--session-id-file", sid_y, "yolo init"], env=self._env())
+        self.assertEqual(cp_y.returncode, 0, cp_y.stderr.decode("utf-8", "replace"))
+        cp_y_blk = _run_cli_subprocess(["--resume", sid_y, "--max-sandbox", "workspace-write", "blocked"], env=self._env())
+        self.assertEqual(cp_y_blk.returncode, 1)
+        meta_yb = _parse_meta(cp_y_blk.stderr.decode("utf-8"))
+        assert meta_yb is not None
+        self.assertEqual(meta_yb["reason"], "sandbox_exceeds_limit")
+        cp_y_dn = _run_cli_subprocess(["--resume", sid_y, "-s", "read-only", "--max-sandbox", "workspace-write", "ok"], env=self._env())
+        self.assertEqual(cp_y_dn.returncode, 0, cp_y_dn.stderr.decode("utf-8", "replace"))
+
+        self.fake.set_spec({"scenario": "basic", "version": "2.1.335", "init_response_override": {"payload": {"sandbox_enabled": False}}})
+        cp_sb = _run_cli_subprocess(["-C", self.ws, "--write", "--max-sandbox", "workspace-write", "no sb"], env=self._env())
+        self.assertEqual(cp_sb.returncode, 1)
+        err_sb = cp_sb.stderr.decode("utf-8")
+        self.assertIn("sandbox_required_unavailable", err_sb)
+        self.assertNotIn("--yolo", err_sb)
+
 
 if __name__ == "__main__":
     unittest.main()

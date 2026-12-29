@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Claude Code statusLine command
-# Segments: cwd · model [effort] · ctx-usage · quota(7d / 5h) · git-branch · cost
+# Segments: cwd · model [effort] · ctx-usage · quota(7d / 5h) · cost · git-branch
 input=$(cat)
 
 # ── Soft 256-color palette ───────────────────────────────────────────────────
@@ -338,17 +338,17 @@ if [ -n "$_quota5h" ]; then
   seg4="${seg4:+${seg4}${SEP}}${seg5h}"
 fi
 
-# ── segment 5: git branch ────────────────────────────────────────────────────
+# ── segment 5: cost ──────────────────────────────────────────────────────────
 seg5=""
+[ -n "$_cost" ] && seg5=$(printf "${DIM}\$%s${RESET}" "$_cost")
+
+# ── segment 6: git branch ────────────────────────────────────────────────────
+seg6=""
 if [ -n "$cwd" ] && [ -d "$cwd" ] && git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   branch=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null \
     || git -C "$cwd" rev-parse --short HEAD 2>/dev/null)
-  [ -n "$branch" ] && seg5=$(printf "${DIM}%s${RESET}" "$branch")
+  [ -n "$branch" ] && seg6=$(printf "${DIM}%s${RESET}" "$branch")
 fi
-
-# ── segment 6: cost ──────────────────────────────────────────────────────────
-seg6=""
-[ -n "$_cost" ] && seg6=$(printf "${DIM}\$%s${RESET}" "$_cost")
 
 # ── Assemble final status line ───────────────────────────────────────────────
 output="$seg1"

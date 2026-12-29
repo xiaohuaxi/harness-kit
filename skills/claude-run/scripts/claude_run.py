@@ -31,6 +31,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-s", "--sandbox", default=None, choices=core.SANDBOX_CHOICES, help="Sandbox tier: read-only (default), workspace-write, or danger-full-access.")
     p.add_argument("--write", action="store_true", default=False, help="Shorthand for --sandbox workspace-write (mandatory fail-closed OS sandbox).")
     p.add_argument("--yolo", action="store_true", default=False, help="Shorthand for --sandbox danger-full-access (unsandboxed, bypassPermissions).")
+    p.add_argument("--max-sandbox", default=None, choices=core.SANDBOX_CHOICES, help="Upper bound on effective sandbox tier (checked after resolving --resume inherited permissions).")
+    p.add_argument("--allow-domain", action="append", default=[], metavar="HOST", help="Additional outbound domain permitted inside the --write Bash sandbox for this run only (repeatable; exact host or *.example.com; not persisted across --resume).")
     p.add_argument("--resume", default=None, help="Resume a managed session by UUID or .sid file path.")
     p.add_argument("--steer", default=None, help="Send a live mid-turn steer message to an active session (UUID or .sid file path).")
     p.add_argument("--cancel", default=None, help="Cancel an active session by UUID or .sid file path.")
@@ -48,6 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Enforce static mutual-exclusion and range constraints (exits with code 2 on error)."""
+    explicit_sb = _explicit_cli_sandbox(args)
+    raw_domains = getattr(args, "allow_domain", None) or ()
+    max_sandbox = getattr(args, "max_sandbox", None)
     checks = (
         (args.task is not None and args.prompt_file is not None, "positional task and --prompt-file are mutually exclusive"),
         (args.resume is not None and args.steer is not None, "--resume and --steer are mutually exclusive"),
@@ -61,34 +66,51 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
             args.list_models and any((
                 args.task is not None, args.prompt_file is not None, args.model is not None, args.effort is not None,
                 args.resume is not None, args.steer is not None, args.cancel is not None, args.interrupt, args.max_turns is not None,
-                args.sandbox is not None, args.write, args.yolo, args.cwd is not None,
-                bool(args.add_dir), args.output is not None, args.session_id_file is not None,
+                args.sandbox is not None, args.write, args.yolo, max_sandbox is not None, bool(raw_domains),
+                args.cwd is not None, bool(args.add_dir), args.output is not None, args.session_id_file is not None,
             )),
             "--list-models only accepts --profile and --timeout; cannot combine with execution options",
         ),
         (
             args.steer is not None and any((
                 args.model is not None, args.effort is not None, args.cwd is not None, bool(args.add_dir),
-                args.sandbox is not None, args.write, args.yolo, args.profile is not None,
-                args.max_turns is not None, args.session_id_file is not None, args.output is not None, args.list_models,
-                args.cancel is not None,
+                args.sandbox is not None, args.write, args.yolo, max_sandbox is not None, bool(raw_domains),
+                args.profile is not None, args.max_turns is not None, args.session_id_file is not None,
+                args.output is not None, args.list_models, args.cancel is not None,
             )),
-            "--steer cannot be combined with session configuration options (-m, -e, -C, --add-dir, -s/--write/--yolo, --profile, --max-turns, --session-id-file, -o)",
+            "--steer cannot be combined with session configuration options (-m, -e, -C, --add-dir, -s/--write/--yolo, --max-sandbox, --allow-domain, --profile, --max-turns, --session-id-file, -o)",
         ),
         (
             args.cancel is not None and any((
                 args.task is not None, args.prompt_file is not None,
                 args.model is not None, args.effort is not None, args.cwd is not None, bool(args.add_dir),
-                args.sandbox is not None, args.write, args.yolo, args.profile is not None,
-                args.max_turns is not None, args.session_id_file is not None, args.output is not None,
-                args.list_models, args.resume is not None, args.steer is not None, args.interrupt,
+                args.sandbox is not None, args.write, args.yolo, max_sandbox is not None, bool(raw_domains),
+                args.profile is not None, args.max_turns is not None, args.session_id_file is not None,
+                args.output is not None, args.list_models, args.resume is not None, args.steer is not None, args.interrupt,
             )),
             "--cancel only accepts --timeout; cannot combine with task, --prompt-file, or session options",
+        ),
+        (
+            explicit_sb is not None and core.sandbox_exceeds_limit(explicit_sb, max_sandbox),
+            "requested sandbox '%s' exceeds --max-sandbox '%s'" % (explicit_sb, max_sandbox),
+        ),
+        (
+            bool(raw_domains) and explicit_sb is not None and explicit_sb != "workspace-write",
+            "--allow-domain requires workspace-write (--write)",
+        ),
+        (
+            bool(raw_domains) and args.resume is None and explicit_sb != "workspace-write",
+            "--allow-domain requires --write (-s workspace-write)",
         ),
     )
     for bad, msg in checks:
         if bad:
             parser.error(msg)
+    for raw_domain in raw_domains:
+        try:
+            core.validate_allow_domain(core.decode_cli_text(raw_domain))
+        except (ValueError, core.ClaudeRunError) as exc:
+            parser.error("--allow-domain: %s" % exc)
 
 
 def read_prompt_input(
@@ -289,6 +311,19 @@ def _resolve_locked_plan(
         cwd = cli_cwd or core.canonicalize_existing_dir(None, "working directory", startup_cwd, environment=env)
         add_dirs, profile_name, sandbox = list(cli_add_dirs), args.profile, cli_sandbox or core.DEFAULT_SANDBOX
 
+    max_sandbox = getattr(args, "max_sandbox", None)
+    if core.sandbox_exceeds_limit(sandbox, max_sandbox):
+        raise core.ClaudeRunError(
+            "Effective sandbox '%s' exceeds --max-sandbox '%s'; pass an allowed sandbox tier explicitly (e.g. -s read-only or --write)." % (sandbox, max_sandbox),
+            reason="sandbox_exceeds_limit",
+        )
+    allowed_domains = core.normalize_allow_domains([core.decode_cli_text(d) for d in (getattr(args, "allow_domain", None) or ())])
+    if allowed_domains and sandbox != "workspace-write":
+        raise core.ClaudeRunError(
+            "--allow-domain requires effective workspace-write sandbox (resolved sandbox: '%s')." % sandbox,
+            reason="network_requires_workspace_write",
+        )
+
     protected_roots = [cwd] + add_dirs
     core.precheck_output_and_state_paths(state_dir, sandbox, protected_roots, sid_file, out_file, using_default_state)
 
@@ -308,6 +343,8 @@ def _resolve_locked_plan(
     )
     return {
         "cwd": cwd, "add_dirs": add_dirs, "protected_roots": protected_roots, "sandbox": sandbox,
+        "allowed_domains": allowed_domains,
+        "allow_yolo_hint": not core.sandbox_exceeds_limit("danger-full-access", max_sandbox),
         "profile_name": profile_name, "profile_fp": profile_fp, "model": model, "effort": effort,
         "child_env": child_env, "secrets": secrets, "launcher_argv": launcher,
         "disable_subagents": bool(profile and profile.get("disable_subagents")),
@@ -496,7 +533,7 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
     meta: Dict[str, Any] = {
         "status": "error", "reason": None, "session_id": None, "model": args.model,
         "effort": args.effort or core.DEFAULT_EFFORT, "profile": args.profile,
-        "sandbox": _explicit_cli_sandbox(args) or core.DEFAULT_SANDBOX, "cwd": None, "add_dirs": [],
+        "sandbox": _explicit_cli_sandbox(args) or core.DEFAULT_SANDBOX, "allowed_domains": [], "cwd": None, "add_dirs": [],
         "num_turns": 0, "bg_tasks_drained": 0, "steers_applied": 0,
         "tokens": {"input": 0, "cache_creation": 0, "cache_read": 0, "output": 0, "thinking": 0, "total": 0},
         "session_tokens": None, "cost_usd": None, "seconds": 0.0, "sandbox_verified": None,
@@ -559,7 +596,8 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
             secrets = plan["secrets"]
             meta.update({
                 "cwd": core.fs_to_utf8_text(plan["cwd"]), "add_dirs": [core.fs_to_utf8_text(d) for d in plan["add_dirs"]],
-                "sandbox": plan["sandbox"], "profile": plan["profile_name"], "model": plan["model"], "effort": plan["effort"],
+                "sandbox": plan["sandbox"], "allowed_domains": list(plan["allowed_domains"]),
+                "profile": plan["profile_name"], "model": plan["model"], "effort": plan["effort"],
             })
 
             pre_snapshot = core.snapshot_workspace(plan["protected_roots"], deadline=deadline, signal_ctrl=sig_ctrl) if plan["sandbox"] == "read-only" else None
@@ -567,7 +605,12 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
             if time.monotonic() >= deadline:
                 raise core.TimeoutFailure("Timed out before launching claude.")
 
-            cmd = core.build_claude_command(plan["launcher_argv"], plan["sandbox"], plan["effort"], session_id, is_resume=is_resume, model=plan["model"], max_turns=args.max_turns, add_dirs=plan["add_dirs"], disable_subagents=plan["disable_subagents"])
+            cmd = core.build_claude_command(
+                plan["launcher_argv"], plan["sandbox"], plan["effort"], session_id,
+                is_resume=is_resume, model=plan["model"], max_turns=args.max_turns,
+                add_dirs=plan["add_dirs"], disable_subagents=plan["disable_subagents"],
+                allowed_domains=plan["allowed_domains"],
+            )
             sock_holder: Dict[str, str] = {}
 
             def _on_ready(resolved_model: Optional[str]) -> None:
@@ -589,7 +632,11 @@ def _run_session(args: argparse.Namespace, env: Dict[str, str], startup_cwd: str
                                 os.unlink(core.session_meta_path(state_dir, session_id))
                         raise
 
-            runner = core.ClaudeSessionRunner(cmd, plan["cwd"], plan["child_env"], session_id, plan["sandbox"], plan["profile_name"], prompt_text, deadline, sig_ctrl, secrets, _on_ready, stderr_stream=stderr_stream)
+            runner = core.ClaudeSessionRunner(
+                cmd, plan["cwd"], plan["child_env"], session_id, plan["sandbox"],
+                plan["profile_name"], prompt_text, deadline, sig_ctrl, secrets,
+                _on_ready, stderr_stream=stderr_stream, allow_yolo_hint=plan["allow_yolo_hint"],
+            )
             steer_server = core.SteerServer(
                 state_dir, session_id, runner.handle_steer_socket,
                 secrets=secrets, sandbox=plan["sandbox"], protected_roots=plan["protected_roots"],

@@ -7,7 +7,7 @@
 ## 状态栏输出示例
 
 ```text
-~/work/demo · Opus 4.6 (1M context) high · 42k/200k 21% · 7d 12% ↻ 5.4d · 5h 8% ↻ 19:30 · main · $0.42
+~/work/demo · Opus 4.6 (1M context) high · 42k/200k 21% · 7d 12% ↻ 5.4d · 5h 8% ↻ 19:30 · $0.42 · main
 ```
 
 各段含义（缺少数据时自动隐藏对应分段）：
@@ -16,8 +16,8 @@
 2. **model & effort**：当前模型名（优先取 `model.display_name`，回退至 `model.id`，仅剥离尾部思考强度括号如 `(High)`、保留 `(1M context)` 等有效信息）与思考强度（`effort.level`）合并为一组，以单空格分隔，并保持雾青 / 雾绿配色区分。
 3. **context 用量**：上下文已用/总量（`k`/`M`）与百分比；`current_usage` 缺失或为 0 时回退读取 `total_input_tokens`；缺少 token 明细但存在有效 `used_percentage` 时单独展示百分比（如 `24%`）。注：Claude Code v2.1.336 起，开启自动压缩的本地会话中 `used_percentage` 以自动压缩窗口为分母，而 `context_window_size` 仍为模型完整窗口，脚本原样展示两者（例如 `80k/200k 50%`）。
 4. **quota 配额（`7d` / `5h`）**：独立展示 7 天用量与剩余重置天数（`↻ X.Xd`）、5 小时用量与本地重置时刻（当日 `↻ HH:MM`，跨日 `↻ MM-DD HH:MM`）。
-5. **git 分支**：位于 git 工作树时展示当前分支名或 detached HEAD 短哈希（`git` 为可选依赖）。
-6. **cost**：当输入 JSON 提供费用字段时展示会话美元花费（`$X.XX`）。
+5. **cost**：当输入 JSON 提供费用字段时展示会话美元花费（`$X.XX`）。
+6. **git 分支**：位于 git 工作树时展示当前分支名或 detached HEAD 短哈希（`git` 为可选依赖）。
 
 ## 核心特性
 
@@ -29,7 +29,7 @@
 ## 账号与后端说明
 
 - **订阅配额（`5h` / `7d`）**：`rate_limits` 下的 `five_hour`、`seven_day` 窗口由 **claude.ai Pro / Max / Ultra** 订阅账号提供。
-- **API Key 与第三方后端**：当输入缺少 `five_hour` 和 `seven_day` 窗口时（如原生 API Key、第三方代理如 DeepSeek、Amazon Bedrock / Google Vertex AI，或仅下发 `spend_limit` 的 Claude apps 网关），脚本会自动隐藏配额段，其余分段（`cwd`、`model`、`effort`、`context`、`git branch`、`cost`）照常正常渲染。
+- **API Key 与第三方后端**：当输入缺少 `five_hour` 和 `seven_day` 窗口时（如原生 API Key、第三方代理如 DeepSeek、Amazon Bedrock / Google Vertex AI，或仅下发 `spend_limit` 的 Claude apps 网关），脚本会自动隐藏配额段，其余分段（`cwd`、`model`、`effort`、`context`、`cost`、`git branch`）照常渲染。
 - **Workspace Trust 门禁**：受 Claude Code 安全机制约束，自定义 `statusLine` 命令仅在已信任的工作区中执行。
 
 ## 快速安装

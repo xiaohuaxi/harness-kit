@@ -130,6 +130,8 @@ skills/claude-run/
 | `-C, --cwd` | 目录路径 / `None`（新会话默认 `os.getcwd()`） | 校验存在且为目录，按 `os.path.realpath` 规范化；`--resume` 省略时继承保存值。 |
 | `--add-dir` | 可重复字符串 / `[]` | `action="append"`，每项校验存在且为目录并按 `realpath` 规范化去重排序。 |
 | `-s, --sandbox` / `--write` / `--yolo` | 三档枚举 / `None`（新会话默认 `read-only`） | 三种写法任选 ≥2 个即互斥报错（exit `2`）；`--resume` 省略时继承保存值。 |
+| `--max-sandbox` | 三档枚举 / `None` | 对最终生效的沙箱档位施加硬上限：显式沙箱超限在 CLI 参数阶段报 exit `2`，`--resume` 继承沙箱超限在持会话锁解析后报 `sandbox_exceeds_limit`、exit `1`；低于 `danger-full-access` 时沙箱不可用报错不再推荐 `--yolo`。与 `--list-models`/`--steer`/`--cancel` 互斥。 |
+| `--allow-domain` | 可重复主机模式 / `[]` | 仅限 `--write`（含续跑已保存为 `workspace-write` 的会话）按次在 Bash 沙箱内附加放行指定域名（支持精确域名、`*.example.com` 多段子域通配、`localhost`、IPv4 与方括号 IPv6 及可选 `:port`；拒绝裸 `*` 与 `*.com`）。仅对当次运行生效，不持久化继承至 `--resume`；与只读、`--yolo`、`--list-models`/`--steer`/`--cancel` 互斥。 |
 | `--resume` / `--steer` / `--cancel` | UUID 或 `.sid` 文件路径 | 三者互斥（exit `2`）；按 `uuid.UUID()` 解析并统一规范化为 `str(uuid.UUID(val))`（小写标准格式），失败且为已存在文件时以 UTF-8 读取去首尾空白再按 `uuid.UUID()` 校验规范化；对 `--steer`/`--cancel` 传入尚不存在的文件路径时，先在 `min(3s, 剩余超时)` 内短等 `.sid` 落盘再判无活跃运行。 |
 | `--session-id-file` | 文件路径 | 隐藏兼容别名（`argparse.SUPPRESS`）：`--thread-id-file`、`--conversation-file`。新会话确认就绪后原子写 `<uuid>\n`（`0600`）。三档均禁止与 `-o` 重合或指向状态目录内部。 |
 | `-o, --output` | 文件路径 | 仅在最终完整收敛且跑后校验全通过后原子写最终回复（UTF-8、末尾保证 `\n`、`0600`）；失败绝不覆写既有文件。三档均禁止与 `--session-id-file` 重合或指向状态目录内部。 |
@@ -146,8 +148,9 @@ skills/claude-run/
 - `--resume`、`--steer`、`--cancel` 任选 ≥2 个；
 - `-s/--sandbox`、`--write`、`--yolo` 任选 ≥2 个；
 - `--interrupt` 未与 `--steer` 联用；
-- `--steer` 或 `--cancel` 与会话运行配置覆盖参数（`-m`、`-e`、`-C`、`--add-dir`、`-s`/`--write`/`--yolo`、`--profile`、`--max-turns`、`--session-id-file`、`-o`）联用；`--cancel` 亦禁止与 `task` 或 `--prompt-file` 联用；
-- `--list-models` 与 `task`、`--prompt-file`、`-m`/`--model`、`-e`/`--effort`、`--resume`、`--steer`、`--cancel`、`--interrupt`、`--max-turns`、`-s`/`--write`/`--yolo`、`-C`、`--add-dir`、`-o`、`--session-id-file` 联用（仅允许搭配 `--profile` 与 `--timeout`）；
+- `--steer` 或 `--cancel` 与会话运行配置覆盖参数（`-m`、`-e`、`-C`、`--add-dir`、`-s`/`--write`/`--yolo`、`--max-sandbox`、`--allow-domain`、`--profile`、`--max-turns`、`--session-id-file`、`-o`）联用；`--cancel` 亦禁止与 `task` 或 `--prompt-file` 联用；
+- `--list-models` 与 `task`、`--prompt-file`、`-m`/`--model`、`-e`/`--effort`、`--resume`、`--steer`、`--cancel`、`--interrupt`、`--max-turns`、`-s`/`--write`/`--yolo`、`--max-sandbox`、`--allow-domain`、`-C`、`--add-dir`、`-o`、`--session-id-file` 联用（仅允许搭配 `--profile` 与 `--timeout`）；
+- 显式沙箱高于 `--max-sandbox`，或 `--allow-domain` 与只读（含新建时未传 `--write`）、`--yolo` 联用，或 `--allow-domain` 格式非法（含非 UTF-8 字节）；
 - `--timeout <= 0` 或非有限数、`--max-turns <= 0`、非法 `-e/--effort` 枚举值。
 
 ### 4.2 `--list-models` 实现路径
@@ -187,6 +190,7 @@ skills/claude-run/
   "effort": "medium",
   "profile": null,
   "sandbox": "read-only",
+  "allowed_domains": [],
   "cwd": "/abs/canonical/path",
   "add_dirs": [],
   "num_turns": 2,

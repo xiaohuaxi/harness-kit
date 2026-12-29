@@ -5,7 +5,7 @@ workspace snapshots, concurrency locks, SteerServer, and process-group control.
 Strictly Python 3.8+ standard library only.
 """
 
-import base64, codecs, errno, hashlib, json, math, os, queue, re, select, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, uuid
+import base64, codecs, errno, hashlib, ipaddress, json, math, os, queue, re, select, shutil, signal, socket, stat, subprocess, sys, tempfile, threading, time, uuid
 from collections import deque
 from contextlib import contextmanager, suppress
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -21,8 +21,11 @@ EXIT_TIMEOUT, EXIT_SIGINT, EXIT_SIGTERM = 124, 130, 143
 ACTIVE_MARKERS = ("CLAUDE_RUN_ACTIVE", "CODEX_RUN_ACTIVE", "AGY_RUN_ACTIVE")
 CLAUDE_ACTIVE_MARKER = "CLAUDE_RUN_ACTIVE"
 SANDBOX_CHOICES, DEFAULT_SANDBOX = ("read-only", "workspace-write", "danger-full-access"), "read-only"
+SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
 SANDBOX_PERMISSION_MODE = {"read-only": "dontAsk", "workspace-write": "acceptEdits", "danger-full-access": "bypassPermissions"}
 EFFORT_CHOICES, DEFAULT_EFFORT = ("low", "medium", "high", "xhigh", "max"), "medium"
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_PORT_SUFFIX_RE = re.compile(r"^[1-9][0-9]{0,4}\Z")
 
 DEFAULT_TIMEOUT_SECONDS, LIST_MODELS_DEFAULT_TIMEOUT = 3600.0, 45.0
 HANDSHAKE_TIMEOUT_CAP, INTERRUPT_ACK_TIMEOUT = 30.0, 10.0
@@ -1392,10 +1395,116 @@ def scan_official_settings_conflicts(config_dir: str, cwd: Optional[str] = None)
 
 # ---------------------------------------------------------------- command builder & state persistence
 
+def sandbox_exceeds_limit(sandbox: str, max_sandbox: Optional[str]) -> bool:
+    return max_sandbox is not None and SANDBOX_RANK[sandbox] > SANDBOX_RANK[max_sandbox]
+
+
+def _parse_optional_port(suffix: str) -> Optional[int]:
+    if not _PORT_SUFFIX_RE.match(suffix):
+        return None
+    port = int(suffix)
+    return port if 1 <= port <= 65535 else None
+
+
+def validate_allow_domain(raw: str) -> str:
+    """Validate and normalize a sandbox.network.allowedDomains entry.
+
+    Mirrors Claude Code / sandbox-runtime domain pattern rules: accepts exact
+    domains (e.g. 'registry.npmjs.org'), subdomain wildcards with at least two
+    labels after '*.' (e.g. '*.npmjs.org'), 'localhost', IPv4, or bracketed
+    IPv6 literals, each with an optional ':port' (1-65535). Rejects bare '*',
+    overly broad wildcards like '*.com', protocols, paths, and whitespace.
+    """
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("allowed domain must be a non-empty string")
+    val = raw.strip()
+    if not val or val != raw or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in val):
+        raise ValueError("allowed domain must not contain whitespace or control characters: %r" % (raw,))
+    if "://" in val or "/" in val or "\\" in val:
+        raise ValueError("allowed domain must be a host pattern without protocol or path: %r" % (raw,))
+
+    port_part = ""
+    host_raw = val
+    if val.startswith("["):
+        close = val.find("]")
+        if close == -1:
+            raise ValueError("unclosed IPv6 bracket in allowed domain: %r" % (raw,))
+        inner = val[1:close]
+        rest = val[close + 1:]
+        if "%" in inner:
+            raise ValueError("IPv6 zone ID is not allowed in allowed domain: %r" % (raw,))
+        try:
+            ip6 = ipaddress.IPv6Address(inner)
+        except ValueError as exc:
+            raise ValueError("invalid IPv6 literal in allowed domain: %r" % (raw,)) from exc
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError("invalid trailing characters after IPv6 literal: %r" % (raw,))
+            port = _parse_optional_port(rest[1:])
+            if port is None:
+                raise ValueError("invalid port in allowed domain: %r" % (raw,))
+            port_part = ":%d" % port
+        return "[%s]%s" % (ip6.compressed, port_part)
+
+    colon_count = val.count(":")
+    if colon_count >= 2:
+        raise ValueError("IPv6 literals must be bracketed (e.g. '[::1]'): %r" % (raw,))
+    if colon_count == 1:
+        host_raw, raw_port = val.rsplit(":", 1)
+        port = _parse_optional_port(raw_port)
+        if port is None:
+            raise ValueError("invalid port in allowed domain: %r" % (raw,))
+        port_part = ":%d" % port
+
+    host = host_raw.lower()
+    if host == "localhost":
+        return "localhost" + port_part
+    if host.startswith("*."):
+        base = host[2:]
+        if "*" in base or not base or base.startswith(".") or base.endswith(".") or len(base) > 253:
+            raise ValueError("invalid wildcard domain (bare '*' and '*.com' are not allowed; use e.g. '*.example.com'): %r" % (raw,))
+        parts = base.split(".")
+        if len(parts) < 2 or not all(_DNS_LABEL_RE.match(p) for p in parts) or parts[-1].isdigit():
+            raise ValueError("invalid wildcard domain (bare '*' and '*.com' are not allowed; use e.g. '*.example.com'): %r" % (raw,))
+        return "*.%s%s" % (base, port_part)
+    if "*" in host:
+        raise ValueError("invalid wildcard domain (bare '*' and partial wildcards are not allowed; use e.g. '*.example.com'): %r" % (raw,))
+    try:
+        ip4 = ipaddress.IPv4Address(host)
+        return "%s%s" % (str(ip4), port_part)
+    except ValueError:
+        pass
+    if "." not in host or host.startswith(".") or host.endswith(".") or len(host) > 253:
+        raise ValueError("invalid domain pattern (expected e.g. 'example.com' or '*.example.com'): %r" % (raw,))
+    parts = host.split(".")
+    if not all(_DNS_LABEL_RE.match(p) for p in parts):
+        raise ValueError("invalid domain label in allowed domain: %r" % (raw,))
+    return "%s%s" % (host, port_part)
+
+
+def normalize_allow_domains(domains: Sequence[str]) -> List[str]:
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in domains:
+        norm = validate_allow_domain(item)
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def build_workspace_write_settings(allowed_domains: Sequence[str] = ()) -> Dict[str, Any]:
+    sandbox_cfg: Dict[str, Any] = dict(WORKSPACE_WRITE_SETTINGS["sandbox"])
+    if allowed_domains:
+        sandbox_cfg["network"] = {"allowedDomains": list(allowed_domains)}
+    return {"sandbox": sandbox_cfg}
+
+
 def build_claude_command(
     launcher_argv: Sequence[str], sandbox: str, effort: str, session_id: str,
     is_resume: bool = False, model: Optional[str] = None, max_turns: Optional[int] = None,
     add_dirs: Sequence[str] = (), disable_subagents: bool = False,
+    allowed_domains: Sequence[str] = (),
 ) -> List[str]:
     cmd = list(launcher_argv) + [
         "-p", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -1407,7 +1516,7 @@ def build_claude_command(
         cmd.extend(["--model", utf8_text_to_fs(model)])
     if max_turns is not None:
         cmd.extend(["--max-turns", str(max_turns)])
-    settings_obj = WORKSPACE_WRITE_SETTINGS if sandbox == "workspace-write" else (YOLO_SETTINGS if sandbox == "danger-full-access" else None)
+    settings_obj = build_workspace_write_settings(allowed_domains) if sandbox == "workspace-write" else (YOLO_SETTINGS if sandbox == "danger-full-access" else None)
     if settings_obj is not None:
         cmd.extend(["--settings", json.dumps(settings_obj, separators=(",", ":"))])
     disallowed = list(READ_ONLY_DISALLOWED_TOOLS) if sandbox == "read-only" else []
@@ -2589,8 +2698,9 @@ def _extract_startup_failure_reason(frame: Dict[str, Any]) -> Optional[str]:
     objs = [o for o in (frame, resp, err, resp.get("response") if isinstance(resp, dict) else None, err.get("response") if isinstance(err, dict) else None) if isinstance(o, dict)]
     return next((o["startup_failure_reason"].strip() for o in objs if isinstance(o.get("startup_failure_reason"), str) and o["startup_failure_reason"].strip()), None)
 
-def _sandbox_unavailable_message(detail: str = "") -> str:
-    base = "Workspace-write OS sandbox is required but unavailable (sandbox_required_unavailable). On Linux/WSL2, install 'bubblewrap' (bwrap) and 'socat'; or if unsandboxed execution is explicitly authorized, re-run with --yolo."
+def _sandbox_unavailable_message(detail: str = "", allow_yolo_hint: bool = True) -> str:
+    base = "Workspace-write OS sandbox is required but unavailable (sandbox_required_unavailable). On Linux/WSL2, install 'bubblewrap' (bwrap) and 'socat'"
+    base = (base + "; or if unsandboxed execution is explicitly authorized, re-run with --yolo.") if allow_yolo_hint else (base + ".")
     return ("%s Detail: %s" % (base, detail)) if detail else base
 
 def _json_frame(obj: Dict[str, Any]) -> bytes: return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -2740,11 +2850,12 @@ class ClaudeSessionRunner:
         sandbox: str, profile_name: Optional[str], initial_prompt: str, deadline: float,
         signal_ctrl: SignalController, secrets: Sequence[str],
         on_session_ready: Callable[[Optional[str]], None], stderr_stream: Any = None,
+        allow_yolo_hint: bool = True,
     ) -> None:
         self.cmd, self.cwd, self.child_env, self.session_id = list(cmd), cwd, child_env, session_id
         self.sandbox, self.profile_name, self.initial_prompt = sandbox, profile_name, initial_prompt
         self.deadline, self.signal_ctrl, self.secrets = deadline, signal_ctrl, list(secrets)
-        self.on_session_ready, self.stderr_stream = on_session_ready, stderr_stream
+        self.on_session_ready, self.stderr_stream, self.allow_yolo_hint = on_session_ready, stderr_stream, bool(allow_yolo_hint)
         self.event_q: queue.Queue = queue.Queue()
         self.state, self.accepting_steers = STATE_HANDSHAKING, True
         self._terminal_lock = threading.Lock()
@@ -2962,7 +3073,7 @@ class ClaudeSessionRunner:
             return self._fail("Invalid non-boolean sandbox_enabled (%r) in initialize response." % (se,), reason="protocol_error")
         if self.sandbox == "workspace-write":
             if has_sb and se is False:
-                return self._fail(_sandbox_unavailable_message("initialize reported sandbox_enabled=false."), reason="sandbox_required_unavailable")
+                return self._fail(_sandbox_unavailable_message("initialize reported sandbox_enabled=false.", allow_yolo_hint=self.allow_yolo_hint), reason="sandbox_required_unavailable")
             self.outcome.sandbox_verified = "true" if (has_sb and se is True) else "enforced"
         elif self.sandbox == "danger-full-access":
             if has_sb and se is True:
@@ -3109,7 +3220,7 @@ class ClaudeSessionRunner:
             if subtype != "success" or not isinstance(payload, dict):
                 sfr = _extract_startup_failure_reason(frame)
                 if sfr:
-                    msg = _sandbox_unavailable_message(str(err or "")) if sfr == "sandbox_required_unavailable" else ("initialize control_request failed (%s): %s" % (sfr, err or subtype or "unknown"))
+                    msg = _sandbox_unavailable_message(str(err or ""), allow_yolo_hint=self.allow_yolo_hint) if sfr == "sandbox_required_unavailable" else ("initialize control_request failed (%s): %s" % (sfr, err or subtype or "unknown"))
                     self._fail(msg, reason=_normalize_startup_reason(sfr))
                 else:
                     self._fail("initialize control_request failed: %s" % (err or subtype or "unknown"), reason="handshake_failed")
@@ -3280,7 +3391,7 @@ class ClaudeSessionRunner:
     def _handle_frame(self, frame: Dict[str, Any]) -> None:
         sfr = _extract_startup_failure_reason(frame)
         if sfr:
-            self._fail(_sandbox_unavailable_message() if sfr == "sandbox_required_unavailable" else ("Claude startup failed: %s" % sfr), reason=_normalize_startup_reason(sfr))
+            self._fail(_sandbox_unavailable_message(allow_yolo_hint=self.allow_yolo_hint) if sfr == "sandbox_required_unavailable" else ("Claude startup failed: %s" % sfr), reason=_normalize_startup_reason(sfr))
             return
         ftype = frame.get("type")
         if ftype == "control_response":
@@ -3376,7 +3487,7 @@ class ClaudeSessionRunner:
             err_sum = self._stderr_summary()
             low, tail = err_sum.lower(), (" stderr: " + err_sum) if err_sum else ""
             if "sandbox_required_unavailable" in err_sum or (self.sandbox == "workspace-write" and ("bubblewrap" in low or "socat" in low or ("sandbox" in low and "unavailable" in low))):
-                self._fail(_sandbox_unavailable_message(err_sum), reason="sandbox_required_unavailable")
+                self._fail(_sandbox_unavailable_message(err_sum, allow_yolo_hint=self.allow_yolo_hint), reason="sandbox_required_unavailable")
             elif SESSION_IN_USE_RE.search(err_sum):
                 self._fail(err_sum, reason="session_id_in_use")
             elif self.state == STATE_HANDSHAKING:

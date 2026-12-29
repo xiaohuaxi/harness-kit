@@ -51,7 +51,7 @@ def run_statusline(
     return subprocess.run(
         ["bash", str(SCRIPT_PATH)],
         input=stdin_text,
-        text=True,
+        encoding="utf-8",
         capture_output=True,
         env=env,
         cwd=str(cwd or home_dir),
@@ -132,19 +132,20 @@ class ClaudeStatuslineTests(unittest.TestCase):
             self.assertIn("\x1b[38;5;73mOpus 4.6 (1M context)\x1b[0m \x1b[38;5;108mhigh\x1b[0m", proc.stdout)
             self.assertIn("\x1b[38;5;137m", proc.stdout)
 
-            plain = strip_ansi(proc.stdout)
-            parts = plain.split(" · ")
-            # Segments: cwd, model+effort, ctx, 7d, 5h, [git branch], cost
-            self.assertEqual(parts[0], "~/work/demo")
-            self.assertEqual(parts[1], "Opus 4.6 (1M context) high")
-            self.assertEqual(parts[2], "42k/200k 21%")
-            self.assertEqual(parts[3], "7d 12% ↻ 5.5d")
-            self.assertEqual(parts[4], f"5h 8% ↻ {expected_5h_str}")
+            expected = (
+                "~/work/demo · Opus 4.6 (1M context) high · 42k/200k 21% · "
+                f"7d 12% ↻ 5.5d · 5h 8% ↻ {expected_5h_str} · $0.42"
+            )
+            self.assertEqual(strip_ansi(proc.stdout), expected + (" · feat/statusline" if has_git else ""))
             if has_git:
-                self.assertEqual(parts[5], "feat/statusline")
-                self.assertEqual(parts[6], "$0.42")
-            else:
-                self.assertEqual(parts[5], "$0.42")
+                subprocess.run(["git", "checkout", "--detach"], cwd=repo_dir, check=True, capture_output=True)
+                commit = subprocess.check_output(
+                    ["git", "rev-parse", "--short", "HEAD"], cwd=repo_dir, encoding="utf-8"
+                ).strip()
+                detached = run_statusline(payload, home_dir=home_dir, state_dir=state_dir)
+                self.assertEqual(detached.returncode, 0, detached.stderr)
+                self.assertEqual(detached.stderr, "")
+                self.assertEqual(strip_ansi(detached.stdout), f"{expected} · {commit}")
 
             # Opt-in quota log must NOT be created by default.
             self.assertFalse((state_dir / "quota-log.jsonl").exists())
@@ -394,7 +395,7 @@ class ClaudeStatuslineTests(unittest.TestCase):
             self.assertEqual(rec1["7d_reset"], reset_7d)
             self.assertEqual(rec1["5h"], 5)
             self.assertEqual(rec1["5h_reset"], reset_5h)
-            self.assertIn("ts", rec1)
+            self.assertEqual(set(rec1), {"ts", "7d", "7d_reset", "5h", "5h_reset"})
             self.assertEqual(rec2["7d"], 11)
 
             # Custom path with leading ~/ creates parent dirs automatically.
@@ -587,7 +588,10 @@ class ClaudeStatuslineTests(unittest.TestCase):
                 "agent": {"name": "security-reviewer"},
                 "pr": {"number": 1234, "url": "https://github.com/anthropics/claude-code/pull/1234"},
             }
-            proc = run_statusline(official_payload, home_dir=home_dir)
+            # Account, session, transcript and remote repository metadata stay off the terminal.
+            proc = run_statusline(
+                official_payload, home_dir=home_dir, extra_env={"USER": "test-user", "HOSTNAME": "test-host"}
+            )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(proc.stderr, "")
             self.assertEqual(
@@ -663,7 +667,7 @@ class ClaudeStatuslineTests(unittest.TestCase):
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
+                    encoding="utf-8",
                     env=env_c,
                     cwd=str(home_dir),
                 )
