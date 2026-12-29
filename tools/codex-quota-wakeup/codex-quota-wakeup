@@ -65,6 +65,11 @@ MAX_PROBES_PER_WEEK = 12  # rolling 7-day wakeup cap per account (allows frequen
 MAX_UNVERIFIED_STREAK = 3  # escalate to 24h backoff alert after 3 consecutive unverified wakeups
 DRIFT_MIN_ADVANCE_SECONDS = 1.0  # matches post-wake 1s rounding jitter tolerance
 CLOCK_BACKWARD_TOLERANCE_SECONDS = 300  # tolerate minor NTP / WSL2 resume clock rollbacks
+# Allow up to 10% overfill/overage slack on `usedPercent` ([-10, 110]) to tolerate
+# server top-up/rounding edge cases (matching agy-quota-wakeup's 1.1 fraction cap)
+# while still rejecting clearly corrupt values (e.g. -15, 150).
+MIN_USED_PERCENT = -10.0
+MAX_USED_PERCENT = 110.0
 ZERO_RESET_SENTINEL_UTC = dt.datetime(1970, 1, 2, tzinfo=dt.timezone.utc)
 PROCESS_KILL_GRACE_SECONDS = 1.5
 
@@ -1355,7 +1360,7 @@ def _sibling_window_exhausted(snap: Dict[str, Any], weekly_slot: str, now_utc: d
     if not _is_finite_number(other_used):
         return False
     other_used_pct = float(other_used)
-    if not (0.0 <= other_used_pct <= 100.0) or other_used_pct < 100.0:
+    if not (MIN_USED_PERCENT <= other_used_pct <= MAX_USED_PERCENT) or other_used_pct < 100.0:
         return False
     other_kind, other_reset_utc, _ = classify_resets_at(other)
     if other_kind == "timestamp" and other_reset_utc is not None and other_reset_utc <= now_utc:
@@ -1463,9 +1468,9 @@ def evaluate_weekly_activity(
     if not _is_finite_number(used_raw):
         raise ValueError(f"Weekly rate-limit window missing numeric `usedPercent`: {used_raw!r}")
     used_pct = float(used_raw)
-    if not (0.0 <= used_pct <= 100.0):
+    if not (MIN_USED_PERCENT <= used_pct <= MAX_USED_PERCENT):
         raise ValueError(f"Out-of-range `usedPercent` in weekly window: {used_raw!r}")
-    remaining_pct = round(max(0.0, min(100.0, 100.0 - used_pct)), 4)
+    remaining_pct = round(max(0.0, 100.0 - used_pct), 4)
 
     win_mins = win.get("windowDurationMins")
     window_seconds = _window_seconds_for(win, default_seconds=float(WEEK_SECONDS), label="weekly window")
@@ -1893,7 +1898,7 @@ def _check_force_safety_block(
     if not _is_finite_number(used_raw):
         raise ValueError(f"Weekly rate-limit window missing numeric `usedPercent`: {used_raw!r}")
     used_pct = float(used_raw)
-    if not (0.0 <= used_pct <= 100.0):
+    if not (MIN_USED_PERCENT <= used_pct <= MAX_USED_PERCENT):
         raise ValueError(f"Out-of-range `usedPercent` in weekly window: {used_raw!r}")
     if _is_quota_exhausted_or_blocked(weekly_item, now_utc, used_pct):
         return "quota_exhausted_or_blocked"

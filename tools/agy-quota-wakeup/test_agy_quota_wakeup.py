@@ -1515,7 +1515,7 @@ class AgyQuotaWakeupTests(unittest.TestCase):
             mod.evaluate_bucket_activity({"id": "3p-weekly", "window": "weekly"}, now_utc)
 
         # Invalid remaining_fraction values (bool, NaN, inf, out-of-range) raise ValueError
-        for bad_rem in (True, False, float("nan"), float("inf"), float("-inf"), 1.5, -0.1, "not-a-num"):
+        for bad_rem in (True, False, float("nan"), float("inf"), float("-inf"), 1.1001, 1.5, 100.0, -0.1, "not-a-num"):
             with self.assertRaises(ValueError, msg=f"bad_rem={bad_rem!r}"):
                 mod.evaluate_bucket_activity(
                     {
@@ -1526,6 +1526,89 @@ class AgyQuotaWakeupTests(unittest.TestCase):
                     },
                     now_utc,
                 )
+
+    def test_remaining_fraction_small_overfill_tolerance(self) -> None:
+        now_utc = dt.datetime(2026, 12, 25, 0, 0, 0, tzinfo=dt.timezone.utc)
+        counting_rt = (now_utc + dt.timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # Live AGY top-ups can return slightly above 1.0 (e.g. 1.000733 / 1.000057) while an active
+        # fixed reset_time is already counting down -> safe-skip without error and preserve raw reading.
+        for over_rem in (1.0000571012496948, 1.000733494758606, mod.MAX_REMAINING_FRACTION):
+            active, reason, meta = mod.evaluate_bucket_activity(
+                {
+                    "id": "gemini-weekly",
+                    "window": "weekly",
+                    "remaining_fraction": over_rem,
+                    "reset_time": counting_rt,
+                },
+                now_utc,
+            )
+            self.assertTrue(active, msg=f"over_rem={over_rem!r}")
+            self.assertEqual(reason, "reset_timer_counting_down")
+            self.assertAlmostEqual(meta["remaining_fraction"], over_rem)
+            self.assertEqual(meta["remaining_pct"], round(over_rem * 100.0, 4))
+
+        # When unactivated (missing reset_time) with slight overfill, still triggers wakeup instead of failing.
+        active_u, reason_u, meta_u = mod.evaluate_bucket_activity(
+            {
+                "id": "3p-weekly",
+                "window": "weekly",
+                "remaining_fraction": 1.000733494758606,
+            },
+            now_utc,
+        )
+        self.assertFalse(active_u)
+        self.assertEqual(reason_u, "unactivated_missing_reset")
+        self.assertEqual(meta_u["remaining_pct"], 100.0733)
+
+        # End-to-end: wakeup probe succeeds and post-wake recheck verifies via 2-sample reset_time_locked
+        # even when remaining_fraction stays slightly above 1.0 after a tiny probe.
+        live_now = dt.datetime.now(dt.timezone.utc)
+        locked_rt = (live_now + dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def make_usage(rem: float, reset_time: str | None) -> dict:
+            bucket: dict = {"id": "3p-weekly", "window": "weekly", "remaining_fraction": rem}
+            if reset_time is not None:
+                bucket["reset_time"] = reset_time
+            return {
+                "command": {
+                    "name": "usage",
+                    "data": {"groups": [{"name": "Claude and GPT models", "buckets": [bucket]}]},
+                }
+            }
+
+        u_before = make_usage(1.000733494758606, None)
+        u_after = make_usage(1.0006, locked_rt)
+        ok_probe = ({"status": "SUCCESS", "response": "OK", "usage": {"total_tokens": 300}}, "chat_only", None)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            st_dir = d / "state"
+            fake_agy = d / "agy"
+            fake_agy.write_text("#!/bin/sh\necho '1.5.11'\n", encoding="utf-8")
+            fake_agy.chmod(0o755)
+            out_buf = io.StringIO()
+            with mock.patch.dict(os.environ, {"AGY_QUOTA_WAKEUP_STATE_DIR": str(st_dir)}):
+                with mock.patch.object(mod.time, "sleep"):
+                    with mock.patch.object(
+                        mod,
+                        "fetch_usage_with_retries",
+                        side_effect=[(u_before, 1), (u_after, 1), (u_after, 1)],
+                    ):
+                        with mock.patch.object(
+                            mod,
+                            "fetch_available_models",
+                            return_value=[("claude-sonnet-5-5-low", "Sonnet Low")],
+                        ):
+                            with mock.patch.object(mod, "send_wakeup_request", return_value=ok_probe) as mock_send:
+                                with redirect_stdout(out_buf):
+                                    rc = mod.main(["run", "--pools", "3p", "--agy-bin", str(fake_agy)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_send.call_count, 1)
+            rec = json.loads(out_buf.getvalue().strip())
+            self.assertEqual(rec["status"], "activated")
+            self.assertTrue(rec["pools"]["3p"]["verified_active_after"])
+            self.assertEqual(rec["pools"]["3p"]["reason_after"], "reset_time_locked")
+            self.assertEqual(rec["pools"]["3p"]["remaining_pct_after"], 100.06)
 
     def test_state_cooldown_and_pinned_guards_for_zero_and_legacy_dirty_state(self) -> None:
         t0 = dt.datetime(2026, 11, 25, 10, 0, 0, tzinfo=dt.timezone.utc)

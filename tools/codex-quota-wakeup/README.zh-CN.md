@@ -11,8 +11,8 @@ Codex 订阅的周额度窗口（`~10080` 分钟 / 7 天，兼容 `plus` / `pro`
 ## 工作方式
 
 1. **平时零消耗探测**：默认每半小时在 `:03`、`:33` 通过 `codex app-server` stdio JSON-RPC 读取生效配置、订阅登录态与额度窗口（0 Token、不创建会话文件）；系统重启后不立即抢跑，而是自然顺延到下一个计划刻度，并由后台默认 `--min-uptime 300` 在开机前 5 分钟内自动宽限等待：
-   - **已激活**：`usedPercent > 0`、或 `resetsAt` 位于未来且距当前已不足窗口时长减 1 小时、或任一额度窗口已耗尽/受限时，直接记日志退出，零消耗。
-   - **未激活**：`usedPercent == 0`（剩余 100%）且 `resetsAt` 缺失/为 0 或过期超过 5 分钟宽限期时直接唤醒；若 `resetsAt` 落在 `now + 窗口时长 - 1小时` 及以后（兼容本地时钟偏差），则在同一账号身份下隔约 2.5 秒再采样一次确认其超过 1 秒抖动持续向后漂移（避免刚发完首条请求但整数百分比仍显示 `0%` 时误触发）。
+   - **已激活**：`usedPercent > 0`、或 `resetsAt` 位于未来且距当前已不足窗口时长减 1 小时、或任一额度窗口已耗尽/受限时（`usedPercent` 容忍 `[-10, 110]` 内的轻微补回/超支溢余），直接记日志退出，零消耗。
+   - **未激活**：`usedPercent <= 0`（剩余 >= 100%，位于 `[-10, 110]` 容错范围内）且 `resetsAt` 缺失/为 0 或过期超过 5 分钟宽限期时直接唤醒；若 `resetsAt` 落在 `now + 窗口时长 - 1小时` 及以后（兼容本地时钟偏差），则在同一账号身份下隔约 2.5 秒再采样一次确认其超过 1 秒抖动持续向后漂移（避免刚发完首条请求但整数百分比仍显示 `0%` 时误触发）。
 2. **隔离的最小唤醒请求**：确认未激活后，在空临时目录内发起一次最小化只读临时请求（`codex exec --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check --sandbox read-only`，回复 `OK`），随后最多 3 轮复查 `account/rateLimits/read`（兼容延迟跳出新时间戳）确认有效的未来 7 天倒计时已锁定。单次唤醒总消耗通常不足周额度的 `0.01%`。
 3. **跨代免维护**：不硬编码具体模型版本，默认直接使用 Codex 内置默认模型与 `low` 推理深度（可通过 `--model` / `--effort` 手动覆盖）。
 4. **跨平台用户级调度**：macOS 使用用户级 `~/Library/LaunchAgents`（`launchd` `StartCalendarInterval`、`RunAtLoad=false`），Linux 使用用户级 `~/.config/systemd/user/`（`systemd --user` timer `OnCalendar`，不设 `OnStartupSec` / `Persistent=true`），不触碰系统级目录或 root 权限。`install` 完成后会立即后台执行一次首跑；系统重启后不抢跑，顺延到下一个正常刻度，并配合默认 `--min-uptime 300` 兜底等待网络与本地服务就绪。

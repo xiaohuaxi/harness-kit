@@ -1357,8 +1357,60 @@ for line in sys.stdin:
         self.assertEqual(_eval_win(now_ep + mod.WEEK_SECONDS - 7200)[:2], (True, "reset_timer_counting_down"))
         self.assertEqual(_eval_win(now_ep + mod.WEEK_SECONDS + 7200)[:2], (False, "unactivated_100pct"))
 
+        # Small server top-up / overage slack on `usedPercent` ([-10, 110]) is tolerated cleanly
+        for neg_used in (-0.0733, mod.MIN_USED_PERCENT):
+            act_c, rsn_c, meta_c = _eval_win(now_ep + mod.WEEK_SECONDS - 7200, used_pct=neg_used)
+            self.assertEqual((act_c, rsn_c), (True, "reset_timer_counting_down"))
+            self.assertEqual(meta_c["remaining_pct"], round(100.0 - neg_used, 4))
+            act_u, rsn_u, meta_u = _eval_win(None, used_pct=neg_used)
+            self.assertEqual((act_u, rsn_u), (False, "unactivated_missing_reset"))
+            self.assertEqual(meta_u["remaining_pct"], round(100.0 - neg_used, 4))
+        for over_used in (100.0733, mod.MAX_USED_PERCENT):
+            act_x, rsn_x, meta_x = _eval_win(now_ep + mod.WEEK_SECONDS, used_pct=over_used)
+            self.assertEqual((act_x, rsn_x), (True, "quota_exhausted_or_blocked"))
+            self.assertEqual(meta_x["remaining_pct"], 0.0)
+            self.assertEqual(
+                _eval_win(
+                    now_ep + mod.WEEK_SECONDS,
+                    sibling={"usedPercent": over_used, "windowDurationMins": 300, "resetsAt": now_ep + 300},
+                )[:2],
+                (True, "quota_exhausted_or_blocked"),
+            )
+        # `_check_force_safety_block` uses the same [-10, 110] tolerance
+        self.assertIsNone(
+            mod._check_force_safety_block(
+                mod.extract_weekly_window(
+                    {
+                        "rateLimits": {
+                            "limitId": "codex",
+                            "planType": "prolite",
+                            "primary": {"usedPercent": -0.0733, "windowDurationMins": 10080, "resetsAt": None},
+                        }
+                    }
+                ),
+                now_utc,
+                None,
+            )
+        )
+        self.assertEqual(
+            mod._check_force_safety_block(
+                mod.extract_weekly_window(
+                    {
+                        "rateLimits": {
+                            "limitId": "codex",
+                            "planType": "prolite",
+                            "primary": {"usedPercent": 100.5, "windowDurationMins": 10080, "resetsAt": now_ep + 3600},
+                        }
+                    }
+                ),
+                now_utc,
+                None,
+            ),
+            "quota_exhausted_or_blocked",
+        )
+
         # Malformed primary weekly fields fail loud; malformed sibling 5h fields degrade gracefully
-        for bad_used in (-0.1, 100.1, float("nan"), True, "0", None):
+        for bad_used in (-10.1, 110.1, -50, 150, float("nan"), True, "0", None):
             with self.assertRaises(ValueError):
                 _eval_win(now_ep + mod.WEEK_SECONDS, used_pct=bad_used)
         with self.assertRaises(ValueError):

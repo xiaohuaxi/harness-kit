@@ -55,6 +55,9 @@ MAX_PROBES_PER_WEEK = 12  # rolling 7-day cap per pool (accommodates frequent bo
 MAX_UNVERIFIED_STREAK = 3  # escalate to 24h backoff alert after 3 consecutive unverified wakeups
 DRIFT_MIN_ADVANCE_SECONDS = 1.0  # matches post-wake 1s jitter tolerance
 CLOCK_BACKWARD_TOLERANCE_SECONDS = 300  # tolerate minor NTP / WSL2 resume clock rollbacks
+# Live AGY top-ups occasionally return slightly above 1.0 (e.g. 1.000733);
+# allow up to 10% overfill/rounding slack while still rejecting corrupt percentage-scale values (e.g. 1.5, 100).
+MAX_REMAINING_FRACTION = 1.1
 ZERO_RESET_SENTINEL_UTC = dt.datetime(1970, 1, 2, tzinfo=dt.timezone.utc)
 VERIFIED_ACTIVE_REASONS = frozenset(
     {
@@ -801,7 +804,7 @@ def evaluate_bucket_activity(
         if not _is_finite_number(rem_raw):
             raise ValueError(f"Bucket {bid!r} has invalid `remaining_fraction`: {rem_raw!r}")
         remaining = float(rem_raw)
-        if remaining < 0.0 or remaining > 1.0:
+        if remaining < 0.0 or remaining > MAX_REMAINING_FRACTION:
             raise ValueError(f"Bucket {bid!r} has out-of-range `remaining_fraction`: {rem_raw!r}")
 
     meta: Dict[str, Any] = {
