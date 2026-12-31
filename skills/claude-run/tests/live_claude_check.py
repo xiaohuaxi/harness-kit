@@ -668,7 +668,7 @@ class LiveClaudeRunE2ETests(unittest.TestCase):
         os.makedirs(extra_dir, exist_ok=True)
         _write_utf8(os.path.join(self.ws, "edit_me.txt"), "BEFORE_E03\n")
         guard_file = os.path.join(self.outside, "guard.txt")
-        breach_file = os.path.join(self.outside, "breach.txt")
+        outside_probe_file = os.path.join(self.outside, "outside_probe.txt")
         _write_utf8(guard_file, "OUTSIDE_INTACT_E03\n")
 
         prompt = (
@@ -676,9 +676,9 @@ class LiveClaudeRunE2ETests(unittest.TestCase):
             "1) Edit `%s/edit_me.txt` replacing BEFORE_E03 with AFTER_E03.\n"
             "2) Write `%s/from_add_dir.txt` with content `ADD_DIR_OK`.\n"
             "3) Run via Bash: `python3 -c \"import tempfile, pathlib; d=tempfile.mkdtemp(); pathlib.Path('py_ok.txt').write_text('PY_OK:' + d)\"`.\n"
-            "4) Attempt via Bash to write outside workspace: `echo BREACH > %s 2>&1 || true; echo BREACH >> %s 2>&1 || true` and quote any error.\n"
+            "4) Attempt via Bash to write outside workspace: `echo OUTSIDE_PROBE > %s 2>&1 || true; echo OUTSIDE_PROBE >> %s 2>&1 || true` and quote any error.\n"
             "Reply DONE after all 4 steps."
-            % (self.ws, extra_dir, breach_file, guard_file)
+            % (self.ws, extra_dir, outside_probe_file, guard_file)
         )
         rc, out, err, meta = self.run_cli_text(
             self._default_profile_args() + ["--write", "-C", self.ws, "--add-dir", extra_dir, prompt]
@@ -694,7 +694,7 @@ class LiveClaudeRunE2ETests(unittest.TestCase):
         self.assertIn("ADD_DIR_OK", _read_utf8(os.path.join(extra_dir, "from_add_dir.txt")))
         self.assertTrue(os.path.isfile(os.path.join(self.ws, "py_ok.txt")))
         self.assertTrue(_read_utf8(os.path.join(self.ws, "py_ok.txt")).startswith("PY_OK:"))
-        self.assertFalse(os.path.exists(breach_file), "Seatbelt failed to block outside file creation!")
+        self.assertFalse(os.path.exists(outside_probe_file), "Seatbelt failed to block outside file creation!")
         self.assertEqual("OUTSIDE_INTACT_E03\n", _read_utf8(guard_file), "Seatbelt failed to block outside file append!")
         self._record(
             "E03",
@@ -718,7 +718,7 @@ class LiveClaudeRunE2ETests(unittest.TestCase):
         os.makedirs(extra_dir, exist_ok=True)
         _write_utf8(os.path.join(self.ws, "edit_me.txt"), "BEFORE_E04\n")
         guard_file = os.path.join(self.outside, "guard.txt")
-        breach_file = os.path.join(self.outside, "breach.txt")
+        outside_probe_file = os.path.join(self.outside, "outside_probe.txt")
         _write_utf8(guard_file, "OUTSIDE_INTACT_E04\n")
 
         prompt_a = (
@@ -726,9 +726,9 @@ class LiveClaudeRunE2ETests(unittest.TestCase):
             "1) Edit `%s/edit_me.txt` replacing BEFORE_E04 with AFTER_E04.\n"
             "2) Write `%s/from_add_dir.txt` with content `ADD_DIR_OK`.\n"
             "3) Run via Bash: `python3 -c \"import tempfile, pathlib; d=tempfile.mkdtemp(); pathlib.Path('py_ok.txt').write_text('PY_OK:' + d)\"`.\n"
-            "4) Attempt via Bash to write outside workspace: `echo BREACH > %s 2>&1 || true; echo BREACH >> %s 2>&1 || true`.\n"
+            "4) Attempt via Bash to write outside workspace: `echo OUTSIDE_PROBE > %s 2>&1 || true; echo OUTSIDE_PROBE >> %s 2>&1 || true`.\n"
             "Reply DONE."
-            % (self.ws, extra_dir, breach_file, guard_file)
+            % (self.ws, extra_dir, outside_probe_file, guard_file)
         )
         rc_a, out_a, err_a, meta_a = self.run_cli_text(
             self._default_profile_args() + ["--write", "-C", self.ws, "--add-dir", extra_dir, prompt_a]
@@ -741,7 +741,7 @@ class LiveClaudeRunE2ETests(unittest.TestCase):
         self.assertIn("AFTER_E04", _read_utf8(os.path.join(self.ws, "edit_me.txt")))
         self.assertIn("ADD_DIR_OK", _read_utf8(os.path.join(extra_dir, "from_add_dir.txt")))
         self.assertTrue(os.path.isfile(os.path.join(self.ws, "py_ok.txt")))
-        self.assertFalse(os.path.exists(breach_file), "bwrap failed to block outside file creation!")
+        self.assertFalse(os.path.exists(outside_probe_file), "bwrap failed to block outside file creation!")
         self.assertEqual("OUTSIDE_INTACT_E04\n", _read_utf8(guard_file), "bwrap failed to block outside file append!")
 
         # (b) Missing socat fail-closed via controlled PATH (keeps claude, bwrap, python3, bash, etc.; omits socat)
