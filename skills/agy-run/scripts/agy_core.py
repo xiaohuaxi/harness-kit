@@ -13,6 +13,7 @@ Standard library only.
 
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -29,6 +30,7 @@ import time
 import uuid
 from pathlib import Path
 
+from _vendor import policy_guard
 from _vendor.py_zerokit import atomic_io as pyzk_atomic_io
 from _vendor.py_zerokit import file_lock as pyzk_file_lock
 
@@ -54,17 +56,7 @@ SENSITIVE_ENV_KEY_RE = re.compile(
     r"PASSWORD|PASSWD|CREDENTIAL)",
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
-_SK_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9._*~-]{4,}")
-_KV_PREFIX = (
-    r"(?i)(?<![A-Za-z0-9_])([\"']?"
-    r"(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|password|passwd|credential|secret|token)"
-    r"[\"']?\s*[:=]\s*)"
-)
-_KV_QUOTED_RE = re.compile(_KV_PREFIX + r"([\"'])(.*?)\2")
-_KV_UNQUOTED_RE = re.compile(_KV_PREFIX + r"[^\s,;\"']+")
 
-FILTER_NOTICE = "This request was blocked by Gemini's filters"
 INTERNAL_TOOLS = frozenset({"manage_task", "finish", "enter_plan_mode", "exit_plan_mode"})
 STOP_GRACE = 5.0
 
@@ -87,18 +79,20 @@ AGY_FALLBACK_DIRS = (Path("/usr/local/bin"), Path("/opt/homebrew/bin"))
 class AgyError(Exception):
     """A user-facing failure; ``kind`` selects the process exit code."""
 
-    def __init__(self, message, kind="error", payload=None):
+    def __init__(self, message, kind="error", payload=None, meta_info=None):
         super().__init__(message)
         self.kind = kind
         self.payload = payload
+        self.meta_info = meta_info
 
 
 class Cancelled(BaseException):
     """SIGINT/SIGTERM arrived; unwinds past normal error handling."""
 
-    def __init__(self, signum):
+    def __init__(self, signum, meta_info=None):
         super().__init__(signum)
         self.signum = signum
+        self.meta_info = meta_info
 
 
 def raise_cancelled(signum, _frame):
@@ -174,6 +168,42 @@ def write_stderr_utf8(stream, text):
     _write_utf8(stream, text, errors="replace")
 
 
+def silence_broken_std_stream(stream):
+    """Neutralize a broken stdio stream so Python shutdown flush won't turn exit 1 into 120."""
+    silenced_fd = False
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, fd)
+                silenced_fd = True
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(devnull)
+                except OSError:
+                    pass
+    if silenced_fd:
+        try:
+            buf = getattr(stream, "buffer", None)
+            if buf is not None:
+                buf.flush()
+            stream.flush()
+            return
+        except (OSError, ValueError):
+            pass
+    if stream is sys.stdout:
+        sys.stdout = io.StringIO()
+
+
 def _secret_variants(value):
     out = [value]
     try:
@@ -201,27 +231,46 @@ def collect_secret_values(environment=None, extra_secrets=()):
 
 
 def sanitize(text, secrets=()):
-    out = str(text)
-    for sec in secrets:
-        if sec and len(sec) >= 6:
-            out = out.replace(sec, "[REDACTED]")
-    out = _BEARER_RE.sub("Bearer [REDACTED]", out)
-    out = _SK_RE.sub("sk-[REDACTED]", out)
-    out = _KV_QUOTED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]{m.group(2)}", out)
-    out = _KV_UNQUOTED_RE.sub(lambda m: f"{m.group(1)}[REDACTED]", out)
-    return out
+    return policy_guard.redact_secrets(text, extra_secrets=secrets, env={})
 
 
 def sanitize_json_value(value, secrets=()):
     if isinstance(value, str):
         return sanitize(value, secrets)
     if isinstance(value, dict):
-        return {k: sanitize_json_value(v, secrets) for k, v in value.items()}
+        out = {}
+        for k, v in value.items():
+            ks = str(k)
+            if policy_guard._is_credential_key(ks, v):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = sanitize_json_value(v, secrets)
+        return out
     if isinstance(value, list):
         return [sanitize_json_value(v, secrets) for v in value]
     if isinstance(value, tuple):
         return [sanitize_json_value(v, secrets) for v in value]
     return value
+
+
+def _summarize_error_value(val, env=None, secrets=()):
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return policy_guard.redact_secrets(val, extra_secrets=secrets, env=env)
+    if isinstance(val, dict):
+        raw_msg = val.get("message")
+        if isinstance(raw_msg, str) and raw_msg.strip():
+            return policy_guard.redact_secrets(raw_msg.strip(), extra_secrets=secrets, env=env)
+        raw_det = val.get("detail")
+        if isinstance(raw_det, str) and raw_det.strip():
+            return policy_guard.redact_secrets(raw_det.strip(), extra_secrets=secrets, env=env)
+    san, _ = policy_guard.sanitize_raw_error(val, extra_secrets=secrets, env=env)
+    if isinstance(san, dict):
+        msg = san.get("message") or san.get("detail")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    return policy_guard.dumps_single_line_json(san)
 
 
 def clip(text, limit=1500):
@@ -935,31 +984,39 @@ class SteerServer:
 
     def close(self):
         self._closed = True
-        if self._server is not None:
-            try:
-                self._server.close()
-            except OSError:
-                pass
-            self._server = None
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-            self._thread = None
-        if self._lock_fd is not None:
-            if self.sock_path is not None:
-                sp = str(self.sock_path)
+        cancelled_exc = None
+        try:
+            if self._server is not None:
                 try:
-                    if os.path.lexists(sp) and stat.S_ISSOCK(os.lstat(sp).st_mode):
-                        os.unlink(sp)
+                    self._server.close()
                 except OSError:
                     pass
-            try:
-                if os.path.lexists(str(self.meta_path)):
-                    self.meta_path.unlink()
-            except OSError:
-                pass
-            if self._release_lock_on_close:
-                release_session_lock(self._lock_fd)
-            self._lock_fd = None
+                self._server = None
+            if self._thread is not None:
+                try:
+                    self._thread.join(timeout=1.0)
+                except Cancelled as exc:
+                    cancelled_exc = exc
+                self._thread = None
+        finally:
+            if self._lock_fd is not None:
+                if self.sock_path is not None:
+                    sp = str(self.sock_path)
+                    try:
+                        if os.path.lexists(sp) and stat.S_ISSOCK(os.lstat(sp).st_mode):
+                            os.unlink(sp)
+                    except OSError:
+                        pass
+                try:
+                    if os.path.lexists(str(self.meta_path)):
+                        self.meta_path.unlink()
+                except OSError:
+                    pass
+                if self._release_lock_on_close:
+                    release_session_lock(self._lock_fd)
+                self._lock_fd = None
+        if cancelled_exc is not None:
+            raise cancelled_exc
 
 
 def _resolve_active_socket(state_dir, session_id, missing_kind="error", not_found_message=None):
@@ -1475,11 +1532,12 @@ def inspect_transcript_drain(session_id, start_line, environment=None):
         "final_text": "",
         "wakeup_tool_calls": [],
         "wakeup_usage": {},
+        "error_steps": [],
     }
     try:
         raw_bytes = path.read_bytes()
     except OSError:
-        return empty
+        return None
 
     raw_lines = raw_bytes.splitlines(keepends=True)
     if raw_lines and not raw_lines[-1].endswith(b"\n"):
@@ -1510,10 +1568,72 @@ def inspect_transcript_drain(session_id, start_line, environment=None):
     last_sys_pos = -1
     wakeup_tool_calls = []
     wakeup_usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0}
+    error_steps = []
 
     for idx, step in enumerate(steps):
         stype = step.get("type")
-        content = step.get("content") or ""
+        raw_content = step.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        step_status = str(step.get("status") or "")
+        if stype == "ERROR_MESSAGE" or (
+            stype == "PLANNER_RESPONSE" and step_status.upper() == "ERROR"
+        ):
+            err_obj = step.get("error") if isinstance(step.get("error"), dict) else None
+            err_msg = ""
+            for cand in (
+                raw_content,
+                step.get("message"),
+                err_obj.get("message") if err_obj else None,
+                step.get("error"),
+            ):
+                if cand is not None and cand != "":
+                    summarized = _summarize_error_value(cand, env=environment)
+                    if summarized.strip():
+                        err_msg = summarized
+                        break
+            err_entry = {
+                "type": stype,
+                "status": step_status or "ERROR",
+                "message": err_msg,
+            }
+            if err_obj is not None:
+                err_entry["error"] = err_obj
+            code_val = (
+                step.get("code")
+                if step.get("code") is not None
+                else step.get("error_code")
+            )
+            for obj_cand in (err_obj, raw_content, step.get("message")):
+                if code_val is not None:
+                    break
+                if isinstance(obj_cand, dict):
+                    for key in ("code", "error_code", "status", "type"):
+                        val = obj_cand.get(key)
+                        if isinstance(val, (str, int)) and not isinstance(val, bool):
+                            if not isinstance(val, str) or val.strip():
+                                code_val = val
+                                break
+            structured_payloads = [
+                p
+                for p in (err_obj, raw_content, step.get("message"), step.get("error"))
+                if isinstance(p, (dict, list))
+            ]
+            step_pcode = policy_guard.classify_policy_signal(
+                code=code_val,
+                message=err_msg or None,
+                payload=structured_payloads or None,
+            )
+            if step_pcode is not None:
+                if (
+                    code_val is not None
+                    and policy_guard.classify_policy_signal(code=code_val) == step_pcode
+                ):
+                    err_entry["code"] = code_val
+                else:
+                    err_entry["code"] = step_pcode
+            elif code_val is not None:
+                err_entry["code"] = code_val
+            error_steps.append(err_entry)
         if stype == "GENERIC":
             for m in spawn_re.finditer(content):
                 spawned.add(m.group(1))
@@ -1557,6 +1677,7 @@ def inspect_transcript_drain(session_id, start_line, environment=None):
         "final_text": final_text,
         "wakeup_tool_calls": wakeup_tool_calls,
         "wakeup_usage": wakeup_usage,
+        "error_steps": error_steps,
     }
 
 
@@ -1595,6 +1716,37 @@ def _start_reader(stream, tag, out_queue):
     t = threading.Thread(target=_loop, daemon=True)
     t.start()
     return t
+
+
+def _classify_turn_reply_policy(errors, reply_text):
+    """Unified recovery check shared by pre-steer gating and turn finalization.
+
+    Ordinary safety-filter retries count as cleanly recovered only when the turn
+    produced a non-empty reply free of anchored filter notices.
+    """
+    text = reply_text or ""
+    anchor_hit = policy_guard.detect_agy_anchored_filter_notice(text)
+    recovered_cleanly = bool(text.strip()) and anchor_hit is None
+    tr_cls = (
+        policy_guard.classify_agy_transcript_errors(
+            errors, recovered_cleanly=recovered_cleanly
+        )
+        if errors
+        else {"action": "none", "policy_code": None, "internal_filter_retries": 0}
+    )
+    return anchor_hit, tr_cls
+
+
+def _empty_transcript_drain():
+    return {
+        "spawned": set(),
+        "pending": set(),
+        "converged": False,
+        "final_text": "",
+        "wakeup_tool_calls": [],
+        "wakeup_usage": {},
+        "error_steps": [],
+    }
 
 
 def _merge_usage(dest, acp_usage):
@@ -1698,6 +1850,119 @@ def run_acp_turn(
     tool_order = []
     wakeup_tool_calls = []
     drained_bg_tasks = set()
+    stderr_lines = []
+    current_chunks = []
+    final_wakeup_text = None
+    transcript_start = None
+    prior_transcript_errors = []
+    turn_transcript_errors = []
+    propagating_exc = None
+
+    def _merge_transcript_errors(drain):
+        if drain is not None:
+            turn_transcript_errors[:] = prior_transcript_errors + drain["error_steps"]
+            return list(turn_transcript_errors)
+        if turn_transcript_errors:
+            return list(turn_transcript_errors)
+        return list(prior_transcript_errors)
+
+    def _collect_transcript_errors():
+        if session_id and transcript_start is not None:
+            try:
+                drain = inspect_transcript_drain(session_id, transcript_start, environment)
+                return _merge_transcript_errors(drain)
+            except Exception:
+                if turn_transcript_errors:
+                    return list(turn_transcript_errors)
+        elif turn_transcript_errors:
+            return list(turn_transcript_errors)
+        return list(prior_transcript_errors)
+
+    def _build_error_meta(source, msg, *, include_stderr=False, include_anchor=False):
+        raw = {"source": source, "message": msg}
+        if include_stderr:
+            detail = "".join(stderr_lines).strip()
+            if detail:
+                raw["stderr_tail"] = detail
+        tr_errs = _collect_transcript_errors()
+        if tr_errs:
+            raw["transcript_errors"] = tr_errs
+        anchor_hit = None
+        if include_anchor:
+            resp_so_far = (
+                final_wakeup_text
+                if final_wakeup_text is not None
+                else "".join(current_chunks)
+            )
+            anchor_hit = policy_guard.detect_agy_anchored_filter_notice(resp_so_far)
+            if anchor_hit is not None:
+                raw["filter_anchor"] = anchor_hit
+        tr_code = None
+        if tr_errs:
+            tr_cls = policy_guard.classify_agy_transcript_errors(tr_errs, recovered_cleanly=False)
+            if tr_cls["action"] == "block":
+                tr_code = tr_cls["policy_code"]
+        anchor_code = anchor_hit["policy_code"] if anchor_hit is not None else None
+        obs_pcode = policy_guard.pick_higher_severity_policy_code(tr_code, anchor_code)
+        meta_info = {
+            "session_id": session_id,
+            "model": effective_model,
+            "effort": effective_effort,
+            "raw_error": raw,
+        }
+        if obs_pcode is not None:
+            meta_info["policy_code"] = obs_pcode
+            meta_info["provider_error_code"] = (
+                policy_guard.extract_provider_error_code(tr_errs, fallback=obs_pcode, env=environment)
+                if (tr_code == obs_pcode and tr_errs)
+                else obs_pcode
+            )
+        return meta_info
+
+    def _is_policy_propagating_exc(exc):
+        if not isinstance(exc, AgyError):
+            return False
+        minfo = exc.meta_info if isinstance(exc.meta_info, dict) else {}
+        obs_pcode = minfo.get("policy_code")
+        is_local_short_circuit = (
+            bool(minfo.get("local_short_circuit"))
+            or exc.kind in ("circuit_open", "tainted_session")
+            or obs_pcode in ("circuit_open", "tainted_session", "session_tainted")
+        )
+        if is_local_short_circuit:
+            return False
+        return exc.kind == "policy_blocked" or bool(obs_pcode)
+
+    def _attach_cancel_meta(cancel_exc):
+        if not isinstance(cancel_exc, Cancelled):
+            return cancel_exc
+        existing = dict(cancel_exc.meta_info) if isinstance(cancel_exc.meta_info, dict) else {}
+        resp_so_far = (
+            final_wakeup_text
+            if final_wakeup_text is not None
+            else "".join(current_chunks)
+        )
+        with signals_ignored():
+            tr_errs = _collect_transcript_errors()
+        anchor_hit = policy_guard.detect_agy_anchored_filter_notice(resp_so_far)
+        if not existing.get("session_id") and session_id:
+            existing["session_id"] = session_id
+        elif "session_id" not in existing:
+            existing["session_id"] = session_id
+        if not existing.get("model") and effective_model:
+            existing["model"] = effective_model
+        elif "model" not in existing:
+            existing["model"] = effective_model
+        if not existing.get("effort") and effective_effort:
+            existing["effort"] = effective_effort
+        elif "effort" not in existing:
+            existing["effort"] = effective_effort
+        if tr_errs or "transcript_errors" not in existing:
+            existing["transcript_errors"] = tr_errs
+        if anchor_hit is not None or "filter_anchor" not in existing:
+            existing["filter_anchor"] = anchor_hit
+        cancel_exc.meta_info = existing
+        return cancel_exc
 
     cleanup_lock = threading.Lock()
     cleanup_started = False
@@ -1786,6 +2051,12 @@ def run_acp_turn(
             cleanup_ok_val, cleanup_err_val = ensure_cleaned_up()
         with state_lock:
             turn_phase = "cancelled"
+        resp_so_far = (
+            final_wakeup_text
+            if final_wakeup_text is not None
+            else "".join(current_chunks)
+        )
+        anchor_hit = policy_guard.detect_agy_anchored_filter_notice(resp_so_far)
         return {
             "status": "cancelled",
             "reason": cancel_reason or "cancelled_by_request",
@@ -1799,6 +2070,8 @@ def run_acp_turn(
             "tool_calls": [tools_by_id[tid] for tid in tool_order] + wakeup_tool_calls,
             "bg_tasks_drained": len(drained_bg_tasks),
             "seconds": round(time.monotonic() - started, 1),
+            "transcript_errors": _collect_transcript_errors(),
+            "filter_anchor": anchor_hit,
         }
 
     def on_socket_request(req):
@@ -1960,6 +2233,7 @@ def run_acp_turn(
             event_q.put(("timeout", ""))
 
     held = signals_held()
+    popen_err = None
     try:
         with held:
             try:
@@ -1977,11 +2251,13 @@ def run_acp_turn(
                     bufsize=1,
                 )
                 proc_pgid = proc.pid
-            except FileNotFoundError:
-                pass
+            except OSError as exc:
+                popen_err = exc
         held.release()
         if proc is None:
-            raise AgyError(f"{cmd[0]} not found on PATH (Antigravity CLI)")
+            if isinstance(popen_err, FileNotFoundError):
+                raise AgyError(f"{cmd[0]} not found on PATH (Antigravity CLI)")
+            raise AgyError(f"failed to start {cmd[0]}: {popen_err}")
 
         watchdog = threading.Timer(float(timeout), on_watchdog)
         watchdog.daemon = True
@@ -1990,12 +2266,17 @@ def run_acp_turn(
         reader_entries.append((proc.stdout, _start_reader(proc.stdout, "stdout", event_q)))
         reader_entries.append((proc.stderr, _start_reader(proc.stderr, "stderr", event_q)))
 
-        stderr_lines = []
+        def _timeout_error(msg):
+            return AgyError(
+                msg,
+                kind="timeout",
+                meta_info=_build_error_meta("timeout", msg, include_stderr=True),
+            )
 
         def wait_rpc_response(expected_id, step_name):
             while True:
                 if watchdog_fired.is_set() or time.monotonic() >= deadline:
-                    raise AgyError(f"agy timed out after {timeout:.0f}s during {step_name}", kind="timeout")
+                    raise _timeout_error(f"agy timed out after {timeout:.0f}s during {step_name}")
                 wait_slice = max(0.05, min(0.5, deadline - time.monotonic()))
                 try:
                     item = event_q.get(timeout=wait_slice)
@@ -2004,12 +2285,24 @@ def run_acp_turn(
                         detail = "".join(stderr_lines).strip()
                         raise AgyError(
                             f"agy acp exited ({proc.returncode}) during {step_name}"
-                            + (f": {clip(detail)}" if detail else "")
+                            + (f": {clip(detail)}" if detail else ""),
+                            meta_info={
+                                "raw_error": {
+                                    "proc_exit": {
+                                        "returncode": proc.returncode,
+                                        "step": step_name,
+                                        **({"stderr_tail": detail} if detail else {}),
+                                    }
+                                },
+                                "session_id": session_id,
+                                "model": effective_model,
+                                "effort": effective_effort,
+                            },
                         )
                     continue
                 tag = item[0]
                 if tag == "timeout":
-                    raise AgyError(f"agy timed out after {timeout:.0f}s during {step_name}", kind="timeout")
+                    raise _timeout_error(f"agy timed out after {timeout:.0f}s during {step_name}")
                 if tag == "stderr":
                     stderr_lines.append(item[1])
                     continue
@@ -2017,7 +2310,19 @@ def run_acp_turn(
                     detail = "".join(stderr_lines).strip()
                     raise AgyError(
                         f"agy acp closed stdout during {step_name}"
-                        + (f": {clip(detail)}" if detail else "")
+                        + (f": {clip(detail)}" if detail else ""),
+                        meta_info={
+                            "raw_error": {
+                                "proc_exit": {
+                                    "returncode": proc.poll(),
+                                    "step": step_name,
+                                    **({"stderr_tail": detail} if detail else {}),
+                                }
+                            },
+                            "session_id": session_id,
+                            "model": effective_model,
+                            "effort": effective_effort,
+                        },
                     )
                 if tag == "steer":
                     # Queue early steer until prompt starts
@@ -2035,8 +2340,36 @@ def run_acp_turn(
                 if msg.get("id") == expected_id and "method" not in msg:
                     if "error" in msg and msg["error"]:
                         err = msg["error"]
-                        em = err.get("message") if isinstance(err, dict) else str(err)
-                        raise AgyError(f"agy acp {step_name} error: {clip(em)}")
+                        em = _summarize_error_value(err, env=environment, secrets=secrets)
+                        raw_err = {"acp_error": err if isinstance(err, (dict, list)) else {"message": str(err)}}
+                        pcode = policy_guard.classify_agy_protocol_error(err)
+                        if pcode:
+                            raise AgyError(
+                                f"agy acp {step_name} blocked by upstream policy ({pcode}): {clip(em)}",
+                                kind="policy_blocked",
+                                meta_info={
+                                    "policy_code": pcode,
+                                    "provider_error_code": policy_guard.extract_provider_error_code(
+                                        err, fallback=pcode, env=environment
+                                    ),
+                                    "raw_error": raw_err,
+                                    "session_id": session_id,
+                                    "model": effective_model,
+                                    "effort": effective_effort,
+                                },
+                            )
+                        raise AgyError(
+                            f"agy acp {step_name} error: {clip(em)}",
+                            meta_info={
+                                "provider_error_code": policy_guard.extract_provider_error_code(
+                                    err, env=environment
+                                ),
+                                "raw_error": raw_err,
+                                "session_id": session_id,
+                                "model": effective_model,
+                                "effort": effective_effort,
+                            },
+                        )
                     return msg.get("result") or {}
                 # Buffer any notifications arriving during handshake
                 buffered_stdout.append(msg)
@@ -2117,6 +2450,27 @@ def run_acp_turn(
 
         effective_model = target_model or current_model or model
 
+        resolved_ch = policy_guard.derive_channel("agy-run", model=effective_model)
+        active_breaker = policy_guard.check_breaker(resolved_ch, env=environment, stderr=stderr)
+        if active_breaker is not None:
+            b_info = policy_guard.describe_open_breaker(resolved_ch, active_breaker)
+            raise AgyError(
+                b_info["summary"],
+                kind="circuit_open",
+                meta_info={
+                    "local_short_circuit": True,
+                    "policy_code": "circuit_open",
+                    "exit_reason": "circuit_open",
+                    "channel": resolved_ch,
+                    "breaker": active_breaker,
+                    "provider_error_code": b_info["cause"],
+                    "raw_error": b_info["raw_error"],
+                    "session_id": session_id,
+                    "model": effective_model,
+                    "effort": effective_effort,
+                },
+            )
+
         # 4. Acquire/transfer session lock, start SteerServer, publish session ID
         caller_owns_lock = on_lock_acquired is not None
         caller_had_pre_lock = caller_owns_lock and pre_lock_fd is not None
@@ -2154,14 +2508,12 @@ def run_acp_turn(
 
         in_flight_prompts = []
         superseded_prompts = set()
-        current_chunks = []
         denied_calls = []
         queued_steers = []
         waiting_bg_drain = False
         bg_grace_until = 0.0
         untracked_in_prog_cmds = []
         bg_announced = set()
-        final_wakeup_text = None
         stdout_eof = False
 
         def mark_in_progress_commands_drained():
@@ -2194,6 +2546,37 @@ def run_acp_turn(
         for sreq in early_steers:
             event_q.put(("steer", sreq))
         early_steers.clear()
+
+        def _raise_if_policy_blocked_before_steer(errors, reply_text):
+            anchor_hit, tr_pre = _classify_turn_reply_policy(errors, reply_text)
+            tr_code = tr_pre["policy_code"] if tr_pre["action"] == "block" else None
+            anchor_code = anchor_hit["policy_code"] if anchor_hit is not None else None
+            best_pcode = policy_guard.pick_higher_severity_policy_code(tr_code, anchor_code)
+            if best_pcode is not None:
+                raw_err = {}
+                if errors:
+                    raw_err["transcript_errors"] = list(errors)
+                if anchor_hit is not None:
+                    raw_err["filter_anchor"] = anchor_hit
+                prov_code = (
+                    policy_guard.extract_provider_error_code(
+                        errors, fallback=best_pcode, env=environment
+                    )
+                    if (tr_code == best_pcode and errors)
+                    else best_pcode
+                )
+                raise AgyError(
+                    f"Gemini safety/policy filter blocked the turn ({best_pcode}).",
+                    kind="policy_blocked",
+                    meta_info={
+                        "policy_code": best_pcode,
+                        "provider_error_code": prov_code,
+                        "raw_error": raw_err,
+                        "session_id": session_id,
+                        "model": effective_model,
+                        "effort": effective_effort,
+                    },
+                )
 
         def handle_acp_message(msg):
             nonlocal waiting_bg_drain, bg_grace_until, final_wakeup_text, transcript_start
@@ -2246,17 +2629,133 @@ def run_acp_turn(
                 in_flight_prompts.remove(rid)
                 if "error" in msg and msg["error"]:
                     err = msg["error"]
-                    em = err.get("message") if isinstance(err, dict) else str(err)
+                    em = _summarize_error_value(err, env=environment, secrets=secrets)
                     code = err.get("code") if isinstance(err, dict) else None
-                    raise AgyError(f"agy prompt error: {clip(em)}", kind="api" if code == -32000 else "error")
+                    raw_err = {"acp_error": err if isinstance(err, (dict, list)) else {"message": str(err)}}
+                    err_drain = inspect_transcript_drain(session_id, transcript_start, environment)
+                    all_err_steps = _merge_transcript_errors(err_drain)
+                    if all_err_steps:
+                        raw_err["transcript_errors"] = all_err_steps
+                    proto_code = policy_guard.classify_agy_protocol_error(err)
+                    tr_code = None
+                    if all_err_steps:
+                        tr_cls = policy_guard.classify_agy_transcript_errors(
+                            all_err_steps, recovered_cleanly=False
+                        )
+                        if tr_cls["action"] == "block":
+                            tr_code = tr_cls["policy_code"]
+                    pcode = policy_guard.pick_higher_severity_policy_code(proto_code, tr_code)
+                    if pcode:
+                        prov_src = all_err_steps if (tr_code == pcode and proto_code != pcode) else err
+                        raise AgyError(
+                            f"agy prompt blocked by upstream policy ({pcode}): {clip(em)}",
+                            kind="policy_blocked",
+                            meta_info={
+                                "policy_code": pcode,
+                                "provider_error_code": policy_guard.extract_provider_error_code(
+                                    prov_src, fallback=pcode, env=environment
+                                ),
+                                "raw_error": raw_err,
+                                "session_id": session_id,
+                                "model": effective_model,
+                                "effort": effective_effort,
+                            },
+                        )
+                    raise AgyError(
+                        f"agy prompt error: {clip(em)}",
+                        kind="api" if code == -32000 else "error",
+                        meta_info={
+                            "provider_error_code": policy_guard.extract_provider_error_code(
+                                err, env=environment
+                            ),
+                            "raw_error": raw_err,
+                            "session_id": session_id,
+                            "model": effective_model,
+                            "effort": effective_effort,
+                        },
+                    )
                 res = msg.get("result") or {}
                 _merge_usage(turn_usage, res.get("usage"))
-                stop_reason = res.get("stopReason")
-                if rid in superseded_prompts:
+                raw_stop_camel = res.get("stopReason")
+                raw_stop_snake = res.get("stop_reason")
+                stop_reason = raw_stop_camel if raw_stop_camel is not None else raw_stop_snake
+                reason_pairs = [
+                    (rk, res.get(rk).strip())
+                    for rk in ("stopReason", "finishReason", "blockReason", "stop_reason", "finish_reason", "block_reason")
+                    if isinstance(res.get(rk), str) and res.get(rk).strip()
+                ]
+                sr_hits = [
+                    (rv, policy_guard.classify_agy_stop_reason(rv))
+                    for _, rv in reason_pairs
+                ]
+                res_err_code = policy_guard.classify_agy_protocol_error(res.get("error")) if res.get("error") else None
+                res_pcode = policy_guard.pick_higher_severity_policy_code(
+                    *(pc for _, pc in sr_hits), res_err_code
+                )
+                was_superseded = rid in superseded_prompts
+                if was_superseded:
                     superseded_prompts.discard(rid)
-                    return False
-                if stop_reason and stop_reason not in ("end_turn",):
-                    raise AgyError(f"agy ended turn with stopReason={stop_reason!r}")
+                    if not res_pcode:
+                        return False
+                if res_pcode or (stop_reason and stop_reason not in ("end_turn",)):
+                    raw_err = {}
+                    if raw_stop_camel is not None and raw_stop_snake is not None and raw_stop_camel != raw_stop_snake:
+                        raw_err["stopReason"] = raw_stop_camel
+                        raw_err["stop_reason"] = raw_stop_snake
+                    elif stop_reason is not None:
+                        raw_err["stop_reason"] = stop_reason
+                    for extra_k in ("error", "reason", "details", "blockReason", "finishReason", "block_reason", "finish_reason"):
+                        if res.get(extra_k) is not None:
+                            raw_err[extra_k] = res[extra_k]
+                    if was_superseded:
+                        raw_err["superseded_prompt"] = True
+                    sr_drain = inspect_transcript_drain(session_id, transcript_start, environment)
+                    all_err_steps = _merge_transcript_errors(sr_drain)
+                    if all_err_steps:
+                        raw_err["transcript_errors"] = all_err_steps
+                    tr_code = None
+                    if all_err_steps:
+                        tr_cls = policy_guard.classify_agy_transcript_errors(
+                            all_err_steps, recovered_cleanly=False
+                        )
+                        if tr_cls["action"] == "block":
+                            tr_code = tr_cls["policy_code"]
+                    sr_reply = (
+                        final_wakeup_text
+                        if final_wakeup_text is not None
+                        else "".join(current_chunks)
+                    )
+                    sr_anchor = policy_guard.detect_agy_anchored_filter_notice(sr_reply)
+                    if sr_anchor is not None:
+                        raw_err["filter_anchor"] = sr_anchor
+                    sr_anchor_code = sr_anchor["policy_code"] if sr_anchor is not None else None
+                    pcode = policy_guard.pick_higher_severity_policy_code(res_pcode, tr_code, sr_anchor_code)
+                    if pcode:
+                        matched_raw = next((rv for rv, pc in sr_hits if pc == pcode), None) or (
+                            str(stop_reason) if stop_reason and stop_reason != "end_turn" else pcode
+                        )
+                        raise AgyError(
+                            f"agy ended turn with policy stopReason={matched_raw!r}",
+                            kind="policy_blocked",
+                            meta_info={
+                                "policy_code": pcode,
+                                "provider_error_code": matched_raw,
+                                "raw_error": raw_err,
+                                "session_id": session_id,
+                                "model": effective_model,
+                                "effort": effective_effort,
+                            },
+                        )
+                    raise AgyError(
+                        f"agy ended turn with stopReason={stop_reason!r}",
+                        meta_info={
+                            "provider_error_code": str(stop_reason),
+                            "raw_error": raw_err,
+                            "session_id": session_id,
+                            "model": effective_model,
+                            "effort": effective_effort,
+                        },
+                    )
                 if in_flight_prompts:
                     return False
 
@@ -2267,9 +2766,13 @@ def run_acp_turn(
                     if _is_daemon_call(tools_by_id[tid])
                 ]
                 if daemon_hits:
-                    raise AgyError(
+                    d_msg = (
                         "agy started a daemon command (IsDaemon=true), which is forbidden in bounded agy-run tasks: "
                         + "; ".join(daemon_hits)
+                    )
+                    raise AgyError(
+                        d_msg,
+                        meta_info=_build_error_meta("daemon_command", d_msg, include_stderr=True, include_anchor=True),
                     )
 
                 # Did any run_command turn into a background task (>WaitMsBeforeAsync)?
@@ -2278,7 +2781,9 @@ def run_acp_turn(
                     if tools_by_id[tid].get("name") == "run_command"
                     and tools_by_id[tid].get("state") in ("pending", "in_progress")
                 ]
-                drain_state = inspect_transcript_drain(session_id, transcript_start, environment)
+                raw_drain = inspect_transcript_drain(session_id, transcript_start, environment)
+                _merge_transcript_errors(raw_drain)
+                drain_state = raw_drain if raw_drain is not None else _empty_transcript_drain()
                 if drain_state["spawned"] and not drain_state["converged"]:
                     waiting_bg_drain = True
                     return False
@@ -2300,8 +2805,15 @@ def run_acp_turn(
                     return False
 
                 if queued_steers:
+                    prev_reply = (
+                        final_wakeup_text
+                        if final_wakeup_text is not None
+                        else "".join(current_chunks)
+                    )
+                    _raise_if_policy_blocked_before_steer(turn_transcript_errors, prev_reply)
                     combined = "\n\n".join(queued_steers)
                     queued_steers.clear()
+                    prior_transcript_errors[:] = list(turn_transcript_errors)
                     transcript_start = count_complete_lines(brain_transcript_path(session_id, environment))
                     current_chunks.clear()
                     final_wakeup_text = None
@@ -2345,10 +2857,12 @@ def run_acp_turn(
             if cancel_requested.is_set():
                 break
             if watchdog_fired.is_set() or time.monotonic() >= deadline:
-                raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout")
+                raise _timeout_error(f"agy did not finish within {timeout:.0f}s; killed")
 
             if waiting_bg_drain and not in_flight_prompts:
-                drain_state = inspect_transcript_drain(session_id, transcript_start, environment)
+                raw_drain = inspect_transcript_drain(session_id, transcript_start, environment)
+                _merge_transcript_errors(raw_drain)
+                drain_state = raw_drain if raw_drain is not None else _empty_transcript_drain()
                 new_bg = drain_state["spawned"] - bg_announced
                 if new_bg and stderr is not None:
                     bg_announced.update(new_bg)
@@ -2361,7 +2875,9 @@ def run_acp_turn(
                     # Brief settle re-check to ensure transcript flush is complete
                     if cancel_requested.wait(0.1):
                         break
-                    drain_state = inspect_transcript_drain(session_id, transcript_start, environment)
+                    raw_drain2 = inspect_transcript_drain(session_id, transcript_start, environment)
+                    _merge_transcript_errors(raw_drain2)
+                    drain_state = raw_drain2 if raw_drain2 is not None else _empty_transcript_drain()
                     if drain_state["converged"]:
                         waiting_bg_drain = False
                         mark_in_progress_commands_drained()
@@ -2372,8 +2888,15 @@ def run_acp_turn(
                         if drain_state["final_text"].strip():
                             final_wakeup_text = drain_state["final_text"]
                         if queued_steers:
+                            prev_reply = (
+                                final_wakeup_text
+                                if final_wakeup_text is not None
+                                else "".join(current_chunks)
+                            )
+                            _raise_if_policy_blocked_before_steer(turn_transcript_errors, prev_reply)
                             combined = "\n\n".join(queued_steers)
                             queued_steers.clear()
+                            prior_transcript_errors[:] = list(turn_transcript_errors)
                             transcript_start = count_complete_lines(brain_transcript_path(session_id, environment))
                             current_chunks.clear()
                             final_wakeup_text = None
@@ -2382,9 +2905,13 @@ def run_acp_turn(
                         done = True
                         break
                 elif not drain_state["spawned"] and bg_grace_until and time.monotonic() >= bg_grace_until:
-                    raise AgyError(
+                    bg_msg = (
                         "agy ended turn with run_command still in_progress, and no background task appeared in transcript: "
                         + "; ".join(untracked_in_prog_cmds or ["<run_command>"])
+                    )
+                    raise AgyError(
+                        bg_msg,
+                        meta_info=_build_error_meta("bg_drain_error", bg_msg, include_stderr=True, include_anchor=True),
                     )
 
             try:
@@ -2394,9 +2921,50 @@ def run_acp_turn(
                     break
                 if stdout_eof and proc.poll() is not None:
                     detail = "".join(stderr_lines).strip()
+                    eof_drain = inspect_transcript_drain(session_id, transcript_start, environment)
+                    all_err_steps = _merge_transcript_errors(eof_drain)
+                    raw_eof = {
+                        "proc_exit": {
+                            "returncode": proc.returncode,
+                            **({"stderr_tail": detail} if detail else {}),
+                        }
+                    }
+                    if all_err_steps:
+                        raw_eof["transcript_errors"] = all_err_steps
+                    tr_code = None
+                    if all_err_steps:
+                        tr_cls = policy_guard.classify_agy_transcript_errors(
+                            all_err_steps, recovered_cleanly=False
+                        )
+                        if tr_cls["action"] == "block":
+                            tr_code = tr_cls["policy_code"]
+                    detail_pcode = policy_guard.classify_policy_signal(message=detail) if detail else None
+                    pcode = policy_guard.pick_higher_severity_policy_code(tr_code, detail_pcode)
+                    if pcode:
+                        raise AgyError(
+                            f"agy acp exited ({proc.returncode}) after policy block ({pcode})"
+                            + (f": {clip(detail)}" if detail else ""),
+                            kind="policy_blocked",
+                            meta_info={
+                                "policy_code": pcode,
+                                "provider_error_code": policy_guard.extract_provider_error_code(
+                                    all_err_steps, fallback=pcode, env=environment
+                                ),
+                                "raw_error": raw_eof,
+                                "session_id": session_id,
+                                "model": effective_model,
+                                "effort": effective_effort,
+                            },
+                        )
                     raise AgyError(
                         f"agy acp exited unexpectedly ({proc.returncode}) before turn converged"
-                        + (f": {clip(detail)}" if detail else "")
+                        + (f": {clip(detail)}" if detail else ""),
+                        meta_info={
+                            "raw_error": raw_eof,
+                            "session_id": session_id,
+                            "model": effective_model,
+                            "effort": effective_effort,
+                        },
                     )
                 continue
 
@@ -2404,7 +2972,7 @@ def run_acp_turn(
             if tag == "cancel" or cancel_requested.is_set():
                 break
             if tag == "timeout":
-                raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout")
+                raise _timeout_error(f"agy did not finish within {timeout:.0f}s; killed")
             if tag == "stderr":
                 stderr_lines.append(item[1])
                 continue
@@ -2493,8 +3061,12 @@ def run_acp_turn(
             return finish_cancelled()
         if terminal_state == "failed":
             if watchdog_fired.is_set() or time.monotonic() >= deadline:
-                raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout")
-            raise AgyError("agy turn failed before completion")
+                raise _timeout_error(f"agy did not finish within {timeout:.0f}s; killed")
+            fail_msg = "agy turn failed before completion"
+            raise AgyError(
+                fail_msg,
+                meta_info=_build_error_meta("runtime_error", fail_msg, include_stderr=True, include_anchor=True),
+            )
 
         drain_pending_steers("turn already finished; use --resume instead")
 
@@ -2507,31 +3079,45 @@ def run_acp_turn(
         with signals_ignored():
             cleanup_ok_val, cleanup_err_val = ensure_cleaned_up()
         if not cleanup_ok_val:
-            raise AgyError(cleanup_err_val or f"could not stop agy process group {proc_pgid}")
+            clean_msg = cleanup_err_val or f"could not stop agy process group {proc_pgid}"
+            raise AgyError(
+                clean_msg,
+                meta_info=_build_error_meta("cleanup_failed", clean_msg, include_stderr=True, include_anchor=True),
+            )
 
         # Post-turn stream & tool validations
         all_tool_calls = [tools_by_id[tid] for tid in tool_order] + wakeup_tool_calls
         for tc in wakeup_tool_calls:
             if _is_daemon_call(tc):
-                raise AgyError(
+                d_msg = (
                     "agy started a daemon command (IsDaemon=true) during background wakeup: "
                     + tool_target(tc)
+                )
+                raise AgyError(
+                    d_msg,
+                    meta_info=_build_error_meta("daemon_command", d_msg, include_stderr=True, include_anchor=True),
                 )
 
         if denied_calls:
             attempted = "; ".join(f"{c.get('name')} {tool_target(c)}".strip() for c in denied_calls)
+            den_msg = f"agy requested interactive permission (denied in headless mode): {attempted}"
             raise AgyError(
-                f"agy requested interactive permission (denied in headless mode): {attempted}",
+                den_msg,
                 kind="denied",
+                meta_info=_build_error_meta("denied", den_msg, include_stderr=True, include_anchor=True),
             )
 
         allowed = set(allowed_tools) | INTERNAL_TOOLS
         bad_tools = [c for c in all_tool_calls if c.get("name") and c.get("name") not in allowed]
         if bad_tools:
-            raise AgyError(
+            bad_msg = (
                 "agy called tools outside this sandbox mode: "
-                + "; ".join(f"{c.get('name')} {tool_target(c)}".strip() for c in bad_tools),
+                + "; ".join(f"{c.get('name')} {tool_target(c)}".strip() for c in bad_tools)
+            )
+            raise AgyError(
+                bad_msg,
                 kind="tool",
+                meta_info=_build_error_meta("tool", bad_msg, include_stderr=True, include_anchor=True),
             )
 
         response = (
@@ -2539,14 +3125,70 @@ def run_acp_turn(
             if final_wakeup_text is not None
             else "".join(current_chunks)
         )
-        if FILTER_NOTICE in response:
+        final_drain = inspect_transcript_drain(session_id, transcript_start, environment)
+        _merge_transcript_errors(final_drain)
+
+        anchor_hit, tr_cls = _classify_turn_reply_policy(turn_transcript_errors, response)
+        if tr_cls["action"] == "block":
+            raw_err = {"transcript_errors": list(turn_transcript_errors)}
+            if anchor_hit is not None:
+                raw_err["filter_anchor"] = anchor_hit
+            pcode = policy_guard.pick_higher_severity_policy_code(
+                tr_cls["policy_code"],
+                anchor_hit["policy_code"] if anchor_hit is not None else None,
+            ) or tr_cls["policy_code"]
             raise AgyError(
-                "Gemini's safety filter blocked the answer. Retry or rephrase the prompt.",
-                kind="filtered",
+                f"Gemini safety/policy filter blocked the turn ({pcode}).",
+                kind="policy_blocked",
+                meta_info={
+                    "policy_code": pcode,
+                    "provider_error_code": policy_guard.extract_provider_error_code(
+                        turn_transcript_errors, fallback=pcode, env=environment
+                    ),
+                    "raw_error": raw_err,
+                    "session_id": session_id,
+                    "model": effective_model,
+                    "effort": effective_effort,
+                },
+            )
+        if anchor_hit is not None:
+            pcode = anchor_hit["policy_code"]
+            raw_err = {"filter_anchor": anchor_hit}
+            if turn_transcript_errors:
+                raw_err["transcript_errors"] = list(turn_transcript_errors)
+            raise AgyError(
+                f"Gemini's safety filter blocked the answer ({pcode}, form {anchor_hit['form']}).",
+                kind="policy_blocked",
+                meta_info={
+                    "policy_code": pcode,
+                    "provider_error_code": pcode,
+                    "raw_error": raw_err,
+                    "session_id": session_id,
+                    "model": effective_model,
+                    "effort": effective_effort,
+                },
             )
         if not response.strip():
             detail = "".join(stderr_lines).strip()
-            raise AgyError("agy returned an empty answer" + (f": {clip(detail, 500)}" if detail else ""))
+            raw_err = {
+                "proc_exit": {
+                    "message": "agy returned an empty answer",
+                    **({"stderr_tail": detail} if detail else {}),
+                }
+            }
+            if turn_transcript_errors:
+                raw_err["transcript_errors"] = list(turn_transcript_errors)
+            raise AgyError(
+                "agy returned an empty answer" + (f": {clip(detail, 500)}" if detail else ""),
+                kind="empty_response",
+                meta_info={
+                    "exit_reason": "empty_response",
+                    "raw_error": raw_err,
+                    "session_id": session_id,
+                    "model": effective_model,
+                    "effort": effective_effort,
+                },
+            )
 
         with state_lock:
             turn_phase = "completed"
@@ -2561,61 +3203,132 @@ def run_acp_turn(
             "tool_calls": all_tool_calls,
             "bg_tasks_drained": len(drained_bg_tasks),
             "seconds": round(time.monotonic() - started, 1),
+            "transcript_errors": list(turn_transcript_errors),
+            "transcript_policy": tr_cls,
         }
 
     except BaseException as exc:
-        with state_lock:
-            won_cancel = turn_phase in ("cancelling", "cancelled")
-            won_timeout = watchdog_won or (
-                watchdog_fired.is_set() and turn_phase == "running"
-            )
-            if not won_cancel and turn_phase in ("running", "finishing"):
-                turn_phase = "failed"
-                loop_closed.set()
-        if won_cancel:
-            return finish_cancelled()
-        if proc is not None:
-            with signals_ignored():
+        propagating_exc = exc
+        with signals_ignored():
+            with state_lock:
+                won_cancel = turn_phase in ("cancelling", "cancelled")
+                won_timeout = watchdog_won or (
+                    watchdog_fired.is_set() and turn_phase == "running"
+                )
+                if not won_cancel and turn_phase in ("running", "finishing"):
+                    turn_phase = "failed"
+                    loop_closed.set()
+            if won_cancel:
+                propagating_exc = None
+                return finish_cancelled()
+            if proc is not None:
                 ensure_cleaned_up()
-        if (
-            won_timeout
-            and not isinstance(exc, (Cancelled, KeyboardInterrupt, SystemExit))
-            and not (isinstance(exc, AgyError) and exc.kind in ("timeout", "sigint", "sigterm"))
-        ):
-            raise AgyError(f"agy did not finish within {timeout:.0f}s; killed", kind="timeout") from exc
+            if isinstance(exc, Cancelled):
+                _attach_cancel_meta(exc)
+            if (
+                won_timeout
+                and not isinstance(exc, (Cancelled, KeyboardInterrupt, SystemExit))
+                and not (isinstance(exc, AgyError) and exc.kind in ("timeout", "sigint", "sigterm"))
+            ):
+                timeout_exc = _timeout_error(f"agy did not finish within {timeout:.0f}s; killed")
+                propagating_exc = timeout_exc
+                raise timeout_exc from exc
         raise
     finally:
-        with state_lock:
-            if turn_phase == "running":
-                turn_phase = "failed"
-            loop_closed.set()
-            is_cancelled_phase = turn_phase in ("cancelling", "cancelled")
-        drain_msg = (
-            "session cancelling"
-            if is_cancelled_phase
-            else "turn already finished; use --resume instead"
-        )
-        drain_pending_steers(drain_msg)
-        if watchdog is not None:
-            watchdog.cancel()
-        try:
-            if proc is not None:
-                with signals_ignored():
-                    cleaned_ok, _ = ensure_cleaned_up()
-                skip_streams = []
-                for stream, rt in reader_entries:
-                    rt.join(timeout=0.5 if cleaned_ok else 0.1)
-                    if rt.is_alive():
-                        skip_streams.append(stream)
-                _close_proc_pipes(proc, skip_streams=skip_streams)
-        finally:
+        cleanup_cancelled = None
+        cleanup_held = signals_held()
+        with cleanup_held:
+            with state_lock:
+                if turn_phase == "running":
+                    turn_phase = "failed"
+                loop_closed.set()
+                is_cancelled_phase = turn_phase in ("cancelling", "cancelled")
+            drain_msg = (
+                "session cancelling"
+                if is_cancelled_phase
+                else "turn already finished; use --resume instead"
+            )
             try:
-                if steer_server is not None:
-                    steer_server.close()
-            finally:
                 drain_pending_steers(drain_msg)
-                if pre_lock_fd is not None and not caller_owns_lock:
-                    release_session_lock(pre_lock_fd)
+            except Cancelled as c_exc:
+                if cleanup_cancelled is None:
+                    cleanup_cancelled = c_exc
+            if watchdog is not None:
+                try:
+                    watchdog.cancel()
+                except Cancelled as c_exc:
+                    if cleanup_cancelled is None:
+                        cleanup_cancelled = c_exc
+            try:
+                if proc is not None:
+                    cleaned_ok = False
+                    try:
+                        cleaned_ok, _ = ensure_cleaned_up()
+                    except Cancelled as c_exc:
+                        if cleanup_cancelled is None:
+                            cleanup_cancelled = c_exc
+                    skip_streams = []
+                    for stream, rt in reader_entries:
+                        try:
+                            rt.join(timeout=0.5 if cleaned_ok else 0.1)
+                        except Cancelled as c_exc:
+                            if cleanup_cancelled is None:
+                                cleanup_cancelled = c_exc
+                            try:
+                                rt.join(timeout=0.5 if cleaned_ok else 0.1)
+                            except Cancelled:
+                                pass
+                        if rt.is_alive():
+                            skip_streams.append(stream)
+                    try:
+                        _close_proc_pipes(proc, skip_streams=skip_streams)
+                    except Cancelled as c_exc:
+                        if cleanup_cancelled is None:
+                            cleanup_cancelled = c_exc
+                        try:
+                            _close_proc_pipes(proc, skip_streams=skip_streams)
+                        except Cancelled:
+                            pass
+            finally:
+                try:
+                    if steer_server is not None:
+                        try:
+                            steer_server.close()
+                        except Cancelled as c_exc:
+                            if cleanup_cancelled is None:
+                                cleanup_cancelled = c_exc
+                finally:
+                    try:
+                        drain_pending_steers(drain_msg)
+                    except Cancelled as c_exc:
+                        if cleanup_cancelled is None:
+                            cleanup_cancelled = c_exc
+                    if pre_lock_fd is not None and not caller_owns_lock:
+                        try:
+                            release_session_lock(pre_lock_fd)
+                        except Cancelled as c_exc:
+                            if cleanup_cancelled is None:
+                                cleanup_cancelled = c_exc
+        if cleanup_cancelled is None and cleanup_held.pending:
+            for sig in dict.fromkeys(cleanup_held.pending):
+                if cleanup_held.saved.get(sig) is raise_cancelled:
+                    cleanup_cancelled = Cancelled(sig)
+                    break
+        keep_propagating = (
+            _is_policy_propagating_exc(propagating_exc)
+            or isinstance(propagating_exc, Cancelled)
+        )
+        if cleanup_cancelled is not None:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    if signal.getsignal(sig) is raise_cancelled:
+                        signal.signal(sig, signal.SIG_IGN)
+                except ValueError:
+                    pass
+            if not keep_propagating:
+                raise _attach_cancel_meta(cleanup_cancelled)
+        elif cleanup_held.pending and not keep_propagating:
+            cleanup_held.release()
 
 
 # ---------------------------------------------------------------- files & memory helpers

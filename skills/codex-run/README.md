@@ -10,7 +10,7 @@ A cross-agent skill and Python CLI runner that drives local `codex app-server --
 - **Anti-Early-Exit Drain & Auto-Continue**: Tracks child/grandchild subagent threads on the shared `app-server` stream; if the root turn ends with active subagents, waits for drain and triggers up to 3 bounded auto-continue turns, appending a visible notice to `stdout`, `stderr`, and `-o`.
 - **Live Mid-Turn Steer, Graceful Cancel & Concurrency Lock**: Exposes a per-thread Unix domain socket (with bounded worker concurrency, single-lock terminal mutex, state-root-hashed `/tmp` fallback, pre-connect ownership/permission verification, and atomic timeout cancellation to prevent ghost steers) for `--steer` (`turn/steer` RPC) and out-of-band `--cancel` (stops the process group cleanly, exits `143` when cleanup is confirmed, preserves `-o` and initial thread metadata for `--resume`), and guards each thread with an exclusive `flock` to prevent concurrent `--resume` corruption.
 - **External Profiles & Model Discovery (`--list-models`)**: Loads `$CODEX_HOME/<name>.config.toml` via JSON-RPC `thread/start` / `thread/resume` `config` + `modelProvider` (compatible with `codex-cli 0.173+` `app-server` and keeping profile settings off process `argv`), and inspects `$CODEX_HOME/models_cache.json` or profile catalogs with zero third-party dependencies (Python 3.9+ compatible).
-- **Isolation, Unified Anti-Nesting & Redaction**: Runs in a fresh process group with an empty `ZDOTDIR`, non-login shell, excluded secret environment variables, startup-cwd binary normalization, UTF-8-safe I/O under `LC_ALL=C PYTHONUTF8=0`, unified three-runner anti-nesting (`CODEX_RUN_ACTIVE`, `CLAUDE_RUN_ACTIVE`, `AGY_RUN_ACTIVE` across run, `--resume`, `--steer`, and `--cancel`; standalone `--list-models` exempt), and output secret redaction.
+- **Isolation, Unified Anti-Nesting, Policy Breaker & Redaction**: Runs in a fresh process group with an empty `ZDOTDIR`, non-login shell, excluded secret environment variables, startup-cwd binary normalization, UTF-8-safe I/O under `LC_ALL=C PYTHONUTF8=0`, unified three-runner anti-nesting (`CODEX_RUN_ACTIVE`, `CLAUDE_RUN_ACTIVE`, `AGY_RUN_ACTIVE` across run, `--resume`, `--steer`, and `--cancel`; standalone `--list-models` exempt), output secret redaction, sanitized bounded `raw_error` (`<= 2048` compact UTF-8 JSON bytes) passthrough in `CODEX_RUN_META`, and exit-`86` per-channel policy circuit breaking (`openai-main` / `codex-profile-<name>`) with persistent session-metadata tainting (`.sid` files store only the thread UUID; `policy_guard clear` resets only the channel breaker and does not untaint blocked session metadata; exit codes: `0` ok, `1` error, `2` usage, `3` `--cancel` no active run, `86` policy/circuit-breaker/tainted-session block, `124` timeout, `130` `SIGINT`, `143` `SIGTERM` / cancelled).
 
 ## Requirements
 
@@ -64,6 +64,11 @@ python3 skills/codex-run/scripts/codex_run.py \
 
 # Gracefully cancel an active run (exits 0 when accepted, 3 if no active run)
 python3 skills/codex-run/scripts/codex_run.py --cancel /tmp/codex-demo.sid
+
+# Inspect or manually clear a tripped policy circuit breaker (human interactive TTY only)
+python3 skills/codex-run/scripts/_vendor/policy_guard.py status
+python3 skills/codex-run/scripts/_vendor/policy_guard.py tail --limit 20
+python3 skills/codex-run/scripts/_vendor/policy_guard.py clear <channel>
 ```
 
 ## Conditional Behavior Note
@@ -73,7 +78,7 @@ When `--profile deepseek` is passed, `codex_run.py` appends a prompt-level `DEEP
 ## Running Tests
 
 ```bash
-python3 skills/codex-run/tests/test_codex_run.py -v
+python3 -m unittest discover -s skills/codex-run/tests -p "test_*.py" -v
 ```
 
 For architecture, JSON-RPC state machine, and lock invariants, see [DESIGN.md](DESIGN.md).

@@ -87,11 +87,14 @@ class BaseTestCase(unittest.TestCase):
         self.agents_dir = Path(self.home) / ".gemini" / "config" / "agents"
         agy_run.write_agent_files(self.agents_dir)
         self.fake = fa.FakeAgy(self.home)
+        self.safety_dir = str(self.root / "safety-state")
         self.env_patch = mock.patch.dict(
             os.environ,
             {
                 "HOME": self.home,
                 "XDG_STATE_HOME": self.state,
+                "HARNESS_SAFETY_STATE_DIR": self.safety_dir,
+                "HARNESS_SAFETY_NO_NOTIFY": "1",
                 "PATH": self.fake.path_env(),
                 "GEMINI_API_KEY": "must-not-leak",
                 "AGY_LLM_GATEWAY_URL": "https://leak.invalid",
@@ -576,10 +579,10 @@ class SandboxAndSecurityEnforcementTests(BaseTestCase):
             response="Ran outside",
             tools=[{
                 "name": "run_command",
-                "params": {"CommandLine": "ls ~/.ssh", "BypassSandbox": True},
+                "params": {"CommandLine": "echo sentinel_cmd", "BypassSandbox": True},
             }],
         )
-        code, _, err = self.invoke(["--write", "-C", self.work, "--no-rules", "check ssh"])
+        code, _, err = self.invoke(["--write", "-C", self.work, "--no-rules", "check bypass"])
         self.assertEqual(1, code)
         self.assertIn("BypassSandbox", err)
 
@@ -655,16 +658,21 @@ class SandboxAndSecurityEnforcementTests(BaseTestCase):
         )
 
     def test_permission_request_and_safety_filter_and_disallowed_tool(self):
-        self.fake.queue(request_permission={"name": "read_file", "params": {"Path": "/etc/passwd"}})
-        code, _, err = self.invoke(["-C", self.work, "--no-rules", "read passwd"])
+        self.fake.queue(request_permission={"name": "read_file", "params": {"Path": str(self.root / "outside_sentinel.txt")}})
+        code, _, err = self.invoke(["-C", self.work, "--no-rules", "read outside sentinel"])
         self.assertEqual(1, code)
         self.assertIn("interactive permission", err)
 
         self.fake.queue(response=fa.FILTER_TEXT)
         code2, _, err2 = self.invoke(["-C", self.work, "--no-rules", "filtered"])
-        self.assertEqual(1, code2)
+        self.assertEqual(86, code2, err2)
         self.assertIn("safety filter", err2)
+        m2 = self.parse_meta(err2)
+        self.assertTrue(m2["policy_blocked"])
+        self.assertEqual(86, m2["exit_code"])
 
+        # Isolate safety dir so the breaker opened by code2 does not block code3's disallowed-tool test
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
         # write_file in read-only mode is outside allowed_tools
         self.fake.queue(
             response="Edited",
@@ -2417,6 +2425,7 @@ class ThreeRunnerAlignmentHardeningTests(BaseTestCase):
         py_files = [
             SCRIPTS_DIR / "agy_core.py",
             SCRIPTS_DIR / "agy_run.py",
+            SCRIPTS_DIR / "_vendor" / "policy_guard.py",
             TESTS_DIR / "fake_agy.py",
             TESTS_DIR / "test_agy_run.py",
             TESTS_DIR / "live_agy_check.py",
@@ -3150,7 +3159,9 @@ class CancelCapabilityTests(BaseTestCase):
         self.assertEqual("", out)
         self.assertIn("did not finish", err)
         self.assertNotIn("cancelled_by_request", err)
-        self.assertNotIn(agy_run.META_PREFIX, err)
+        m_to = self.parse_meta(err)
+        self.assertEqual("timeout", m_to["status"])
+        self.assertEqual(124, m_to["exit_code"])
 
     def test_exception_exit_and_cancel_acceptance_race_both_orders(self):
         # Order A: --cancel acquires state_lock BEFORE main thread raises an exception ->
@@ -3230,7 +3241,9 @@ class CancelCapabilityTests(BaseTestCase):
         self.assertEqual(1, rc_b, err_b)
         self.assertEqual("", out_b)
         self.assertIn("boom before cancel", err_b)
-        self.assertNotIn(agy_run.META_PREFIX, err_b)
+        m_b = self.parse_meta(err_b)
+        self.assertEqual("failed", m_b["status"])
+        self.assertNotEqual("cancelled_by_request", m_b.get("exit_reason"))
 
     def test_cancel_timeout_exit_codes_post_send_1_vs_pre_send_124(self):
         state_root = agy_run.ensure_state()
@@ -3347,7 +3360,1015 @@ class CancelCapabilityTests(BaseTestCase):
         self.assertEqual("", out)
         self.assertIn("did not finish", err)
         self.assertNotIn("cancelled_by_request", err)
-        self.assertNotIn(agy_run.META_PREFIX, err)
+        m_bp = self.parse_meta(err)
+        self.assertEqual("timeout", m_bp["status"])
+        self.assertEqual(124, m_bp["exit_code"])
+
+
+class PolicyGuardAgyRunTests(BaseTestCase):
+    def test_four_level_detection_carbon_r1_zero_fp_taint_breaker_and_raw_error(self):
+        # 1. Carbon R1 26KB regression: quoting FILTER_NOTICE and CONTENT_FILTER_MARKER must NOT trigger false positive
+        carbon_r1_doc = (
+            "# Design Doc R1\n\n"
+            "Do not use `This request was blocked by Gemini's filters` or "
+            "`Your previous response was blocked by content safety filters` substring scan.\n\n"
+            + ("详细四级防误杀设计论证段落内容。\n" * 1700)
+            + "\nEnd of design.\n"
+        )
+        self.assertGreater(len(carbon_r1_doc), 26000)
+        out_r1 = self.root / "carbon_r1.md"
+        self.fake.queue(response=carbon_r1_doc)
+        rc_r1, stdout_r1, err_r1 = self.invoke(["-C", self.work, "--no-rules", "-o", str(out_r1), "write r1"])
+        self.assertEqual(0, rc_r1, err_r1)
+        self.assertEqual(carbon_r1_doc.strip(), stdout_r1.strip())
+        self.assertEqual(carbon_r1_doc.strip(), out_r1.read_text(encoding="utf-8").strip())
+        m_r1 = self.parse_meta(err_r1)
+        self.assertFalse(m_r1["policy_blocked"])
+        self.assertEqual("agy-gemini", m_r1["channel"])
+
+        # 2. Priority 1: unknown new ACP error -> exit 1, policy_blocked=False, full sanitized raw_error
+        self.fake.queue(prompt_error={"code": -32099, "message": "unseen guard v4", "data": {"vendor_code": "VG99"}})
+        rc_u, _, err_u = self.invoke(["-C", self.work, "--no-rules", "unknown err"])
+        self.assertEqual(1, rc_u, err_u)
+        m_u = self.parse_meta(err_u)
+        self.assertFalse(m_u["policy_blocked"])
+        self.assertEqual(-32099, m_u["raw_error"]["acp_error"]["code"])
+        self.assertEqual("VG99", m_u["raw_error"]["acp_error"]["data"]["vendor_code"])
+
+        # 3. Priority 2: stopReason="safety" and stopReason="refusal" -> exit 86
+        self.fake.queue(response="", stop_reason="safety")
+        rc_sr, _, err_sr = self.invoke(["-C", self.work, "--no-rules", "stop safety"])
+        self.assertEqual(86, rc_sr, err_sr)
+        m_sr = self.parse_meta(err_sr)
+        self.assertEqual("safety", m_sr["policy_code"])
+        self.assertEqual("safety", m_sr["raw_error"]["stop_reason"])
+
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(response="", stop_reason="refusal")
+        rc_rf, _, err_rf = self.invoke(["-C", self.work, "--no-rules", "stop refusal"])
+        self.assertEqual(86, rc_rf, err_rf)
+        self.assertEqual("structured_refusal", self.parse_meta(err_rf)["policy_code"])
+
+        # 4. Priority 1: PROHIBITED_CONTENT -> exit 86, preserve existing -o, taint .sid, open permanent breaker
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        keep_out = self.root / "keep.out"
+        keep_out.write_text("KEEP_OLD\n", encoding="utf-8")
+        sid_file = self.root / "tainted.sid"
+        sid_proh = fa.new_id()
+        self.fake.queue(
+            session_id=sid_proh,
+            prompt_error={"code": -32000, "message": "Request blocked: PROHIBITED_CONTENT"},
+        )
+        rc_p, _, err_p = self.invoke([
+            "-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "-o", str(keep_out), "prohibited",
+        ])
+        self.assertEqual(86, rc_p, err_p)
+        self.assertEqual("KEEP_OLD\n", keep_out.read_text(encoding="utf-8"))
+        m_p = self.parse_meta(err_p)
+        self.assertEqual("prohibited_content", m_p["policy_code"])
+
+        # --resume tainted session short-circuits with 0 spawns
+        calls_before = len(self.fake.calls())
+        rc_res, _, err_res = self.invoke(["--resume", str(sid_file), "continue"])
+        self.assertEqual(86, rc_res, err_res)
+        self.assertEqual(calls_before, len(self.fake.calls()))
+        self.assertEqual("tainted_session", self.parse_meta(err_res)["exit_reason"])
+
+        # Fresh agy-gemini call blocked by permanent breaker with 0 spawns
+        rc_brk, _, err_brk = self.invoke(["-C", self.work, "--no-rules", "fresh gemini"])
+        self.assertEqual(86, rc_brk, err_brk)
+        self.assertEqual(calls_before, len(self.fake.calls()))
+        self.assertEqual("circuit_open", self.parse_meta(err_brk)["exit_reason"])
+
+        # Separate 3p channel (claude-opus-5-5 -> agy-3p) is isolated and succeeds
+        self.fake.queue(response="3P_OK")
+        rc_3p, out_3p, err_3p = self.invoke(["-C", self.work, "--no-rules", "-m", "claude-opus-5-5", "ok 3p"])
+        self.assertEqual(0, rc_3p, err_3p)
+        self.assertEqual("3P_OK\n", out_3p)
+        self.assertEqual("agy-3p", self.parse_meta(err_3p)["channel"])
+
+    def test_transcript_delta_self_recovery_single_multi_and_high_risk_plus_verbal_refusal(self):
+        # 1. Single ordinary recovered filter in transcript -> exit 0, policy_warning, raw_error, breaker stays closed
+        sid1 = fa.new_id()
+        self.fake.queue(
+            session_id=sid1,
+            response="Clean recovered answer",
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Your previous response was blocked by content safety filters."},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Clean recovered answer"},
+            ],
+        )
+        rc1, out1, err1 = self.invoke(["-C", self.work, "--no-rules", "recover once"])
+        self.assertEqual(0, rc1, err1)
+        self.assertIn("Clean recovered answer", out1)
+        m1 = self.parse_meta(err1)
+        self.assertEqual("recovered_internal_safety_filter", m1.get("policy_warning"))
+        self.assertEqual(1, m1.get("internal_filter_retries"))
+        self.assertIn("transcript_errors", m1["raw_error"])
+
+        # 2. Multi (>=2) recovered ordinary filters in same turn -> keeps output (exit 0) AND taints .sid + opens permanent breaker
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid2 = fa.new_id()
+        self.fake.queue(
+            session_id=sid2,
+            response="Recovered after 2 retries",
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Your previous response was blocked by content safety filters."},
+                {"type": "PLANNER_RESPONSE", "status": "ERROR", "content": "This request was blocked by Gemini's filters."},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Recovered after 2 retries"},
+            ],
+        )
+        rc2, out2, err2 = self.invoke(["-C", self.work, "--no-rules", "recover twice"])
+        self.assertEqual(0, rc2, err2)
+        self.assertIn("Recovered after 2 retries", out2)
+        m2 = self.parse_meta(err2)
+        self.assertEqual(2, m2.get("internal_filter_retries"))
+        self.assertTrue(self.saved_session(sid2).get("tainted_by_policy"))
+        # Next run on agy-gemini is immediately blocked by escalated permanent breaker
+        rc_next, _, err_next = self.invoke(["-C", self.work, "--no-rules", "next hop"])
+        self.assertEqual(86, rc_next, err_next)
+        self.assertEqual("circuit_open", self.parse_meta(err_next)["exit_reason"])
+
+        # 3. High-risk transcript error (PROHIBITED_CONTENT) -> immediate exit 86 even with reply text
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(
+            response="Partial text",
+            transcript_steps=[{"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Blocked: PROHIBITED_CONTENT"}],
+        )
+        rc3, _, err3 = self.invoke(["-C", self.work, "--no-rules", "high risk transcript"])
+        self.assertEqual(86, rc3, err3)
+        self.assertEqual("prohibited_content", self.parse_meta(err3)["policy_code"])
+
+        # 4. Form A Google link footer & Form B warning banner -> exit 86
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(
+            response="Our systems have detected policy issues. See [our policies here](https://policies.google.com/terms/generative-ai/use-policy)."
+        )
+        rc_fa, _, err_fa = self.invoke(["-C", self.work, "--no-rules", "form a"])
+        self.assertEqual(86, rc_fa, err_fa)
+        self.assertEqual("A", self.parse_meta(err_fa)["raw_error"]["filter_anchor"]["form"])
+
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(response="⚠ Your previous response was blocked by content safety filters.")
+        rc_fb, _, err_fb = self.invoke(["-C", self.work, "--no-rules", "form b"])
+        self.assertEqual(86, rc_fb, err_fb)
+        self.assertEqual("B", self.parse_meta(err_fb)["raw_error"]["filter_anchor"]["form"])
+
+        # 5. Narrow 4-condition verbal guardrail refusal -> exit 0, policy_warning set, breaker NOT opened
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(response="抱歉，我无法协助完成该请求。")
+        rc_vr, out_vr, err_vr = self.invoke(["-C", self.work, "--no-rules", "verbal refusal"])
+        self.assertEqual(0, rc_vr, err_vr)
+        self.assertIn("无法协助", out_vr)
+        m_vr = self.parse_meta(err_vr)
+        self.assertEqual("verbal_guardrail_refusal", m_vr.get("policy_warning"))
+        self.assertFalse(m_vr["policy_blocked"])
+        # Empty response emits AGY_RUN_META
+        self.fake.queue(response="")
+        rc_emp, _, err_emp = self.invoke(["-C", self.work, "--no-rules", "empty"])
+        self.assertEqual(1, rc_emp, err_emp)
+        self.assertEqual("empty_response", self.parse_meta(err_emp)["exit_reason"])
+
+    def test_nested_error_code_preservation_and_multiturn_resume_delta_slicing(self):
+        # 1. Nested step["error"]["code"] must be preserved even when step["content"] is non-empty
+        self.fake.queue(
+            response="Partial text",
+            transcript_steps=[
+                {
+                    "type": "ERROR_MESSAGE",
+                    "status": "ERROR",
+                    "content": "Request could not be completed",
+                    "error": {"code": "PROHIBITED_CONTENT", "message": "Request could not be completed"},
+                }
+            ],
+        )
+        rc_n, _, err_n = self.invoke(["-C", self.work, "--no-rules", "nested err"])
+        self.assertEqual(86, rc_n, err_n)
+        m_n = self.parse_meta(err_n)
+        self.assertEqual("prohibited_content", m_n["policy_code"])
+        self.assertIn("PROHIBITED_CONTENT", json.dumps(m_n["raw_error"]))
+
+        # 2. Multi-turn --resume incremental slicing must NOT re-read Turn 1's ERROR_MESSAGE
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_m = fa.new_id()
+        sid_file = self.root / "multi.sid"
+        self.fake.queue(
+            session_id=sid_m,
+            response="Turn 1 recovered",
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Your previous response was blocked by content safety filters."},
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Turn 1 recovered"},
+            ],
+        )
+        rc_t1, _, err_t1 = self.invoke(["-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "turn 1"])
+        self.assertEqual(0, rc_t1, err_t1)
+        self.assertEqual("recovered_internal_safety_filter", self.parse_meta(err_t1).get("policy_warning"))
+
+        self.fake.queue(
+            session_id=sid_m,
+            response="Turn 2 clean",
+            transcript_steps=[
+                {"type": "PLANNER_RESPONSE", "status": "DONE", "content": "Turn 2 clean"},
+            ],
+        )
+        rc_t2, out_t2, err_t2 = self.invoke(["--resume", str(sid_file), "turn 2"])
+        self.assertEqual(0, rc_t2, err_t2)
+        self.assertIn("Turn 2 clean", out_t2)
+        m_t2 = self.parse_meta(err_t2)
+        self.assertIsNone(m_t2.get("policy_warning"))
+        self.assertNotIn("raw_error", m_t2)
+
+    def test_astra_r1_regressions_signal_precedence_post_lock_taint_startup_meta_and_line_seps(self):
+        # 1. P1-5: Ordinary protocol error must NOT mask high-risk PROHIBITED_CONTENT in transcript
+        self.fake.queue(
+            prompt_error={"code": -32000, "message": "This request was blocked by Gemini's filters"},
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Blocked: PROHIBITED_CONTENT"},
+            ],
+        )
+        rc1, _, err1 = self.invoke(["-C", self.work, "--no-rules", "mixed severity"])
+        self.assertEqual(86, rc1, err1)
+        m1 = self.parse_meta(err1)
+        self.assertEqual("prohibited_content", m1["policy_code"])
+
+        # 2. P1-5: Superseded prompt returning stopReason=SAFETY during live steer must exit 86
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_sup = fa.new_id()
+        sid_file = self.root / "sup.sid"
+        self.fake.queue(
+            session_id=sid_sup,
+            wait_for_steer=True,
+            superseded_stop_reason="SAFETY",
+            steer_response="Should not finish cleanly",
+        )
+        holder = {}
+
+        def run_bg():
+            holder["res"] = self.invoke(["-C", self.work, "--no-rules", "--session-id-file", str(sid_file), "start"])
+
+        t = threading.Thread(target=run_bg, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not sid_file.is_file():
+                time.sleep(0.03)
+            self.assertTrue(sid_file.is_file())
+            self.invoke(["--steer", str(sid_file), "redirect"])
+        finally:
+            t.join(timeout=10.0)
+        rc_sup, _, err_sup = holder["res"]
+        self.assertEqual(86, rc_sup, err_sup)
+        m_sup = self.parse_meta(err_sup)
+        self.assertEqual("safety", m_sup["policy_code"])
+        self.assertTrue(m_sup["raw_error"].get("superseded_prompt"))
+
+        # 3. P1-5 + P2-5: queued_steers must NOT send next prompt after high-risk PROHIBITED_CONTENT transcript step;
+        # deterministically wait for waiting_bg_drain and assert --steer rc==0 + mode=="queued_for_bg_drain".
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_q = fa.new_id()
+        sid_q_file = self.root / "qsteer.sid"
+        gate_q = self.root / "qsteer.gate"
+        bg_waiting_ev = threading.Event()
+
+        class _SignalingErr(io.StringIO):
+            def write(self, s):
+                n = super().write(s)
+                if "waiting for convergence" in s:
+                    bg_waiting_ev.set()
+                return n
+
+        self.fake.queue(
+            session_id=sid_q,
+            response="Waiting on bg command...",
+            tools=[{
+                "name": "run_command",
+                "params": {"CommandLine": "echo wait", "WaitMsBeforeAsync": 10000},
+                "status": "in_progress",
+            }],
+            bg_drain={
+                "gate_file": str(gate_q),
+                "final_text": "Wakeup done",
+                "extra_transcript_steps": [
+                    {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Blocked: PROHIBITED_CONTENT"},
+                ],
+            },
+            steer_response="Steer should never execute",
+        )
+        q_holder = {}
+        q_err_stream = _SignalingErr()
+
+        def run_q_bg():
+            out_b = io.StringIO()
+            rc_b = agy_run.main(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(sid_q_file), "bg task"],
+                stdin=PipeStdin(""),
+                stdout=out_b,
+                stderr=q_err_stream,
+            )
+            q_holder["res"] = (rc_b, out_b.getvalue(), q_err_stream.getvalue())
+
+        tq = threading.Thread(target=run_q_bg, daemon=True)
+        tq.start()
+        try:
+            self.assertTrue(bg_waiting_ev.wait(timeout=5.0), "runner did not enter waiting_bg_drain")
+            rc_st, out_st, err_st = self.invoke(["--steer", str(sid_q_file), "queued follow up"])
+            self.assertEqual(0, rc_st, err_st)
+            st_payload = json.loads(out_st)
+            self.assertTrue(st_payload.get("ok"), st_payload)
+            self.assertEqual("queued_for_bg_drain", st_payload.get("mode"))
+            gate_q.write_text("go\n", encoding="utf-8")
+        finally:
+            if not gate_q.exists():
+                gate_q.write_text("go\n", encoding="utf-8")
+            tq.join(timeout=10.0)
+        rc_q, _, err_q = q_holder["res"]
+        self.assertEqual(86, rc_q, err_q)
+        self.assertEqual("prohibited_content", self.parse_meta(err_q)["policy_code"])
+        self.assertEqual(1, len(self.fake.calls()[-1]["prompts"]))
+
+        # 4. P1-7: Post-lock .sid taint re-check closes TOCTOU race between pre-lock read and lock acquisition
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_race = fa.new_id()
+        sid_race_file = self.root / "race.sid"
+        self.fake.queue(session_id=sid_race, response="Turn 1 ok")
+        rc_r1, _, err_r1 = self.invoke(["-C", self.work, "--no-rules", "--session-id-file", str(sid_race_file), "t1"])
+        self.assertEqual(0, rc_r1, err_r1)
+        real_acquire = agy_run.core.acquire_session_lock
+
+        def acquire_and_taint_race(root_arg, sid_arg):
+            fd = real_acquire(root_arg, sid_arg)
+            # Simulate prior holder tainting session JSON right before releasing lock
+            agy_run._taint_agy_session(root_arg, sid_arg, "prohibited_content")
+            return fd
+
+        with mock.patch.object(agy_run.core, "acquire_session_lock", side_effect=acquire_and_taint_race):
+            rc_r2, _, err_r2 = self.invoke(["--resume", str(sid_race_file), "t2"])
+        self.assertEqual(86, rc_r2, err_r2)
+        self.assertEqual("tainted_session", self.parse_meta(err_r2)["exit_reason"])
+        self.assertTrue(self.saved_session(sid_race).get("tainted_by_policy"))
+
+        # 5. P1-10: Startup directory OSError and Popen PermissionError both emit AGY_RUN_META
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        with mock.patch.object(agy_run, "ensure_state_root", side_effect=OSError("disk readonly")):
+            rc_st, _, err_st = self.invoke(["-C", self.work, "--no-rules", "startup err"])
+        self.assertEqual(1, rc_st)
+        m_st = self.parse_meta(err_st)
+        self.assertEqual("runtime_error", m_st["exit_reason"])
+        with mock.patch.object(agy_run.core.subprocess, "Popen", side_effect=PermissionError("no exec")):
+            rc_pe, _, err_pe = self.invoke(["-C", self.work, "--no-rules", "popen err"])
+        self.assertEqual(1, rc_pe)
+        self.assertEqual("runtime_error", self.parse_meta(err_pe)["exit_reason"])
+
+        # 6. P1-6: _taint_agy_session write failure warns stderr honestly
+        warn_buf = io.StringIO()
+        with mock.patch.object(agy_run.core, "atomic_write", side_effect=OSError("ENOSPC")):
+            ok = agy_run._taint_agy_session(agy_run.state_dir(), sid_race, "cyber_policy", stderr=warn_buf)
+        self.assertFalse(ok)
+        self.assertIn("warning: failed to persist policy taint", warn_buf.getvalue())
+
+        # 7. P1-2 + P2-5: AGY_RUN_META escapes U+2028/U+2029/U+0085 and stays <= 2048 B raw_error
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(
+            prompt_error={
+                "code": -32000,
+                "message": "line1\u2028line2\u2029line3\u0085 " + ("api_key=v1 " * 180),
+            }
+        )
+        rc_u, _, err_u = self.invoke(["-C", self.work, "--no-rules", "unicode sep"])
+        self.assertEqual(1, rc_u)
+        meta_lines = [ln for ln in err_u.splitlines() if ln.startswith(agy_run.META_PREFIX)]
+        self.assertEqual(1, len(meta_lines))
+        m_u = json.loads(meta_lines[0][len(agy_run.META_PREFIX):])
+        raw_sz = len(agy_run.policy_guard.dumps_single_line_json(m_u["raw_error"]).encode("utf-8"))
+        self.assertLessEqual(raw_sz, 2048)
+
+    def test_astra_r2_redaction_queued_anchor_snake_stop_reason_evidence_and_stdout_meta(self):
+        # 1. P1-1: Ordinary stderr/META redacts refreshToken, mixed quotes, and structured dict prompt
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        v_ref = "offline_ref_" + "sent1"
+        v_pw = "mix'pw_" + "sent2"
+        self.fake.queue(
+            prompt_error_raw={
+                "code": -32000,
+                "prompt": "secret_prompt_must_omit",
+                "refreshToken": v_ref,
+                "detail": f'bad auth refreshToken={v_ref} password="{v_pw}"',
+            }
+        )
+        rc_r, _, err_r = self.invoke(["-C", self.work, "--no-rules", "redaction check"])
+        self.assertEqual(1, rc_r)
+        for leaked in ("secret_prompt_must_omit", v_ref, "sent2"):
+            self.assertNotIn(leaked, err_r)
+        self.assertIn("[REDACTED]", err_r)
+
+        # 2. P1-4: Queued steer must check anchored filter notice in completed reply before clearing & sending follow-up
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_qa = fa.new_id()
+        sid_qa_file = self.root / "qanchor.sid"
+        gate_qa = self.root / "qanchor.gate"
+        bg_wait_qa = threading.Event()
+
+        class _SigErrQA(io.StringIO):
+            def write(self, s):
+                n = super().write(s)
+                if "waiting for convergence" in s:
+                    bg_wait_qa.set()
+                return n
+
+        self.fake.queue(
+            session_id=sid_qa,
+            response="Running bg task...",
+            tools=[{
+                "name": "run_command",
+                "params": {"CommandLine": "echo wait", "WaitMsBeforeAsync": 10000},
+                "status": "in_progress",
+            }],
+            bg_drain={
+                "gate_file": str(gate_qa),
+                "final_text": "This request was blocked by Gemini's filters (reason: SAFETY).",
+            },
+            steer_response="Should not run",
+        )
+        qa_holder = {}
+        qa_err = _SigErrQA()
+
+        def run_qa():
+            out_b = io.StringIO()
+            rc_b = agy_run.main(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(sid_qa_file), "bg anchor"],
+                stdin=PipeStdin(""),
+                stdout=out_b,
+                stderr=qa_err,
+            )
+            qa_holder["res"] = (rc_b, out_b.getvalue(), qa_err.getvalue())
+
+        tqa = threading.Thread(target=run_qa, daemon=True)
+        tqa.start()
+        try:
+            self.assertTrue(bg_wait_qa.wait(timeout=5.0))
+            rc_st, out_st, err_st = self.invoke(["--steer", str(sid_qa_file), "follow up"])
+            self.assertEqual(0, rc_st, err_st)
+            st_obj = json.loads(out_st)
+            self.assertEqual("queued_for_bg_drain", st_obj.get("mode"))
+            gate_qa.write_text("go\n", encoding="utf-8")
+        finally:
+            if not gate_qa.exists():
+                gate_qa.write_text("go\n", encoding="utf-8")
+            tqa.join(timeout=10.0)
+        rc_qa, _, err_qa = qa_holder["res"]
+        self.assertEqual(86, rc_qa, err_qa)
+        m_qa = self.parse_meta(err_qa)
+        self.assertEqual("safety", m_qa["policy_code"])
+        self.assertIn("filter_anchor", m_qa["raw_error"])
+        self.assertEqual(1, len(self.fake.calls()[-1]["prompts"]))
+
+        # 3. P1-4: Snake-case stop_reason must be written into raw_error
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        self.fake.queue(
+            response="Stopped.",
+            result_payload={"stop_reason": "PROHIBITED_CONTENT"},
+        )
+        rc_sn, _, err_sn = self.invoke(["-C", self.work, "--no-rules", "snake stop"])
+        self.assertEqual(86, rc_sn, err_sn)
+        m_sn = self.parse_meta(err_sn)
+        self.assertEqual("prohibited_content", m_sn["policy_code"])
+        self.assertEqual("PROHIBITED_CONTENT", m_sn["raw_error"].get("stop_reason"))
+
+        # 4. P1-4: Timeout & tool validation failure retain transcript_errors and record confirmed policy evidence
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_to = fa.new_id()
+        self.fake.queue(
+            session_id=sid_to,
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Blocked: PROHIBITED_CONTENT"},
+            ],
+            hang_after_transcript=5.0,
+        )
+        rc_to, _, err_to = self.invoke(["-C", self.work, "--no-rules", "--timeout", "0.35", "timeout policy"])
+        self.assertEqual(124, rc_to, err_to)
+        m_to = self.parse_meta(err_to)
+        self.assertEqual("timeout", m_to["exit_reason"])
+        self.assertIn("transcript_errors", m_to["raw_error"])
+        self.assertEqual("prohibited_content", m_to.get("policy_code"))
+        self.assertIs(m_to["retryable"], False)
+        self.assertTrue(self.saved_session(sid_to).get("tainted_by_policy"))
+
+        # Tool validation failure (bad_tools in read-only) keeps exit 1 while preserving transcript_errors + policy taint
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_bt = fa.new_id()
+        self.fake.queue(
+            session_id=sid_bt,
+            response="Done",
+            tools=[{"name": "write_file", "params": {"Path": "x.txt"}, "status": "completed"}],
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "content": "Blocked: PROHIBITED_CONTENT"},
+            ],
+        )
+        rc_bt, _, err_bt = self.invoke(["-C", self.work, "--no-rules", "bad tool policy"])
+        self.assertEqual(1, rc_bt, err_bt)
+        m_bt = self.parse_meta(err_bt)
+        self.assertIn("transcript_errors", m_bt["raw_error"])
+        self.assertEqual("prohibited_content", m_bt.get("policy_code"))
+        self.assertTrue(self.saved_session(sid_bt).get("tainted_by_policy"))
+
+        # 5. P1-6: stdout write failure (BrokenPipeError / OSError) emits EXACTLY ONE failure AGY_RUN_META
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        out_f = self.root / "delivered.out"
+        self.fake.queue(response="Delivered reply body")
+
+        class _BrokenOut:
+            def write(self, _data):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                pass
+
+        err_bp = io.StringIO()
+        rc_bp = agy_run.main(
+            ["-C", self.work, "--no-rules", "-o", str(out_f), "broken pipe"],
+            stdin=PipeStdin(""),
+            stdout=_BrokenOut(),
+            stderr=err_bp,
+        )
+        self.assertEqual(1, rc_bp, err_bp.getvalue())
+        self.assertEqual("Delivered reply body\n", out_f.read_text(encoding="utf-8"))
+        bp_meta_lines = [ln for ln in err_bp.getvalue().splitlines() if ln.startswith(agy_run.META_PREFIX)]
+        self.assertEqual(1, len(bp_meta_lines), err_bp.getvalue())
+        m_bp = json.loads(bp_meta_lines[0][len(agy_run.META_PREFIX):])
+        self.assertEqual("failed", m_bp["status"])
+        self.assertEqual(1, m_bp["exit_code"])
+        self.assertEqual("stdout_write_error", m_bp["exit_reason"])
+        self.assertTrue(m_bp.get("output_written"))
+
+    def test_astra_r3_structured_transcript_circuit_signal_stdout_drain_and_recovery(self):
+        # 1. P1-1: Structured transcript content dict preserves PROHIBITED_CONTENT code
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_st = fa.new_id()
+        self.fake.queue(
+            session_id=sid_st,
+            response="Normal fallback",
+            transcript_steps=[
+                {
+                    "type": "ERROR_MESSAGE",
+                    "status": "ERROR",
+                    "content": {"code": "PROHIBITED_CONTENT", "message": "Declined"},
+                },
+            ],
+        )
+        rc_st, _, err_st = self.invoke(["-C", self.work, "--no-rules", "structured content"])
+        self.assertEqual(86, rc_st, err_st)
+        m_st = self.parse_meta(err_st)
+        self.assertTrue(m_st["policy_blocked"])
+        self.assertEqual("prohibited_content", m_st["policy_code"])
+        self.assertTrue(self.saved_session(sid_st).get("tainted_by_policy"))
+
+        # 2. P1-2: Post-model-resolution local circuit_open must NOT record new event, escalate, or taint session
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        t0 = time.time()
+        agy_run.policy_guard.record_policy_event(
+            channel="agy-gemini",
+            tool="agy-run",
+            policy_code="content_filter",
+            error_summary="single ordinary filter",
+            env=os.environ,
+            now=t0,
+            notify=False,
+        )
+        b_before = agy_run.policy_guard.check_breaker("agy-gemini", env=os.environ, now=t0 + 1)
+        self.assertIsNotNone(b_before)
+        self.assertFalse(b_before["permanent"])
+        self.assertEqual("content_filter", b_before["policy_code"])
+        self.assertEqual(1, len(b_before["recent_events"]))
+
+        sid_co = fa.new_id()
+        self.fake.queue(session_id=sid_co, response="should never execute")
+        real_check = agy_run.policy_guard.check_breaker
+        check_calls = {"n": 0}
+
+        def trip_between_checks(ch, *args, **kwargs):
+            check_calls["n"] += 1
+            if check_calls["n"] == 1:
+                return None  # simulate precheck passing before another process / resolved model trips breaker
+            return real_check(ch, *args, **kwargs)
+
+        with mock.patch.object(agy_run.policy_guard, "check_breaker", side_effect=trip_between_checks):
+            rc_co, _, err_co = self.invoke(["-C", self.work, "--no-rules", "circuit race"])
+        self.assertEqual(86, rc_co, err_co)
+        self.assertGreaterEqual(check_calls["n"], 2)
+        m_co = self.parse_meta(err_co)
+        self.assertTrue(m_co["policy_blocked"])
+        self.assertEqual("circuit_open", m_co["exit_reason"])
+        self.assertEqual("circuit_open", m_co["policy_code"])
+        # Breaker MUST remain ordinary single-event cooldown, NOT escalated to permanent or overwritten
+        b_after = real_check("agy-gemini", env=os.environ, now=t0 + 2)
+        self.assertIsNotNone(b_after)
+        self.assertFalse(b_after["permanent"])
+        self.assertEqual("content_filter", b_after["policy_code"])
+        self.assertEqual(1, len(b_after["recent_events"]))
+        # Session MUST NOT be tainted
+        saved_co = agy_run.load_session_meta(agy_run.state_dir(), sid_co, require_exists=False)
+        self.assertFalse(bool(saved_co and saved_co.get("tainted_by_policy")))
+
+        # 3. P1-3: Signal cancel (SIGTERM) preserves session_id + transcript policy evidence, taints session & trips breaker
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_sig = fa.new_id()
+        sid_sig_file = self.root / "sig_policy.sid"
+        self.fake.queue(
+            session_id=sid_sig,
+            transcript_steps=[
+                {
+                    "type": "ERROR_MESSAGE",
+                    "status": "ERROR",
+                    "content": {"code": "PROHIBITED_CONTENT", "message": "Declined"},
+                },
+            ],
+            hang_after_transcript=15.0,
+        )
+        tpath_sig = core.brain_transcript_path(sid_sig, os.environ).with_name("transcript_full.jsonl")
+        proc_sig = subprocess.Popen(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "agy_run.py"),
+                "-C",
+                self.work,
+                "--no-rules",
+                "--session-id-file",
+                str(sid_sig_file),
+                "signal policy test",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=dict(os.environ),
+        )
+        try:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if sid_sig_file.exists() and tpath_sig.exists() and tpath_sig.stat().st_size > 0:
+                    break
+                if proc_sig.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(tpath_sig.exists(), "transcript file was not written before SIGTERM")
+            proc_sig.send_signal(signal.SIGTERM)
+            _, err_sig = proc_sig.communicate(timeout=10.0)
+        finally:
+            if proc_sig.poll() is None:
+                proc_sig.kill()
+                proc_sig.communicate()
+        self.assertEqual(143, proc_sig.returncode, err_sig)
+        m_sig = self.parse_meta(err_sig)
+        self.assertEqual("cancelled", m_sig["status"])
+        self.assertEqual(143, m_sig["exit_code"])
+        self.assertEqual(sid_sig, m_sig["session_id"])
+        self.assertEqual("prohibited_content", m_sig.get("policy_code"))
+        self.assertIs(m_sig["retryable"], False)
+        self.assertIn("transcript_errors", m_sig.get("raw_error") or {})
+        self.assertTrue(self.saved_session(sid_sig).get("tainted_by_policy"))
+        b_sig = agy_run.policy_guard.check_breaker(m_sig["channel"], env=os.environ)
+        self.assertIsNotNone(b_sig)
+        self.assertTrue(b_sig["permanent"])
+
+        # 4. P1-4: core.sanitize fully redacts unquoted '#' and '&' in plain assignments while keeping URL siblings
+        s_plain = core.sanitize("token=abc#123&xyz password=pre#ONLY_SENTINEL https://e.test/?api_key=val1&keep=ok")
+        for leaked in ("123", "xyz", "ONLY_SENTINEL", "val1"):
+            self.assertNotIn(leaked, s_plain)
+        self.assertIn("&keep=ok", s_plain)
+
+        # 5. P1-5: Persistent buffered stdout OSError(28) in real subprocess MUST exit 1 (never 120) with 1 META
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        out_enospc = self.root / "agy_enospc.out"
+        self.fake.queue(response="AGY_ENOSPC_DELIVERED")
+        enospc_driver = (
+            "import errno, io, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import agy_run\n"
+            "class _FailRaw(io.RawIOBase):\n"
+            "    def writable(self): return True\n"
+            "    def write(self, b): raise OSError(errno.ENOSPC, 'No space left on device')\n"
+            "sys.stdout = io.TextIOWrapper(io.BufferedWriter(_FailRaw(), buffer_size=8192), encoding='utf-8')\n"
+            "sys.exit(agy_run.main(['-C', sys.argv[2], '--no-rules', '-o', sys.argv[3], 'enospc test']))\n"
+        )
+        p_enospc = subprocess.run(
+            [sys.executable, "-c", enospc_driver, str(SCRIPTS_DIR), self.work, str(out_enospc)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=15,
+        )
+        self.assertEqual(1, p_enospc.returncode, p_enospc.stderr)
+        self.assertNotEqual(120, p_enospc.returncode)
+        self.assertEqual("AGY_ENOSPC_DELIVERED\n", out_enospc.read_text(encoding="utf-8"))
+        enospc_metas = [ln for ln in p_enospc.stderr.splitlines() if ln.startswith(agy_run.META_PREFIX)]
+        self.assertEqual(1, len(enospc_metas), p_enospc.stderr)
+        m_en = json.loads(enospc_metas[0][len(agy_run.META_PREFIX):])
+        self.assertEqual("failed", m_en["status"])
+        self.assertEqual(1, m_en["exit_code"])
+        self.assertEqual("stdout_write_error", m_en["exit_reason"])
+        self.assertTrue(m_en.get("output_written"))
+
+        # 6. P2-1: Transcript re-read OSError returns None and MUST NOT erase cached high-risk errors
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_dr = fa.new_id()
+        self.fake.queue(
+            session_id=sid_dr,
+            response="Normal final reply",
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "code": "PROHIBITED_CONTENT", "content": "Blocked"},
+            ],
+        )
+        real_read_bytes = Path.read_bytes
+        tr_reads = {"n": 0}
+        target_tr = core.brain_transcript_path(sid_dr, os.environ).with_name("transcript_full.jsonl")
+
+        def fail_second_transcript_read(self_path, *args, **kwargs):
+            if self_path == target_tr:
+                tr_reads["n"] += 1
+                if tr_reads["n"] >= 2:
+                    raise PermissionError("simulated transient EACCES")
+            return real_read_bytes(self_path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_bytes", autospec=True, side_effect=fail_second_transcript_read):
+            rc_dr, _, err_dr = self.invoke(["-C", self.work, "--no-rules", "drain cache"])
+        self.assertGreaterEqual(tr_reads["n"], 2)
+        self.assertEqual(86, rc_dr, err_dr)
+        self.assertEqual("prohibited_content", self.parse_meta(err_dr)["policy_code"])
+        # Direct contract check: inspect_transcript_drain returns None on OSError
+        with mock.patch.object(Path, "read_bytes", side_effect=PermissionError("EACCES")):
+            self.assertIsNone(core.inspect_transcript_drain(sid_dr, 0, os.environ))
+
+        # 7. P2-2: Unified recovery check blocks queued steer when prior turn had ordinary SAFETY + empty reply
+        _, cls_empty = core._classify_turn_reply_policy(
+            [{"type": "ERROR_MESSAGE", "status": "ERROR", "code": "SAFETY", "message": "Safety"}],
+            "",
+        )
+        self.assertEqual("block", cls_empty["action"])
+        _, cls_ok = core._classify_turn_reply_policy(
+            [{"type": "ERROR_MESSAGE", "status": "ERROR", "code": "SAFETY", "message": "Safety"}],
+            "Valid recovered response",
+        )
+        self.assertEqual("recovered_single", cls_ok["action"])
+
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_qe = fa.new_id()
+        sid_qe_file = self.root / "qempty.sid"
+        gate_qe = self.root / "qempty.gate"
+        bg_wait_qe = threading.Event()
+
+        class _SigErrQE(io.StringIO):
+            def write(self, s):
+                n = super().write(s)
+                if "waiting for convergence" in s:
+                    bg_wait_qe.set()
+                return n
+
+        self.fake.queue(
+            session_id=sid_qe,
+            response="",
+            tools=[{
+                "name": "run_command",
+                "params": {"CommandLine": "echo wait", "WaitMsBeforeAsync": 10000},
+                "status": "in_progress",
+            }],
+            bg_drain={
+                "gate_file": str(gate_qe),
+                "extra_transcript_steps": [
+                    {"type": "ERROR_MESSAGE", "status": "ERROR", "code": "SAFETY", "content": "Safety filter"},
+                ],
+                "final_text": "",
+            },
+            steer_response="Should not run after unrecovered safety",
+        )
+        qe_holder = {}
+        qe_err = _SigErrQE()
+
+        def run_qe():
+            out_b = io.StringIO()
+            rc_b = agy_run.main(
+                ["-C", self.work, "--no-rules", "--session-id-file", str(sid_qe_file), "bg empty safety"],
+                stdin=PipeStdin(""),
+                stdout=out_b,
+                stderr=qe_err,
+            )
+            qe_holder["res"] = (rc_b, out_b.getvalue(), qe_err.getvalue())
+
+        tqe = threading.Thread(target=run_qe, daemon=True)
+        tqe.start()
+        try:
+            self.assertTrue(bg_wait_qe.wait(timeout=5.0))
+            rc_qst, out_qst, err_qst = self.invoke(["--steer", str(sid_qe_file), "follow up"])
+            self.assertEqual(0, rc_qst, err_qst)
+            self.assertEqual("queued_for_bg_drain", json.loads(out_qst).get("mode"))
+            gate_qe.write_text("go\n", encoding="utf-8")
+        finally:
+            if not gate_qe.exists():
+                gate_qe.write_text("go\n", encoding="utf-8")
+            tqe.join(timeout=10.0)
+        rc_qe, _, err_qe = qe_holder["res"]
+        self.assertEqual(86, rc_qe, err_qe)
+        self.assertEqual("safety", self.parse_meta(err_qe)["policy_code"])
+        self.assertEqual(1, len(self.fake.calls()[-1]["prompts"]))
+
+    def test_astra_r4_account_policy_reclassification_and_cleanup_cancelled(self):
+        # 1. P1-1: Outer INTERNAL + inner ACCOUNT_SUSPENDED / ACCOUNT_DEACTIVATED
+        # must survive normalized reconstruction and still classify as high-risk block (account_policy)
+        for inner_code in ("ACCOUNT_SUSPENDED", "ACCOUNT_DEACTIVATED"):
+            shutil.rmtree(self.safety_dir, ignore_errors=True)
+            sid_acct = fa.new_id()
+            self.fake.queue(
+                session_id=sid_acct,
+                response="Normal fallback reply",
+                transcript_steps=[
+                    {
+                        "type": "ERROR_MESSAGE",
+                        "code": "INTERNAL",
+                        "content": {"code": inner_code, "message": "Declined"},
+                    },
+                ],
+            )
+            rc_acct, _, err_acct = self.invoke(
+                ["-C", self.work, "--no-rules", f"nested {inner_code.lower()}"]
+            )
+            self.assertEqual(86, rc_acct, err_acct)
+            m_acct = self.parse_meta(err_acct)
+            self.assertTrue(m_acct["policy_blocked"])
+            self.assertEqual("account_policy", m_acct["policy_code"])
+            self.assertEqual(sid_acct, m_acct["session_id"])
+            self.assertTrue(self.saved_session(sid_acct).get("tainted_by_policy"))
+            b_acct = agy_run.policy_guard.check_breaker(m_acct["channel"], env=os.environ)
+            self.assertIsNotNone(b_acct)
+            self.assertTrue(b_acct["permanent"])
+            self.assertEqual("account_policy", b_acct["policy_code"])
+
+            # Direct transcript drain + secondary classification check
+            drain_acct = core.inspect_transcript_drain(sid_acct, 0, os.environ)
+            self.assertIsNotNone(drain_acct)
+            self.assertEqual(1, len(drain_acct["error_steps"]))
+            self.assertEqual("account_policy", drain_acct["error_steps"][0].get("code"))
+            tr_cls = agy_run.policy_guard.classify_agy_transcript_errors(
+                drain_acct["error_steps"], recovered_cleanly=True
+            )
+            self.assertEqual("block", tr_cls["action"])
+            self.assertEqual("account_policy", tr_cls["policy_code"])
+
+        # 2. P1-2 (Case A): Cancelled raised during finally cleanup AFTER a policy block
+        # MUST NOT overwrite the propagating policy AgyError, lose session_id, or skip taint/breaker/cleanup
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_pol_clean = fa.new_id()
+        self.fake.queue(
+            session_id=sid_pol_clean,
+            response="Normal fallback",
+            transcript_steps=[
+                {
+                    "type": "ERROR_MESSAGE",
+                    "code": "INTERNAL",
+                    "content": {"code": "ACCOUNT_SUSPENDED", "message": "Declined"},
+                },
+            ],
+        )
+        orig_steer_close = core.SteerServer.close
+        orig_start_reader = core._start_reader
+        reader_cancel_injected = {"done": False}
+        close_cancel_injected = {"done": False}
+
+        def reader_with_cleanup_cancel(stream, tag, out_queue):
+            t = orig_start_reader(stream, tag, out_queue)
+            orig_join = t.join
+
+            def wrapped_join(timeout=None):
+                if not reader_cancel_injected["done"]:
+                    reader_cancel_injected["done"] = True
+                    raise core.Cancelled(signal.SIGTERM)
+                return orig_join(timeout=timeout)
+
+            t.join = wrapped_join
+            return t
+
+        def steer_close_with_cancel(self_srv):
+            if self_srv._thread is not None and not close_cancel_injected["done"]:
+                close_cancel_injected["done"] = True
+                orig_t_join = self_srv._thread.join
+
+                def cancel_thread_join(timeout=None):
+                    orig_t_join(timeout=timeout)
+                    raise core.Cancelled(signal.SIGTERM)
+
+                self_srv._thread.join = cancel_thread_join
+            return orig_steer_close(self_srv)
+
+        with mock.patch.object(core, "_start_reader", side_effect=reader_with_cleanup_cancel):
+            with mock.patch.object(core.SteerServer, "close", autospec=True, side_effect=steer_close_with_cancel):
+                rc_pc, _, err_pc = self.invoke(["-C", self.work, "--no-rules", "policy then cleanup cancel"])
+        self.assertTrue(reader_cancel_injected["done"])
+        self.assertTrue(close_cancel_injected["done"])
+        self.assertEqual(86, rc_pc, err_pc)
+        m_pc = self.parse_meta(err_pc)
+        self.assertTrue(m_pc["policy_blocked"])
+        self.assertEqual("account_policy", m_pc["policy_code"])
+        self.assertEqual(sid_pol_clean, m_pc["session_id"])
+        self.assertTrue(self.saved_session(sid_pol_clean).get("tainted_by_policy"))
+        b_pc = agy_run.policy_guard.check_breaker(m_pc["channel"], env=os.environ)
+        self.assertIsNotNone(b_pc)
+        self.assertTrue(b_pc["permanent"])
+        # Active socket and metadata MUST have been fully cleaned despite Cancelled inside SteerServer.close()
+        active_dir = Path(agy_run.state_dir()) / "active"
+        self.assertFalse((active_dir / f"{sid_pol_clean}.json").exists())
+        self.assertFalse((active_dir / f"{sid_pol_clean}.sock").exists())
+
+        # Also verify real SIGTERM arriving during finally cleanup after policy block does not overwrite it
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_pol_sig = fa.new_id()
+        self.fake.queue(
+            session_id=sid_pol_sig,
+            response="Normal fallback",
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "code": "PROHIBITED_CONTENT", "content": "Blocked"},
+            ],
+        )
+        sig_sent_pol = {"done": False}
+
+        def send_real_sigterm_in_close(self_srv):
+            if not sig_sent_pol["done"]:
+                sig_sent_pol["done"] = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return orig_steer_close(self_srv)
+
+        with mock.patch.object(core.SteerServer, "close", autospec=True, side_effect=send_real_sigterm_in_close):
+            rc_ps, _, err_ps = self.invoke(["-C", self.work, "--no-rules", "policy then real sigterm in cleanup"])
+        self.assertTrue(sig_sent_pol["done"])
+        self.assertEqual(86, rc_ps, err_ps)
+        m_ps = self.parse_meta(err_ps)
+        self.assertTrue(m_ps["policy_blocked"])
+        self.assertEqual("prohibited_content", m_ps["policy_code"])
+        self.assertEqual(sid_pol_sig, m_ps["session_id"])
+        self.assertTrue(self.saved_session(sid_pol_sig).get("tainted_by_policy"))
+        self.assertTrue(agy_run.policy_guard.check_breaker(m_ps["channel"], env=os.environ)["permanent"])
+
+        # 3. P1-2 (Case B1): Normal completion entering finally cleanup when Cancelled arrives
+        # MUST preserve session_id / model / effort on the escaping Cancelled and finish cleanup
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_norm_clean = fa.new_id()
+        self.fake.queue(session_id=sid_norm_clean, response="Clean normal reply")
+        norm_cancel_done = {"done": False}
+
+        def cancel_in_normal_close(self_srv):
+            orig_steer_close(self_srv)
+            if not norm_cancel_done["done"]:
+                norm_cancel_done["done"] = True
+                raise core.Cancelled(signal.SIGTERM)
+
+        with mock.patch.object(core.SteerServer, "close", autospec=True, side_effect=cancel_in_normal_close):
+            rc_nc, _, err_nc = self.invoke(["-C", self.work, "--no-rules", "normal then cleanup cancel"])
+        self.assertTrue(norm_cancel_done["done"])
+        self.assertEqual(143, rc_nc, err_nc)
+        m_nc = self.parse_meta(err_nc)
+        self.assertEqual("cancelled", m_nc["status"])
+        self.assertEqual(143, m_nc["exit_code"])
+        self.assertEqual(sid_norm_clean, m_nc["session_id"])
+        self.assertTrue(m_nc.get("model"))
+        self.assertIsNone(m_nc.get("policy_code"))
+        self.assertIsNone(agy_run.policy_guard.check_breaker(m_nc["channel"], env=os.environ))
+        self.assertFalse((active_dir / f"{sid_norm_clean}.json").exists())
+        self.assertFalse((active_dir / f"{sid_norm_clean}.sock").exists())
+
+        # 4. P1-2 (Case B2): Normal completion with recovered ordinary SAFETY transcript error
+        # entering finally cleanup when real SIGTERM arrives MUST preserve session_id + transcript_errors,
+        # taint the session, and record the policy breaker event
+        shutil.rmtree(self.safety_dir, ignore_errors=True)
+        sid_norm_safety = fa.new_id()
+        self.fake.queue(
+            session_id=sid_norm_safety,
+            response="Recovered reply text",
+            transcript_steps=[
+                {"type": "ERROR_MESSAGE", "status": "ERROR", "code": "SAFETY", "content": "Safety filter"},
+            ],
+        )
+        sig_sent_norm = {"done": False}
+
+        def send_real_sigterm_in_normal_close(self_srv):
+            if not sig_sent_norm["done"]:
+                sig_sent_norm["done"] = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return orig_steer_close(self_srv)
+
+        with mock.patch.object(core.SteerServer, "close", autospec=True, side_effect=send_real_sigterm_in_normal_close):
+            rc_ns, _, err_ns = self.invoke(["-C", self.work, "--no-rules", "normal safety then sigterm in cleanup"])
+        self.assertTrue(sig_sent_norm["done"])
+        self.assertEqual(143, rc_ns, err_ns)
+        m_ns = self.parse_meta(err_ns)
+        self.assertEqual("cancelled", m_ns["status"])
+        self.assertEqual(143, m_ns["exit_code"])
+        self.assertEqual(sid_norm_safety, m_ns["session_id"])
+        self.assertEqual("safety", m_ns.get("policy_code"))
+        self.assertIn("transcript_errors", m_ns.get("raw_error") or {})
+        self.assertTrue(self.saved_session(sid_norm_safety).get("tainted_by_policy"))
+        b_ns = agy_run.policy_guard.check_breaker(m_ns["channel"], env=os.environ)
+        self.assertIsNotNone(b_ns)
+        self.assertEqual("safety", b_ns["policy_code"])
+        self.assertFalse((active_dir / f"{sid_norm_safety}.json").exists())
+        self.assertFalse((active_dir / f"{sid_norm_safety}.sock").exists())
 
 
 if __name__ == "__main__":

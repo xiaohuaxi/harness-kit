@@ -10,7 +10,7 @@
 - **防早退排空与自动续跑**：在共享 `app-server` 事件流上追踪内部 `spawn_agent` 生命周期；若根线程在子任务未完时提前结束，脚本等待全部子任务排空后自动续跑汇总（最多 3 次），并在 `stdout`、`stderr` 与 `-o` 末尾附带显式提示。
 - **实时纠偏、优雅取消与并发互斥**：为活跃线程建立本地 Unix Socket（有界并发 worker、单锁终态互斥、按状态根哈希隔离的 `/tmp` 回退、连接前属主与 `0700`/`S_ISSOCK` 校验及超时原子撤单防鬼影 steer）支持 `--steer`（`turn/steer` RPC）与带外 `--cancel`（回收进程组并确认清理后主进程退出 `143`，保留 `-o` 与初始线程元数据供后续 `--resume`），并通过独占 `flock` 防止并发 `--resume` 破坏同一线程。
 - **外置 Profile 与模型查询（`--list-models`）**：通过 JSON-RPC `thread/start` / `thread/resume` 的 `config` 与 `modelProvider` 加载 `$CODEX_HOME/<name>.config.toml`（兼容 `codex-cli 0.173+` 且配置不落入进程 `argv`）；纯标准库读取 `$CODEX_HOME/models_cache.json` 或外置 profile 清单，兼容 Python 3.9+。
-- **隔离、三家统一防嵌套与脱敏**：独立进程组、空 `ZDOTDIR`、禁用 login shell、敏感环境变量过滤、基于启动目录的绝对二进制路径解析、`LC_ALL=C PYTHONUTF8=0` 全链路 UTF-8 安全、三家统一防嵌套守卫（`CODEX_RUN_ACTIVE` / `CLAUDE_RUN_ACTIVE` / `AGY_RUN_ACTIVE`，覆盖启动、`--resume`、`--steer` 与 `--cancel`，仅独立 `--list-models` 豁免）以及输出密钥脱敏。
+- **隔离、三家统一防嵌套、策略熔断与脱敏**：独立进程组、空 `ZDOTDIR`、禁用 login shell、敏感环境变量过滤、基于启动目录的绝对二进制路径解析、`LC_ALL=C PYTHONUTF8=0` 全链路 UTF-8 安全、三家统一防嵌套守卫（`CODEX_RUN_ACTIVE` / `CLAUDE_RUN_ACTIVE` / `AGY_RUN_ACTIVE`，覆盖启动、`--resume`、`--steer` 与 `--cancel`，仅独立 `--list-models` 豁免）、输出密钥脱敏、`CODEX_RUN_META` 透传脱敏有界 `raw_error`（按紧凑 UTF-8 JSON 编码 `<= 2048` 字节），以及退出码 `86` 的分通道策略熔断（`openai-main` / `codex-profile-<name>`）与会话元数据持久污点保护（`.sid` 文件仅存会话 ID；`clear` 仅解除通道冷却/熔断状态，不清除既有受损会话的元数据标记；退出码：`0` 成功、`1` 失败、`2` 参数错误、`3` `--cancel` 无活跃运行、`86` 策略/熔断/污点会话阻断、`124` 超时、`130` `SIGINT`、`143` `SIGTERM` / 已取消）。
 
 ## 环境要求
 
@@ -64,6 +64,11 @@ python3 skills/codex-run/scripts/codex_run.py \
 
 # 优雅取消活跃运行（受理退出 0，无活跃运行退出 3）
 python3 skills/codex-run/scripts/codex_run.py --cancel /tmp/codex-demo.sid
+
+# 查看或由人工在交互终端解除已触发的策略熔断器（仅限人工交互 TTY）
+python3 skills/codex-run/scripts/_vendor/policy_guard.py status
+python3 skills/codex-run/scripts/_vendor/policy_guard.py tail --limit 20
+python3 skills/codex-run/scripts/_vendor/policy_guard.py clear <channel>
 ```
 
 ## 条件特性说明
@@ -73,7 +78,7 @@ python3 skills/codex-run/scripts/codex_run.py --cancel /tmp/codex-demo.sid
 ## 运行测试
 
 ```bash
-python3 skills/codex-run/tests/test_codex_run.py -v
+python3 -m unittest discover -s skills/codex-run/tests -p "test_*.py" -v
 ```
 
 架构设计、JSON-RPC 状态机与互斥锁不变量详见 [DESIGN.md](DESIGN.md)。

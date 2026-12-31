@@ -9,6 +9,7 @@ import argparse
 import datetime
 import errno
 import hashlib
+import io
 import json
 import math
 import os
@@ -26,9 +27,12 @@ import time
 import uuid
 from pathlib import Path
 
+from _vendor import policy_guard
 from _vendor.py_zerokit import atomic_io as pyzk_atomic_io
 from _vendor.py_zerokit import file_lock as pyzk_file_lock
 from _vendor.py_zerokit import toml as pyzk_toml
+
+EXIT_POLICY_BLOCKED = policy_guard.EXIT_POLICY_BLOCKED
 
 DEFAULT_TIMEOUT_SECONDS = 3600.0
 DEFAULT_CANCEL_TIMEOUT_SECONDS = 15.0
@@ -194,6 +198,42 @@ def write_line_utf8(text, stream):
     write_utf8(str(text) + "\n", stream)
 
 
+def _silence_broken_std_stream(stream):
+    """Neutralize a broken stdio stream so Python shutdown flush won't turn exit 1 into 120."""
+    silenced_fd = False
+    try:
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        fd = None
+    if fd is not None:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            devnull = None
+        if devnull is not None:
+            try:
+                os.dup2(devnull, fd)
+                silenced_fd = True
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(devnull)
+                except OSError:
+                    pass
+    if silenced_fd:
+        try:
+            buf = getattr(stream, "buffer", None)
+            if buf is not None:
+                buf.flush()
+            stream.flush()
+            return
+        except (OSError, ValueError):
+            pass
+    if stream is sys.stdout:
+        sys.stdout = io.StringIO()
+
+
 def read_stdin_utf8(stdin):
     buf = getattr(stdin, "buffer", None)
     if buf is not None:
@@ -218,32 +258,60 @@ def known_secret_values(environment=None):
     return sorted(set(values), key=len, reverse=True)
 
 
-def sanitize(message, secrets=()):
-    text = str(message)
-    for secret in secrets:
-        text = text.replace(secret, "[REDACTED]")
+_MASKED_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?=[A-Za-z0-9._*~-]{8,}(?![A-Za-z0-9]))"
+    r"[A-Za-z0-9._~-]*\*{3,}[A-Za-z0-9._*~-]*(?![A-Za-z0-9])"
+)
 
-    text = re.sub(r"(?i)\bBearer\s+[^\s,;\"']+", "Bearer [REDACTED]", text)
-    text = re.sub(r"(?i)\bsk-[A-Za-z0-9._*~-]{4,}", "sk-[REDACTED]", text)
-    text = re.sub(
-        r"(?i)(?<![A-Za-z0-9_])([\"']?(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|"
-        r"password|credential|secret|token|key)[\"']?\s*[:=]\s*)([\"'])(.*?)\2",
-        lambda m: "%s%s[REDACTED]%s" % (m.group(1), m.group(2), m.group(2)),
-        text,
-    )
-    text = re.sub(
-        r"(?i)(?<![A-Za-z0-9_])([\"']?(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|"
-        r"password|credential|secret|token|key)[\"']?\s*[:=]\s*)[^\s,;\"']+",
-        lambda m: "%s[REDACTED]" % m.group(1),
-        text,
-    )
-    text = re.sub(
-        r"(?<![A-Za-z0-9])(?=[A-Za-z0-9._*~-]{8,}(?![A-Za-z0-9]))"
-        r"[A-Za-z0-9._~-]*\*{3,}[A-Za-z0-9._*~-]*(?![A-Za-z0-9])",
-        "[REDACTED]",
-        text,
-    )
-    return text
+
+def sanitize(message, secrets=()):
+    text = policy_guard.redact_secrets(message, extra_secrets=secrets, env={})
+    return _MASKED_TOKEN_RE.sub("[REDACTED]", text)
+
+
+def sanitize_json_value(value, secrets=()):
+    if isinstance(value, str):
+        return sanitize(value, secrets)
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            ks = str(k)
+            if policy_guard._is_credential_key(ks, v):
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = sanitize_json_value(v, secrets)
+        return out
+    if isinstance(value, list):
+        return [sanitize_json_value(v, secrets) for v in value]
+    if isinstance(value, tuple):
+        return [sanitize_json_value(v, secrets) for v in value]
+    return value
+
+
+def _summarize_error_value(val, secrets=(), env=None):
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return sanitize(policy_guard.redact_secrets(val, extra_secrets=secrets, env=env), secrets)
+    if isinstance(val, dict):
+        raw_msg = val.get("message")
+        if isinstance(raw_msg, str) and raw_msg.strip():
+            return sanitize(
+                policy_guard.redact_secrets(raw_msg.strip(), extra_secrets=secrets, env=env),
+                secrets,
+            )
+        raw_det = val.get("detail")
+        if isinstance(raw_det, str) and raw_det.strip():
+            return sanitize(
+                policy_guard.redact_secrets(raw_det.strip(), extra_secrets=secrets, env=env),
+                secrets,
+            )
+    san, _ = policy_guard.sanitize_raw_error(val, extra_secrets=secrets, env=env)
+    if isinstance(san, dict):
+        msg = san.get("message") or san.get("detail")
+        if isinstance(msg, str) and msg.strip():
+            return sanitize(msg.strip(), secrets)
+    return sanitize(policy_guard.dumps_single_line_json(san), secrets)
 
 
 def resolve_home_dir(environment=None):
@@ -1072,6 +1140,80 @@ def load_thread_meta(thread_id, environment=None):
     except Exception:
         pass
     return {}
+
+
+def _taint_thread_meta(thread_id, policy_code, fallback_meta=None, environment=None, stderr=None, secrets=()):
+    if not thread_id:
+        return False
+    try:
+        existing = load_thread_meta(thread_id, environment)
+        merged = dict(existing or fallback_meta or {"thread_id": thread_id})
+        merged["thread_id"] = thread_id
+        merged["tainted_by_policy"] = True
+        merged["taint_policy_code"] = policy_code
+        merged["tainted_at"] = time.time()
+        save_thread_meta(thread_id, merged, environment)
+        return True
+    except Exception as exc:
+        if stderr is not None:
+            try:
+                write_line_utf8(
+                    sanitize(
+                        "[codex-run] WARNING: failed to persist policy taint for thread %s (%s); "
+                        "--resume will NOT be automatically blocked." % (thread_id, exc),
+                        secrets,
+                    ),
+                    stderr,
+                )
+            except Exception:
+                pass
+        return False
+
+
+_NON_RETRYABLE_HTTP_RE = re.compile(
+    r"(?:\b(?:http(?:/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|code|error|err)\s*[:=#]?\s*(?:400|401|403)\b"
+    r"|\b(?:400|401|403)\s+(?:bad request|unauthorized|forbidden)\b)",
+    re.IGNORECASE,
+)
+
+
+def _emit_codex_meta(stderr_stream, meta_obj, secrets=(), raw_error_sanitized=False):
+    try:
+        if isinstance(meta_obj, dict):
+            safe_obj = {}
+            for k, v in meta_obj.items():
+                if k == "raw_error":
+                    if raw_error_sanitized:
+                        safe_obj[k] = v
+                    elif v is not None:
+                        san_raw, raw_trunc = policy_guard.sanitize_raw_error(v, extra_secrets=secrets)
+                        safe_obj[k] = san_raw
+                        if raw_trunc:
+                            safe_obj["raw_error_truncated"] = True
+                else:
+                    safe_obj[k] = sanitize_json_value(v, secrets)
+        else:
+            safe_obj = sanitize_json_value(meta_obj, secrets)
+        line = "CODEX_RUN_META=%s" % policy_guard.dumps_single_line_json(safe_obj)
+        write_line_utf8(line, stderr_stream)
+    except Exception:
+        pass
+
+
+def _is_non_retryable_runtime_error(raw_payload, message):
+    msg_str = str(message or "")
+    msg_l = msg_str.lower()
+    if any(k in msg_l for k in ("bad request", "unauthorized", "forbidden", "invalid_api_key")) or _NON_RETRYABLE_HTTP_RE.search(msg_str):
+        return True
+    if isinstance(raw_payload, dict):
+        err = raw_payload.get("error") if isinstance(raw_payload.get("error"), dict) else raw_payload
+        status = err.get("httpStatusCode") or err.get("http_status") or err.get("status_code")
+        if status in (400, 401, 403):
+            return True
+        cei = str(err.get("codexErrorInfo") or err.get("codex_error_info") or "").lower()
+        if cei in ("badrequest", "unauthorized", "sandboxerror"):
+            return True
+    return False
 
 
 def process_group_alive(pgid):
@@ -1981,7 +2123,70 @@ def run_codex_app_server(
     pending_live_steers = []
     pending_steer_rpcs = {}
     token_summary = {}
+    error_frames = []
+    policy_block = None
+    files_changed = False
     secrets = known_secret_values(environment)
+    channel = policy_guard.derive_channel("codex-run", profile=profile)
+
+    def _build_meta(
+        status,
+        exit_code,
+        exit_reason,
+        retryable,
+        *,
+        policy_blocked=False,
+        policy_code=None,
+        provider_error_code=None,
+        error_summary=None,
+        raw_error_payload=None,
+        policy_warning=None,
+        extra=None,
+    ):
+        meta = {
+            "status": status,
+            "exit_code": exit_code,
+            "policy_blocked": bool(policy_blocked),
+            "exit_reason": exit_reason,
+            "retryable": bool(retryable),
+            "channel": channel,
+            "thread_id": root_tid or resume_thread_id,
+            "model": effective_model,
+            "effort": effective_effort,
+            "profile": profile,
+            "sandbox": sandbox,
+            "subagents_spawned": len(seen_subagent_threads),
+            "auto_continues": auto_continues,
+            "tokens": token_summary,
+        }
+        if policy_blocked and policy_code:
+            meta["policy_code"] = policy_code
+        if provider_error_code:
+            meta["provider_error_code"] = policy_guard.sanitize_single_line(
+                provider_error_code, max_bytes=128, extra_secrets=secrets, env=environment
+            )
+        if error_summary:
+            meta["error_summary"] = policy_guard.sanitize_single_line(
+                error_summary, max_bytes=200, extra_secrets=secrets, env=environment
+            )
+        if raw_error_payload is not None:
+            san_raw, raw_trunc = policy_guard.sanitize_raw_error(
+                raw_error_payload, extra_secrets=secrets, env=environment
+            )
+            if san_raw is not None:
+                meta["raw_error"] = san_raw
+                if raw_trunc:
+                    meta["raw_error_truncated"] = True
+        if policy_warning:
+            meta["policy_warning"] = policy_warning
+        if extra:
+            meta.update(extra)
+        return meta
+
+    def _collapse_error_frames():
+        if not error_frames:
+            return None
+        return error_frames[0] if len(error_frames) == 1 else list(error_frames)
 
     def stop_child_group(recheck=False):
         nonlocal cleanup_attempted, cleanup_complete
@@ -2078,34 +2283,31 @@ def run_codex_app_server(
             cleanup_ok = stop_child_group()
             with state_lock:
                 run_state = "cancelled"
-            meta_report = {
-                "thread_id": root_tid,
-                "model": effective_model,
-                "effort": effective_effort,
-                "profile": profile,
-                "sandbox": sandbox,
-                "subagents_spawned": len(seen_subagent_threads),
-                "auto_continues": auto_continues,
-                "tokens": token_summary,
-                "status": "cancelled",
-                "reason": orig_reason if cleanup_ok else "process_group_cleanup_failed",
+            exit_rc = 143 if cleanup_ok else 1
+            meta_reason = orig_reason if cleanup_ok else "process_group_cleanup_failed"
+            extra_fields = {
+                "reason": meta_reason,
                 "cleanup_complete": bool(cleanup_ok),
             }
             if not cleanup_ok:
-                meta_report["cancel_reason"] = orig_reason
-            write_line_utf8(
-                "CODEX_RUN_META=%s"
-                % sanitize(json.dumps(meta_report, ensure_ascii=False), secrets),
-                stderr,
+                extra_fields["cancel_reason"] = orig_reason
+            meta_report = _build_meta(
+                "cancelled",
+                exit_rc,
+                meta_reason,
+                False,
+                raw_error_payload=_collapse_error_frames(),
+                extra=extra_fields,
             )
             if cleanup_ok:
                 write_line_utf8("codex-run: cancelled by request.", stderr)
-                return 143
-            write_line_utf8(
-                "codex-run: cancelled by request, but failed to confirm process group cleanup.",
-                stderr,
-            )
-            return 1
+            else:
+                write_line_utf8(
+                    "codex-run: cancelled by request, but failed to confirm process group cleanup.",
+                    stderr,
+                )
+            _emit_codex_meta(stderr, meta_report, secrets, raw_error_sanitized=True)
+            return exit_rc
         finally:
             if masked_signals:
                 try:
@@ -2274,6 +2476,10 @@ def run_codex_app_server(
         event_q.put(("timeout", ""))
 
     try:
+        if profile and not PROFILE_PATTERN.fullmatch(profile):
+            raise CodexRunError(
+                "Profile names may contain only letters, numbers, underscores, and hyphens."
+            )
         if resume_thread_id:
             resume_thread_id = resolve_thread_id_arg(
                 resume_thread_id,
@@ -2285,6 +2491,35 @@ def run_codex_app_server(
             saved_meta = load_thread_meta(resume_thread_id, environment)
             if profile is None and saved_meta.get("profile"):
                 profile = saved_meta.get("profile")
+            channel = policy_guard.derive_channel("codex-run", profile=profile)
+            if saved_meta.get("tainted_by_policy"):
+                taint_code = saved_meta.get("taint_policy_code") or "tainted_session"
+                summary = (
+                    "Refused to resume policy-tainted thread %s (%s); start a fresh thread after resolving the block."
+                    % (resume_thread_id, taint_code)
+                )
+                write_line_utf8(sanitize(summary, secrets), stderr)
+                _emit_codex_meta(
+                    stderr,
+                    _build_meta(
+                        "policy_blocked",
+                        EXIT_POLICY_BLOCKED,
+                        "tainted_session",
+                        False,
+                        policy_blocked=True,
+                        policy_code="tainted_session",
+                        provider_error_code=taint_code,
+                        error_summary=summary,
+                        raw_error_payload={
+                            "source": "tainted_session",
+                            "thread_id": resume_thread_id,
+                            "taint_policy_code": taint_code,
+                        },
+                    ),
+                    secrets,
+                    raw_error_sanitized=True,
+                )
+                return EXIT_POLICY_BLOCKED
             if model is None and saved_meta.get("model"):
                 model = saved_meta.get("model")
             if effort is None and saved_meta.get("effort"):
@@ -2294,9 +2529,41 @@ def run_codex_app_server(
             if cwd is None and saved_meta.get("cwd"):
                 cwd = utf8_text_to_fs(saved_meta.get("cwd"))
 
+        profile_path = validate_profile(profile, environment) if profile else None
+        channel = policy_guard.derive_channel("codex-run", profile=profile)
+        active_breaker = policy_guard.check_breaker(channel, env=environment, stderr=stderr)
+        if active_breaker is not None:
+            b_info = policy_guard.describe_open_breaker(channel, active_breaker)
+            policy_guard.emit_alert_box(
+                stderr,
+                channel=channel,
+                tool="codex-run",
+                policy_code="circuit_open",
+                lock_label=b_info["lock_label"],
+                summary=b_info["summary"],
+                session_id=resume_thread_id,
+                env=environment,
+            )
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "policy_blocked",
+                    EXIT_POLICY_BLOCKED,
+                    "circuit_open",
+                    False,
+                    policy_blocked=True,
+                    policy_code="circuit_open",
+                    provider_error_code=b_info["cause"],
+                    error_summary=b_info["summary"],
+                    raw_error_payload=b_info["raw_error"],
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
+            return EXIT_POLICY_BLOCKED
+
         sandbox = sandbox or DEFAULT_SANDBOX
         resolved_cwd = validate_cwd(cwd or base_cwd)
-        profile_path = validate_profile(profile, environment) if profile else None
         resolved_model, resolved_effort = resolve_model_and_effort(
             model, effort, profile=profile, environment=environment
         )
@@ -2591,6 +2858,31 @@ def run_codex_app_server(
                 if rid in pending_steer_rpcs:
                     s_text, steer_req = pending_steer_rpcs.pop(rid)
                     if err:
+                        rpc_frame = {
+                            "source": "rpc_error:turn/steer",
+                            "id": rid,
+                            "thread_id": root_tid,
+                            "is_child_thread": False,
+                            "willRetry": False,
+                            "error": err if isinstance(err, (dict, list)) else {"message": str(err)},
+                        }
+                        pcode = policy_guard.classify_policy_signal(payload=rpc_frame)
+                        err_text = _summarize_error_value(err, secrets=secrets, env=environment) or "turn/steer RPC error"
+                        if pcode:
+                            error_frames.append(rpc_frame)
+                            steer_req.reply(
+                                {
+                                    "ok": False,
+                                    "policy_blocked": True,
+                                    "policy_code": pcode,
+                                    "error": err_text,
+                                }
+                            )
+                            policy_block = (pcode, rpc_frame)
+                            waiting_for_sub_drain = False
+                            queued_steer_texts.clear()
+                            done = True
+                            continue
                         if waiting_for_sub_drain:
                             queued_steer_texts.append(s_text)
                             steer_req.reply(
@@ -2601,7 +2893,8 @@ def run_codex_app_server(
                                 }
                             )
                         else:
-                            steer_req.reply({"ok": False, "error": err.get("message") or str(err)})
+                            error_frames.append(rpc_frame)
+                            steer_req.reply({"ok": False, "error": err_text})
                     else:
                         steer_req.reply(
                             {
@@ -2615,7 +2908,23 @@ def run_codex_app_server(
                     continue
 
                 if err:
-                    turn_failed_msg = err.get("message") or json.dumps(err, ensure_ascii=False)
+                    rpc_frame = {
+                        "source": "rpc_error",
+                        "id": rid,
+                        "thread_id": root_tid,
+                        "is_child_thread": False,
+                        "willRetry": False,
+                        "error": err if isinstance(err, (dict, list)) else {"message": str(err)},
+                    }
+                    error_frames.append(rpc_frame)
+                    pcode = policy_guard.classify_policy_signal(payload=rpc_frame)
+                    if pcode:
+                        policy_block = (pcode, rpc_frame)
+                        waiting_for_sub_drain = False
+                        queued_steer_texts.clear()
+                        done = True
+                        continue
+                    turn_failed_msg = _summarize_error_value(err, secrets=secrets, env=environment) or "Codex RPC error."
                     done = True
                     continue
 
@@ -2714,12 +3023,43 @@ def run_codex_app_server(
                 elif tid and root_tid and tid != root_tid:
                     note_subagent_started(tid)
             elif method == "item/completed":
-                if tid == root_tid:
-                    item_obj = params.get("item") or {}
-                    if item_obj.get("type") == "agentMessage":
-                        txt = item_obj.get("text") or ""
-                        if txt.strip():
-                            current_turn_messages.append(txt)
+                item_obj = params.get("item") or {}
+                item_type = item_obj.get("type")
+                refusal_texts = []
+                if item_type == "refusal":
+                    refusal_texts.append(
+                        item_obj.get("refusal") or item_obj.get("text") or "Model refused the request"
+                    )
+                for part in item_obj.get("content") or ():
+                    if isinstance(part, dict) and part.get("type") == "refusal":
+                        refusal_texts.append(
+                            part.get("refusal") or part.get("text") or "Model refused the request"
+                        )
+                if refusal_texts:
+                    ref_frame = {
+                        "source": "item/completed:refusal",
+                        "thread_id": tid,
+                        "is_child_thread": bool(tid and root_tid and tid != root_tid),
+                        "willRetry": False,
+                        "error": {
+                            "type": "refusal",
+                            "message": " ".join(str(x) for x in refusal_texts),
+                        },
+                    }
+                    error_frames.append(ref_frame)
+                    policy_block = ("structured_refusal", ref_frame)
+                    waiting_for_sub_drain = False
+                    queued_steer_texts.clear()
+                    done = True
+                    continue
+                if item_type in ("fileChange", "applyPatch", "patchApply", "writeFile") or (
+                    item_type == "commandExecution" and sandbox != "read-only"
+                ):
+                    files_changed = True
+                if tid == root_tid and item_type == "agentMessage":
+                    txt = item_obj.get("text") or ""
+                    if txt.strip():
+                        current_turn_messages.append(txt)
             elif method == "thread/tokenUsage/updated":
                 if tid == root_tid:
                     tu = params.get("tokenUsage") or {}
@@ -2735,9 +3075,24 @@ def run_codex_app_server(
                         "context_window": tu.get("modelContextWindow"),
                     }
             elif method == "error":
+                err_obj = params.get("error") or {}
+                err_frame = {
+                    "source": "error",
+                    "thread_id": tid,
+                    "is_child_thread": bool(tid and root_tid and tid != root_tid),
+                    "willRetry": bool(params.get("willRetry")),
+                    "error": err_obj if isinstance(err_obj, (dict, list)) else {"message": str(err_obj)},
+                }
+                error_frames.append(err_frame)
+                pcode = policy_guard.classify_policy_signal(payload=err_frame)
+                if pcode:
+                    policy_block = (pcode, err_frame)
+                    waiting_for_sub_drain = False
+                    queued_steer_texts.clear()
+                    done = True
+                    continue
                 if (tid == root_tid or root_tid is None) and not params.get("willRetry"):
-                    err_obj = params.get("error") or {}
-                    last_error_msg = err_obj.get("message") or str(err_obj)
+                    last_error_msg = _summarize_error_value(err_obj, secrets=secrets, env=environment)
             elif method == "thread/status/changed":
                 if tid and root_tid and tid != root_tid:
                     st_type = (params.get("status") or {}).get("type")
@@ -2749,17 +3104,48 @@ def run_codex_app_server(
                     note_subagent_finished(tid)
                     maybe_trigger_auto_continue()
             elif method == "turn/completed":
+                turn_obj = params.get("turn") or {}
+                t_status = turn_obj.get("status")
+                if t_status in ("failed", "incomplete", "interrupted"):
+                    t_err = turn_obj.get("error") or {}
+                    inc_details = turn_obj.get("incompleteDetails") or turn_obj.get("incomplete_details")
+                    tc_frame = {
+                        "source": "turn/completed",
+                        "status": t_status,
+                        "thread_id": tid,
+                        "is_child_thread": bool(tid and root_tid and tid != root_tid),
+                        "willRetry": False,
+                        "error": t_err if isinstance(t_err, (dict, list)) else {"message": str(t_err)},
+                    }
+                    if inc_details is not None:
+                        tc_frame["incomplete_details"] = inc_details
+                    error_frames.append(tc_frame)
+                    pcode = policy_guard.classify_policy_signal(payload=tc_frame)
+                    if pcode:
+                        policy_block = (pcode, tc_frame)
+                        waiting_for_sub_drain = False
+                        queued_steer_texts.clear()
+                        done = True
+                        continue
                 if tid and root_tid and tid != root_tid:
                     note_subagent_finished(tid)
                     maybe_trigger_auto_continue()
                 elif tid == root_tid:
                     active_root_turn_id = None
-                    turn_obj = params.get("turn") or {}
-                    t_status = turn_obj.get("status")
                     if t_status == "failed":
                         t_err = turn_obj.get("error") or {}
                         turn_failed_msg = (
-                            t_err.get("message") or last_error_msg or "Codex turn failed."
+                            (_summarize_error_value(t_err, secrets=secrets, env=environment) if t_err else None)
+                            or last_error_msg
+                            or "Codex turn failed."
+                        )
+                        done = True
+                    elif t_status == "incomplete":
+                        inc_details = turn_obj.get("incompleteDetails") or turn_obj.get("incomplete_details")
+                        turn_failed_msg = (
+                            (inc_details.get("reason") if isinstance(inc_details, dict) else None)
+                            or last_error_msg
+                            or "Codex turn ended incomplete."
                         )
                         done = True
                     elif t_status == "interrupted":
@@ -2802,21 +3188,110 @@ def run_codex_app_server(
         drain_pending_steers(cancelled=False)
         stop_child_group()
 
+        if policy_block is not None:
+            pcode, trig_frame = policy_block
+            with state_lock:
+                run_state = "failed"
+            _taint_thread_meta(
+                root_tid or resume_thread_id,
+                pcode,
+                pending_thread_meta,
+                environment,
+                stderr=stderr,
+                secrets=secrets,
+            )
+            raw_payload = _collapse_error_frames() or trig_frame
+            p_err_code = policy_guard.extract_provider_error_code(trig_frame, fallback=pcode, env=environment)
+            err_msg = (
+                _summarize_error_value(trig_frame.get("error"), secrets=secrets, env=environment)
+                if trig_frame.get("error") is not None
+                else ""
+            ) or ("Upstream policy block (%s)." % pcode)
+            summary = policy_guard.sanitize_single_line(err_msg, max_bytes=200, extra_secrets=secrets, env=environment) or pcode
+            policy_guard.record_policy_event(
+                channel=channel,
+                tool="codex-run",
+                policy_code=pcode,
+                provider_error_code=p_err_code,
+                error_summary=summary,
+                raw_error=raw_payload,
+                session_id=root_tid or resume_thread_id,
+                env=environment,
+                stderr=stderr,
+            )
+            write_line_utf8(sanitize(summary, secrets), stderr)
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "policy_blocked",
+                    EXIT_POLICY_BLOCKED,
+                    "policy_blocked",
+                    False,
+                    policy_blocked=True,
+                    policy_code=pcode,
+                    provider_error_code=p_err_code,
+                    error_summary=summary,
+                    raw_error_payload=raw_payload,
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
+            return EXIT_POLICY_BLOCKED
+
         if timed_out or watchdog_fired.is_set():
             with state_lock:
                 run_state = "failed"
-            write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
+            t_msg = "Timed out after %s seconds." % timeout_seconds
+            write_line_utf8(t_msg, stderr)
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "timeout",
+                    124,
+                    "timeout",
+                    True,
+                    error_summary=t_msg,
+                    raw_error_payload=_collapse_error_frames(),
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
             return 124
 
         if turn_failed_msg or not root_tid or not completed_cleanly:
             with state_lock:
                 run_state = "failed"
-            err_detail = turn_failed_msg or last_error_msg or "".join(stderr_lines).strip()
+            stderr_tail = "".join(stderr_lines).strip()
+            err_detail = turn_failed_msg or last_error_msg or stderr_tail
             if not err_detail:
                 err_detail = "codex app-server exited unexpectedly before turn completion (code=%s)." % (
                     proc.returncode if proc else "unknown"
                 )
+            raw_payload = _collapse_error_frames()
+            if raw_payload is None:
+                raw_payload = {
+                    "source": "proc_exit",
+                    "returncode": proc.returncode if proc else None,
+                    "message": err_detail,
+                }
+                if stderr_tail:
+                    raw_payload["stderr_tail"] = stderr_tail
+            p_err_code = policy_guard.extract_provider_error_code(raw_payload, env=environment)
             write_line_utf8(sanitize(err_detail, secrets), stderr)
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "failed",
+                    1,
+                    "runtime_error",
+                    not _is_non_retryable_runtime_error(raw_payload, err_detail),
+                    provider_error_code=p_err_code,
+                    error_summary=err_detail,
+                    raw_error_payload=raw_payload,
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
             return 1
 
         final_messages = current_turn_messages
@@ -2824,10 +3299,31 @@ def run_codex_app_server(
         if not final_text:
             with state_lock:
                 run_state = "failed"
-            err_detail = last_error_msg or "".join(stderr_lines).strip()
+            stderr_tail = "".join(stderr_lines).strip()
+            err_detail = last_error_msg or stderr_tail
             if err_detail:
                 write_line_utf8(sanitize(err_detail, secrets), stderr)
-            write_line_utf8("Codex completed without returning an agent message.", stderr)
+            empty_msg = "Codex completed without returning an agent message."
+            write_line_utf8(empty_msg, stderr)
+            raw_payload = _collapse_error_frames() or {
+                "source": "empty_response",
+                "message": err_detail or empty_msg,
+                **({"stderr_tail": stderr_tail} if stderr_tail else {}),
+            }
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "failed",
+                    1,
+                    "empty_response",
+                    True,
+                    provider_error_code=policy_guard.extract_provider_error_code(raw_payload, env=environment),
+                    error_summary=err_detail or empty_msg,
+                    raw_error_payload=raw_payload,
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
             return 1
 
         if auto_continues > 0:
@@ -3028,23 +3524,70 @@ def run_codex_app_server(
                 except OSError:
                     pass
 
-        meta_report = {
-            "thread_id": root_tid,
-            "model": effective_model,
-            "effort": effective_effort,
-            "profile": profile,
-            "sandbox": sandbox,
-            "subagents_spawned": len(seen_subagent_threads),
-            "auto_continues": auto_continues,
-            "tokens": token_summary,
-        }
+        verbal_warn = policy_guard.detect_verbal_guardrail_refusal(
+            final_text, files_changed=files_changed
+        )
+        if verbal_warn:
+            policy_guard.record_soft_notice(
+                channel=channel,
+                tool="codex-run",
+                warning_code=verbal_warn,
+                session_id=root_tid,
+                summary=final_text[:160],
+                env=environment,
+            )
+        stdout_err = None
+        try:
+            write_line_utf8(final_text, sys.stdout)
+        except OSError as exc:
+            stdout_err = exc
+            _silence_broken_std_stream(sys.stdout)
+        if stdout_err is not None:
+            with state_lock:
+                run_state = "failed"
+            delivered_note = (
+                " (output file was already written)" if output_committed else ""
+            )
+            err_msg = "Failed to write final output to stdout: %s%s" % (
+                stdout_err,
+                delivered_note,
+            )
+            try:
+                write_line_utf8(sanitize(err_msg, secrets), stderr)
+            except OSError:
+                pass
+            raw_out_err = {
+                "source": "stdout_write_error",
+                "message": str(stdout_err),
+                "output_written": bool(output_committed),
+            }
+            prior_frames = _collapse_error_frames()
+            if prior_frames is not None:
+                raw_out_err["prior_errors"] = prior_frames
+            fail_extra = {"output_written": bool(output_committed)} if output_file else None
+            meta_report = _build_meta(
+                "failed",
+                1,
+                "stdout_write_error",
+                False,
+                error_summary=err_msg,
+                raw_error_payload=raw_out_err,
+                policy_warning=verbal_warn,
+                extra=fail_extra,
+            )
+            _emit_codex_meta(stderr, meta_report, secrets, raw_error_sanitized=True)
+            return 1
+        meta_report = _build_meta(
+            "completed",
+            0,
+            "ok",
+            False,
+            raw_error_payload=_collapse_error_frames(),
+            policy_warning=verbal_warn,
+        )
         with state_lock:
             run_state = "completed"
-        write_line_utf8(
-            "CODEX_RUN_META=%s" % json.dumps(meta_report, ensure_ascii=False),
-            stderr,
-        )
-        write_line_utf8(final_text, sys.stdout)
+        _emit_codex_meta(stderr, meta_report, secrets, raw_error_sanitized=True)
         return 0
 
     except CodexRunError:
@@ -3053,7 +3596,21 @@ def run_codex_app_server(
             return finalize_cancelled()
         drain_pending_steers(cancelled=False)
         if was_timeout:
-            write_line_utf8("Timed out after %s seconds." % timeout_seconds, stderr)
+            t_msg = "Timed out after %s seconds." % timeout_seconds
+            write_line_utf8(t_msg, stderr)
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "timeout",
+                    124,
+                    "timeout",
+                    True,
+                    error_summary=t_msg,
+                    raw_error_payload=_collapse_error_frames(),
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
             return 124
         raise
     except (Cancelled, KeyboardInterrupt) as exc:
@@ -3066,8 +3623,34 @@ def run_codex_app_server(
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
             except ValueError:
                 pass
+            stop_child_group()
             write_line_utf8("Interrupted.", stderr)
+            _emit_codex_meta(
+                stderr,
+                _build_meta(
+                    "cancelled",
+                    130,
+                    "cancelled_by_request",
+                    False,
+                    error_summary="Interrupted.",
+                    raw_error_payload=_collapse_error_frames(),
+                ),
+                secrets,
+                raw_error_sanitized=True,
+            )
             return 130
+        if isinstance(exc, Cancelled):
+            sig_rc = 128 + exc.signum
+            sig_msg = "codex-run: cancelled by signal %d" % exc.signum
+            exc.meta_report = _build_meta(
+                "cancelled",
+                sig_rc,
+                "cancelled_by_request",
+                False,
+                error_summary=sig_msg,
+                raw_error_payload=_collapse_error_frames(),
+            )
+            raise
         raise
     finally:
         prev_cleanup_sigint = None
@@ -3340,7 +3923,7 @@ def main(argv=None):
                 secrets = known_secret_values(os.environ)
                 if exc.response is not None:
                     write_line_utf8(
-                        sanitize(json.dumps(exc.response, ensure_ascii=False), secrets),
+                        json.dumps(sanitize_json_value(exc.response, secrets), ensure_ascii=False),
                         sys.stdout,
                     )
                 write_line_utf8(sanitize(str(exc), secrets), sys.stderr)
@@ -3404,13 +3987,61 @@ def main(argv=None):
             environment=os.environ,
             startup_cwd=startup_cwd,
         )
-    except CodexRunError as exc:
+    except (CodexRunError, OSError) as exc:
         secrets = known_secret_values(os.environ)
-        write_line_utf8(sanitize(str(exc), secrets), sys.stderr)
+        err_msg = sanitize(str(exc), secrets)
+        write_line_utf8(err_msg, sys.stderr)
+        if args.cancel is None and args.steer is None and not args.list_models:
+            ch = policy_guard.derive_channel("codex-run", profile=args.profile)
+            san_raw, raw_trunc = policy_guard.sanitize_raw_error(
+                {"source": "runtime_error", "message": str(exc)},
+                extra_secrets=secrets,
+                env=os.environ,
+            )
+            fail_meta = {
+                "status": "failed",
+                "exit_code": 1,
+                "policy_blocked": False,
+                "exit_reason": "runtime_error",
+                "retryable": False,
+                "channel": ch,
+                "thread_id": None,
+                "model": args.model,
+                "effort": args.effort,
+                "profile": args.profile,
+                "sandbox": args.sandbox or ("danger-full-access" if args.yolo else ("workspace-write" if args.write else DEFAULT_SANDBOX)),
+                "error_summary": policy_guard.sanitize_single_line(str(exc), max_bytes=200, extra_secrets=secrets, env=os.environ),
+                "raw_error": san_raw,
+            }
+            if raw_trunc:
+                fail_meta["raw_error_truncated"] = True
+            _emit_codex_meta(sys.stderr, fail_meta, secrets, raw_error_sanitized=True)
         return 1
     except Cancelled as exc:
-        write_line_utf8("codex-run: cancelled by signal %d" % exc.signum, sys.stderr)
-        return 128 + exc.signum
+        sig_rc = 128 + exc.signum
+        sig_msg = "codex-run: cancelled by signal %d" % exc.signum
+        write_line_utf8(sig_msg, sys.stderr)
+        if args.cancel is None and args.steer is None and not args.list_models:
+            sig_meta = getattr(exc, "meta_report", None)
+            if sig_meta is None:
+                ch = policy_guard.derive_channel("codex-run", profile=args.profile)
+                sig_meta = {
+                    "status": "cancelled",
+                    "exit_code": sig_rc,
+                    "policy_blocked": False,
+                    "exit_reason": "cancelled_by_request",
+                    "retryable": False,
+                    "channel": ch,
+                    "thread_id": None,
+                    "error_summary": sig_msg,
+                }
+            _emit_codex_meta(
+                sys.stderr,
+                sig_meta,
+                known_secret_values(os.environ),
+                raw_error_sanitized=True,
+            )
+        return sig_rc
     finally:
         if installed_sigterm:
             try:

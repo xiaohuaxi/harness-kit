@@ -275,12 +275,36 @@ def handle_prompt_worker(pid, text):
         }})
         return
 
-    if spec.get("prompt_error"):
-        pe = spec["prompt_error"]
+    if spec.get("transcript_steps"):
+        brain_root = Path(os.environ.get("AGY_BRAIN_DIR") or (Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "brain"))
+        logs = brain_root / session_id / ".system_generated" / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        tf = logs / "transcript_full.jsonl"
+        with open(tf, "a", encoding="utf-8") as fh:
+            for st in spec["transcript_steps"]:
+                fh.write(json.dumps(st, ensure_ascii=False) + "\\n")
+
+    if spec.get("hang_after_transcript"):
+        time.sleep(float(spec["hang_after_transcript"]))
+        return
+
+    if spec.get("prompt_error_raw") is not None:
         send({{
             "jsonrpc": "2.0",
             "id": pid,
-            "error": {{"code": pe.get("code", -32000), "message": pe.get("message", "API failure")}},
+            "error": spec["prompt_error_raw"],
+        }})
+        return
+
+    if spec.get("prompt_error"):
+        pe = spec["prompt_error"]
+        err_obj = {{"code": pe.get("code", -32000), "message": pe.get("message", "API failure")}}
+        if "data" in pe:
+            err_obj["data"] = pe["data"]
+        send({{
+            "jsonrpc": "2.0",
+            "id": pid,
+            "error": err_obj,
         }})
         return
 
@@ -330,10 +354,15 @@ def handle_prompt_worker(pid, text):
         }})
 
     use = spec.get("usage") or {{"inputTokens": 120, "outputTokens": 15, "totalTokens": 135}}
+    if spec.get("result_payload") is not None:
+        res_payload = dict(spec["result_payload"])
+        res_payload.setdefault("usage", use)
+    else:
+        res_payload = {{"stopReason": spec.get("stop_reason", "end_turn"), "usage": use}}
     send({{
         "jsonrpc": "2.0",
         "id": pid,
-        "result": {{"stopReason": spec.get("stop_reason", "end_turn"), "usage": use}},
+        "result": res_payload,
     }})
 
     bg = spec.get("bg_drain")
@@ -356,7 +385,14 @@ def handle_prompt_worker(pid, text):
                 "status": "DONE",
                 "content": resp_text,
             }}) + "\\n")
-        time.sleep(bg.get("delay", 0.25))
+        gate = bg.get("gate_file")
+        if gate:
+            gate_p = Path(gate)
+            g_end = time.monotonic() + float(bg.get("gate_timeout", 10.0))
+            while time.monotonic() < g_end and not gate_p.exists():
+                time.sleep(0.01)
+        else:
+            time.sleep(bg.get("delay", 0.25))
         with open(tf, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({{
                 "step_index": 3,
@@ -374,6 +410,8 @@ def handle_prompt_worker(pid, text):
                     "output_tokens": 10,
                     "tool_calls": bg["wakeup_tool_calls"],
                 }}) + "\\n")
+            for extra_st in (bg.get("extra_transcript_steps") or []):
+                fh.write(json.dumps(extra_st, ensure_ascii=False) + "\\n")
             fh.write(json.dumps({{
                 "step_index": 5,
                 "type": "PLANNER_RESPONSE",
@@ -428,7 +466,7 @@ for raw_line in sys.stdin:
                 send({{
                     "jsonrpc": "2.0",
                     "id": old_pid,
-                    "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 40, "outputTokens": 5, "totalTokens": 45}}}},
+                    "result": {{"stopReason": spec.get("superseded_stop_reason", "end_turn"), "usage": {{"inputTokens": 40, "outputTokens": 5, "totalTokens": 45}}}},
                 }})
                 worker_thread.join(timeout=1.0)
             steered_reply = (

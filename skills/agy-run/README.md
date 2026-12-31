@@ -12,7 +12,7 @@ Run, resume, live-steer, or cancel bounded agent tasks (Gemini and other `agy`-h
   - `read-only` (default): read-only tools + `--sandbox` commands + zero-write state/output path isolation precheck (override state root via `AGY_RUN_STATE_DIR` if `-C` contains the default state directory) + pre/post zero-change workspace snapshot and `BypassSandbox` checks.
   - `--write` (`workspace-write`): workspace edits + `--sandbox` commands + post-run outside-workspace write and `BypassSandbox` checks.
   - `--yolo` (`danger-full-access`): full tools (including `generate_image`) without terminal sandboxing, while still blocking nested cross-runner invocations (`CLAUDE_RUN_ACTIVE` / `CODEX_RUN_ACTIVE` / `AGY_RUN_ACTIVE`), `claude`, and `codex` calls.
-- **Headless safety guardrails**: Immediately denies interactive permission requests, aborts on `IsDaemon: true` commands, disables built-in subagents/MCP tools, blocks nested delegated runs (only valid standalone `--list-models`, `--install-agents`, and `--write-agent-files` are exempt), strips `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` so runs stay on subscription auth, redacts common secrets from output/errors, and returns standard exit codes (`0` ok, `1` error, `2` usage, `3` `--cancel` no active run, `124` timeout, `130` `SIGINT`, `143` `SIGTERM` / cancelled).
+- **Headless safety guardrails & policy circuit breaker**: Immediately denies interactive permission requests, aborts on `IsDaemon: true` commands, disables built-in subagents/MCP tools, blocks nested delegated runs (only valid standalone `--list-models`, `--install-agents`, and `--write-agent-files` are exempt), strips `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` so runs stay on subscription auth, redacts common secrets from output/errors, passes sanitized bounded upstream `raw_error` (`<= 2048` compact UTF-8 JSON bytes) in `AGY_RUN_META`, records a persistent policy taint in session metadata (`.sid` files store only the session UUID) and trips a per-channel circuit breaker (`agy-gemini` / `agy-3p`) on upstream safety/policy blocks, and returns standard exit codes (`0` ok, `1` error, `2` usage, `3` `--cancel` no active run, `86` policy/circuit-breaker/tainted-session block, `124` timeout, `130` `SIGINT`, `143` `SIGTERM` / cancelled).
 
 ## Prerequisites & Platform Support
 
@@ -79,6 +79,14 @@ Resume a completed session, live-steer an active one, or cancel an active run:
 python3 <skill-dir>/scripts/agy_run.py --resume /tmp/agy-demo.sid "Now check the token refresh path."
 python3 <skill-dir>/scripts/agy_run.py --steer /tmp/agy-demo.sid "Focus only on server-side middleware."
 python3 <skill-dir>/scripts/agy_run.py --cancel /tmp/agy-demo.sid
+```
+
+Inspect or manually clear a tripped per-channel policy circuit breaker from a human interactive terminal (exit `86` blocks automatic retries until cooldown expires or the channel breaker is cleared; `clear` resets only channel breaker state—sessions already marked tainted in session metadata remain blocked from `--resume`, while `.sid` files store only the session UUID):
+
+```bash
+python3 <skill-dir>/scripts/_vendor/policy_guard.py status
+python3 <skill-dir>/scripts/_vendor/policy_guard.py tail --limit 20
+python3 <skill-dir>/scripts/_vendor/policy_guard.py clear <channel>
 ```
 
 ## Conditional Features

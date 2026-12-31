@@ -12,7 +12,7 @@
   - `read-only`（默认）：开放读文件、内置联网搜索与 `--sandbox` 命令，启动前执行状态/输出目录零写入路径隔离预检（`-C` 包含默认状态目录时可通过 `AGY_RUN_STATE_DIR` 覆盖），配合跑前/跑后工作区零改动快照与 `BypassSandbox` 核验。
   - `--write`（`workspace-write`）：开放工作区内编辑与 `--sandbox` 命令，配合跑后工作区外写入检查与 `BypassSandbox` 核验。
   - `--yolo`（`danger-full-access`）：解除终端沙箱并开放 `generate_image` 生图，仍阻拦三家嵌套委派（`CLAUDE_RUN_ACTIVE` / `CODEX_RUN_ACTIVE` / `AGY_RUN_ACTIVE`）及 `claude`、`codex` 调用。
-- **无头安全护栏**：即时拒绝交互权限弹窗，检测到 `IsDaemon: true` 守护命令即中止判败，禁用内置通用 subagent 与 MCP 工具，统一拦截三家嵌套委派（仅参数合法的独立 `--list-models`/`--install-agents`/`--write-agent-files` 豁免），剥离 `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` 保持订阅登录，对输出与错误做常见凭据脱敏，并返回标准退出码（`0` 成功、`1` 失败、`2` 参数错误、`3` `--cancel` 无活跃运行、`124` 超时、`130` `SIGINT`、`143` `SIGTERM` / 已取消）。
+- **无头安全护栏与策略熔断**：即时拒绝交互权限弹窗，检测到 `IsDaemon: true` 守护命令即中止判败，禁用内置通用 subagent 与 MCP 工具，统一拦截三家嵌套委派（仅参数合法的独立 `--list-models`/`--install-agents`/`--write-agent-files` 豁免），剥离 `GEMINI_API_KEY` / `AGY_LLM_GATEWAY_*` 保持订阅登录，对输出与错误做常见凭据脱敏，在 `AGY_RUN_META` 透传脱敏有界 `raw_error`（按紧凑 UTF-8 JSON 编码 `<= 2048` 字节），遇上游安全/策略阻断立即在会话元数据写入持久污点标记（`.sid` 文件仅存会话 ID）并触发分通道熔断（`agy-gemini` / `agy-3p`），返回标准退出码（`0` 成功、`1` 失败、`2` 参数错误、`3` `--cancel` 无活跃运行、`86` 策略/熔断/污点会话阻断、`124` 超时、`130` `SIGINT`、`143` `SIGTERM` / 已取消）。
 
 ## 前提要求与平台支持
 
@@ -79,6 +79,14 @@ python3 <skill-dir>/scripts/agy_run.py -m <model> --no-rules --yolo -C /path/to/
 python3 <skill-dir>/scripts/agy_run.py --resume /tmp/agy-demo.sid "继续排查 token 刷新链路。"
 python3 <skill-dir>/scripts/agy_run.py --steer /tmp/agy-demo.sid "只聚焦服务端中间件逻辑。"
 python3 <skill-dir>/scripts/agy_run.py --cancel /tmp/agy-demo.sid
+```
+
+查看或由人工在交互终端解除已触发的分通道策略熔断器（退出码 `86` 会在冷却到期或人工清锁前阻断自动重试；注意 `clear` 仅解除通道冷却/熔断状态，已被会话元数据标记受损的既有会话仍禁止 `--resume`，`.sid` 文件仅存会话 ID）：
+
+```bash
+python3 <skill-dir>/scripts/_vendor/policy_guard.py status
+python3 <skill-dir>/scripts/_vendor/policy_guard.py tail --limit 20
+python3 <skill-dir>/scripts/_vendor/policy_guard.py clear <channel>
 ```
 
 ## 条件特性说明

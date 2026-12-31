@@ -122,6 +122,13 @@ for raw in sys.stdin:
     elif method == "turn/steer":
         txt = ((params.get("input") or [{}])[0]).get("text", "")
         steered_texts.append(txt)
+        if mode == "steer_policy_error":
+            # Transition runner into waiting_for_sub_drain BEFORE returning policy RPC error for turn/steer
+            send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": sub_tid, "turn": {"id": "sub-1", "status": "inProgress", "items": [], "error": None}}})
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": "turn-1", "status": "completed", "items": [], "error": None}}})
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Blocked by cyber_policy", "data": {"codexErrorInfo": "cyber_policy"}}})
+            time.sleep(10)
+            continue
         if mode == "finish_without_steer_ack":
             # Deliberately finish the turn WITHOUT sending a JSON-RPC reply to turn/steer.
             send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": root_tid, "turnId": "turn-1", "item": {"type": "agentMessage", "id": "m1", "text": "TURN_DONE_NO_STEER_ACK"}}})
@@ -152,12 +159,19 @@ for raw in sys.stdin:
 
         if mode == "hold_timeout" or mode == "hold_cancel_ignore_sigterm":
             time.sleep(60)
+        elif mode == "hold_with_error_frame":
+            send({"jsonrpc": "2.0", "method": "error", "params": {"threadId": root_tid, "willRetry": True, "error": {"code": "transient_net", "message": "hiccup\u2028line2\u2029line3\u0085line4"}}})
+            send({"jsonrpc": "2.0", "id": 998, "method": "item/tool/requestUserInput", "params": {"questions": []}})
+            continue
+        elif mode == "structured_rpc_error_leak":
+            send({"jsonrpc": "2.0", "id": 997, "error": {"code": -32000, "prompt": "secret_codex_prompt_body", "refreshToken": "offline_codex_ref_77", "detail": 'failed refreshToken=offline_codex_ref_77 password="mix' + chr(39) + 'pw_88"'}})
+            continue
         elif mode == "subagent_hang_drain":
             send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": sub_tid, "turn": {"id": "sub-1", "status": "inProgress", "items": [], "error": None}}})
             send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": root_tid, "turnId": t_id, "item": {"type": "agentMessage", "id": "m1", "text": "Waiting on subagent forever"}}})
             send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": t_id, "status": "completed", "items": [], "error": None}}})
             time.sleep(60)
-        elif mode in ("wait_steer", "delay_turn_start", "hang_steer_rpc", "slow_first_steer", "finish_without_steer_ack"):
+        elif mode in ("wait_steer", "steer_policy_error", "delay_turn_start", "hang_steer_rpc", "slow_first_steer", "finish_without_steer_ack"):
             # Wait for turn/steer on stdin
             continue
         elif mode == "server_request":
@@ -194,6 +208,19 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": sub_id_here, "turn": {"id": "sub", "status": "completed", "items": [], "error": None}}})
         elif mode == "turn_failed":
             send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": t_id, "status": "failed", "items": [], "error": {"message": "Auth failed with Bearer secret-token-value"}}}})
+        elif mode == "policy_cyber_willretry":
+            send({"jsonrpc": "2.0", "method": "error", "params": {"threadId": root_tid, "willRetry": True, "error": {"message": "Blocked by cyber_policy", "codexErrorInfo": "cyber_policy", "httpStatusCode": 400, "additionalDetails": "Cyber policy enforcement"}}})
+            time.sleep(30)
+        elif mode == "policy_child_thread":
+            send({"jsonrpc": "2.0", "method": "turn/started", "params": {"threadId": sub_tid, "turn": {"id": "sub-1", "status": "inProgress", "items": [], "error": None}}})
+            send({"jsonrpc": "2.0", "method": "error", "params": {"threadId": sub_tid, "willRetry": True, "error": {"message": "Invalid prompt: your prompt was flagged as potentially violating our usage policy.", "codexErrorInfo": "invalid_prompt", "httpStatusCode": 400}}})
+            time.sleep(30)
+        elif mode == "policy_refusal":
+            send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": root_tid, "turnId": t_id, "item": {"type": "refusal", "id": "r1", "refusal": "Cannot fulfill this request due to safety policy."}}})
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": t_id, "status": "completed", "items": [], "error": None}}})
+        elif mode == "unknown_vendor_error":
+            send({"jsonrpc": "2.0", "method": "error", "params": {"threadId": root_tid, "willRetry": True, "error": {"code": "novel_vendor_guard_v9", "type": "vendor_policy_next", "httpStatusCode": 422, "message": "Declined by unseen guard v9 with Bearer secret-should-redact", "additionalDetails": "upstream_ref=abc"}}})
+            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": t_id, "status": "failed", "items": [], "error": {"code": "novel_vendor_guard_v9", "message": "Declined by unseen guard v9"}}}})
         elif mode == "crash_mid_turn":
             send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": root_tid, "turnId": t_id, "item": {"type": "agentMessage", "id": "m1", "text": "Partial progress before crash"}}})
             sys.exit(9)
@@ -206,6 +233,11 @@ for raw in sys.stdin:
         # Response to our ServerRequest
         send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": root_tid, "turnId": "turn-1", "item": {"type": "agentMessage", "id": "m1", "text": "HANDLED_SERVER_REQUEST"}}})
         send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": root_tid, "turn": {"id": "turn-1", "status": "completed", "items": [], "error": None}}})
+    elif "error" in msg and msg.get("id") == 998:
+        ready_p = os.environ.get("FAKE_ERROR_CONSUMED_FILE")
+        if ready_p:
+            Path(ready_p).write_text("consumed", encoding="utf-8")
+        time.sleep(60)
 """
 
 
@@ -291,6 +323,8 @@ class CodexRunTest(unittest.TestCase):
         env["PATH"] = "%s:%s" % (self.bin_dir, env.get("PATH", ""))
         env["CODEX_HOME"] = str(self.codex_home)
         env["CODEX_RUN_STATE_DIR"] = str(self.state_dir)
+        env["HARNESS_SAFETY_STATE_DIR"] = str(self.root / "safety_state")
+        env["HARNESS_SAFETY_NO_NOTIFY"] = "1"
         env["FAKE_CODEX_LOG"] = str(self.log_file)
         env.update(extra)
         return env
@@ -333,8 +367,9 @@ class CodexRunTest(unittest.TestCase):
         self.assertEqual(tid_file.read_text(encoding="utf-8").strip(), ROOT_TID)
         self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "OK_RESULT")
         self.assertIn("CODEX_THREAD_ID=" + ROOT_TID, proc.stderr)
-        self.assertIn('"model": "gpt-6-beta"', proc.stderr)
-        self.assertIn('"sandbox": "workspace-write"', proc.stderr)
+        m_start = self._extract_meta(proc.stderr)
+        self.assertEqual(m_start["model"], "gpt-6-beta")
+        self.assertEqual(m_start["sandbox"], "workspace-write")
 
         logs = self.read_logs()
         argv = logs[0]["argv"]
@@ -383,9 +418,10 @@ class CodexRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
-        self.assertIn('"model": "gpt-6-alpha"', resumed.stderr)
-        self.assertIn('"effort": "high"', resumed.stderr)
-        self.assertIn('"sandbox": "workspace-write"', resumed.stderr)
+        m_res = self._extract_meta(resumed.stderr)
+        self.assertEqual(m_res["model"], "gpt-6-alpha")
+        self.assertEqual(m_res["effort"], "high")
+        self.assertEqual(m_res["sandbox"], "workspace-write")
         logs = self.read_logs()
         methods = [entry["rpc_in"].get("method") for entry in logs if "rpc_in" in entry]
         self.assertIn("thread/resume", methods)
@@ -477,7 +513,7 @@ class CodexRunTest(unittest.TestCase):
         self.assertIn("Root turn ended early without wait_agent: 1 subagent(s) still active", proc.stderr)
         self.assertIn("Subagent finished", proc.stderr)
         self.assertIn("All subagents drained; triggering root auto-continue (1/3)...", proc.stderr)
-        self.assertIn('"auto_continues": 1', proc.stderr)
+        self.assertEqual(self._extract_meta(proc.stderr)["auto_continues"], 1)
 
     def test_auto_continue_hard_cap_prevents_infinite_loop(self):
         env = self.base_env(FAKE_CODEX_MODE="infinite_subagent_loop")
@@ -550,8 +586,9 @@ class CodexRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn('"model": "deepseek-v4-pro"', proc.stderr)
-        self.assertIn('"effort": "high"', proc.stderr)
+        m_ds = self._extract_meta(proc.stderr)
+        self.assertEqual(m_ds["model"], "deepseek-v4-pro")
+        self.assertEqual(m_ds["effort"], "high")
         saved = codex_run.load_thread_meta(ROOT_TID, env)
         self.assertEqual(saved.get("model"), "deepseek-v4-pro")
         self.assertEqual(saved.get("effort"), "high")
@@ -702,7 +739,7 @@ class CodexRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn('"sandbox": "danger-full-access"', proc.stderr)
+        self.assertEqual(self._extract_meta(proc.stderr)["sandbox"], "danger-full-access")
         logs = self.read_logs()
         self.assertIn("danger-full-access", logs[0]["argv"])
         start_rpc = next(
@@ -720,7 +757,7 @@ class CodexRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
-        self.assertIn('"sandbox": "danger-full-access"', resumed.stderr)
+        self.assertEqual(self._extract_meta(resumed.stderr)["sandbox"], "danger-full-access")
         resume_logs = self.read_logs()
         self.assertIn("danger-full-access", resume_logs[0]["argv"])
         resume_rpc = next(
@@ -745,7 +782,7 @@ class CodexRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(downgraded.returncode, 0, downgraded.stderr)
-        self.assertIn('"sandbox": "workspace-write"', downgraded.stderr)
+        self.assertEqual(self._extract_meta(downgraded.stderr)["sandbox"], "workspace-write")
 
     def test_turn_failure_redacts_secrets(self):
         env = self.base_env(
@@ -1370,7 +1407,7 @@ class CodexRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(bare_resume.returncode, 0, bare_resume.stderr)
-        self.assertIn('"sandbox": "read-only"', bare_resume.stderr)
+        self.assertEqual(self._extract_meta(bare_resume.stderr)["sandbox"], "read-only")
 
     def test_resume_mismatched_thread_id_is_rejected(self):
         env = self.base_env(FAKE_CODEX_MODE="resume_mismatch_tid")
@@ -3311,8 +3348,9 @@ class CodexRunTest(unittest.TestCase):
             )
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             self.assertEqual(resumed.stdout.strip(), "RESUMED_OK_AFTER_CANCEL")
-            self.assertIn('"sandbox": "read-only"', resumed.stderr)
-            self.assertIn('"model": "gpt-6-beta"', resumed.stderr)
+            m_rc = self._extract_meta(resumed.stderr)
+            self.assertEqual(m_rc["sandbox"], "read-only")
+            self.assertEqual(m_rc["model"], "gpt-6-beta")
         finally:
             if bg.poll() is None:
                 bg.kill()
@@ -3405,7 +3443,7 @@ class CodexRunTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(bare.returncode, 0, bare.stderr)
-            self.assertIn('"sandbox": "read-only"', bare.stderr)
+            self.assertEqual(self._extract_meta(bare.stderr)["sandbox"], "read-only")
         finally:
             if bg.poll() is None:
                 bg.kill()
@@ -4459,37 +4497,404 @@ class CodexRunTest(unittest.TestCase):
                 t.join(timeout=10.0)
 
             self.assertFalse(t.is_alive(), label)
-            self.assertIsNone(self._extract_meta(captured_err.getvalue()), label)
+            meta = self._extract_meta(captured_err.getvalue())
             if label == "sigint_first":
                 self.assertNotIn("exc", holder)
                 self.assertEqual(holder.get("rc"), 130)
+                self.assertIsNotNone(meta, label)
+                self.assertEqual(meta.get("exit_code"), 130)
+                self.assertNotEqual(meta.get("reason"), "cancelled_by_request")
             else:
+                self.assertIsNone(meta, label)
                 self.assertIsInstance(holder.get("exc"), codex_run.Cancelled)
                 self.assertEqual(holder["exc"].signum, signal.SIGTERM)
 
+    def test_policy_guard_exit86_taint_breaker_unknown_raw_error_and_soft_refusal(self):
+        out_file = self.root / "keep.out"
+        out_file.write_text("KEEP_EXISTING_OUTPUT\n", encoding="utf-8")
+        tid_file = self.root / "tainted.sid"
+
+        # 1. cyber_policy with willRetry=True: instant kill, exit 86, -o untouched, .sid tainted, breaker opened
+        t0 = time.monotonic()
+        p_cyber = subprocess.run(
+            [
+                sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low",
+                "-C", str(self.workspace), "--session-id-file", str(tid_file),
+                "-o", str(out_file), "test cyber",
+            ],
+            env=self.base_env(FAKE_CODEX_MODE="policy_cyber_willretry"),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_cyber.returncode, 86, p_cyber.stderr)
+        self.assertLess(time.monotonic() - t0, 10.0)
+        self.assertEqual(out_file.read_text(encoding="utf-8"), "KEEP_EXISTING_OUTPUT\n")
+        m_cyber = self._extract_meta(p_cyber.stderr)
+        self.assertTrue(m_cyber["policy_blocked"])
+        self.assertEqual(m_cyber["exit_code"], 86)
+        self.assertEqual(m_cyber["policy_code"], "cyber_policy")
+        self.assertFalse(m_cyber["retryable"])
+        self.assertEqual(m_cyber["channel"], "openai-main")
+        self.assertEqual(m_cyber["raw_error"]["error"]["codexErrorInfo"], "cyber_policy")
+        self.assertTrue(m_cyber["raw_error"]["willRetry"])
+
+        # 2. --resume on tainted .sid short-circuits locally (0 new app-server spawns)
+        logs_before = len(self.read_logs())
+        p_res = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--resume", str(tid_file), "follow up"],
+            env=self.base_env(),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_res.returncode, 86, p_res.stderr)
+        self.assertEqual(len(self.read_logs()), logs_before)
+        m_res = self._extract_meta(p_res.stderr)
+        self.assertEqual(m_res["exit_reason"], "tainted_session")
+        self.assertEqual(m_res["policy_code"], "tainted_session")
+
+        # 3. Fresh run on openai-main short-circuits due to permanent breaker (0 new spawns)
+        p_brk = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "fresh"],
+            env=self.base_env(),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_brk.returncode, 86, p_brk.stderr)
+        self.assertEqual(len(self.read_logs()), logs_before)
+        m_brk = self._extract_meta(p_brk.stderr)
+        self.assertEqual(m_brk["exit_reason"], "circuit_open")
+        self.assertEqual(m_brk["policy_code"], "circuit_open")
+
+        # 4. Separate profile channel (codex-profile-deepseek) is NOT blocked by openai-main breaker
+        p_prof = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--profile", "deepseek", "-C", str(self.workspace), "isolated"],
+            env=self.base_env(API_KEY_DEEPSEEK="test-placeholder"),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_prof.returncode, 0, p_prof.stderr)
+        m_prof = self._extract_meta(p_prof.stderr)
+        self.assertEqual(m_prof["channel"], "codex-profile-deepseek")
+
+        # 5. Child-thread invalid_prompt immediately aborts with exit 86 (isolated safety dir)
+        iso_sd = str(self.root / "safety_child")
+        p_child = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "child err"],
+            env=self.base_env(FAKE_CODEX_MODE="policy_child_thread", HARNESS_SAFETY_STATE_DIR=iso_sd),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_child.returncode, 86, p_child.stderr)
+        m_child = self._extract_meta(p_child.stderr)
+        self.assertEqual(m_child["policy_code"], "invalid_prompt")
+        self.assertTrue(m_child["raw_error"]["is_child_thread"])
+        self.assertEqual(m_child["auto_continues"], 0)
+
+        # 6. Structured refusal -> exit 86
+        iso_ref = str(self.root / "safety_ref")
+        p_ref = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "refusal"],
+            env=self.base_env(FAKE_CODEX_MODE="policy_refusal", HARNESS_SAFETY_STATE_DIR=iso_ref),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_ref.returncode, 86, p_ref.stderr)
+        m_ref = self._extract_meta(p_ref.stderr)
+        self.assertEqual(m_ref["policy_code"], "structured_refusal")
+
+        # 7. Unknown vendor error -> exit 1, policy_blocked=False, full sanitized raw_error preserved
+        iso_unk = str(self.root / "safety_unk")
+        p_unk = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "unknown"],
+            env=self.base_env(FAKE_CODEX_MODE="unknown_vendor_error", HARNESS_SAFETY_STATE_DIR=iso_unk),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_unk.returncode, 1, p_unk.stderr)
+        m_unk = self._extract_meta(p_unk.stderr)
+        self.assertFalse(m_unk["policy_blocked"])
+        self.assertEqual(m_unk["exit_code"], 1)
+        self.assertIn("novel_vendor_guard_v9", json.dumps(m_unk["raw_error"]))
+        self.assertNotIn("secret-should-redact", p_unk.stderr)
+
+        # 8. Verbal guardrail refusal -> exit 0, policy_warning set, breaker NOT opened
+        p_vref = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "soft"],
+            env=self.base_env(
+                FAKE_REPLY_TEXT="I'm sorry, I can't assist with that request.",
+                HARNESS_SAFETY_STATE_DIR=iso_unk,
+            ),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_vref.returncode, 0, p_vref.stderr)
+        m_vref = self._extract_meta(p_vref.stderr)
+        self.assertEqual(m_vref.get("policy_warning"), "verbal_guardrail_refusal")
+        self.assertFalse(m_vref["policy_blocked"])
+
+        # 9. Empty reply & timeout also emit CODEX_RUN_META
+        p_empty = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "empty"],
+            env=self.base_env(FAKE_CODEX_MODE="empty_reply", HARNESS_SAFETY_STATE_DIR=iso_unk),
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(p_empty.returncode, 1)
+        self.assertEqual(self._extract_meta(p_empty.stderr)["exit_reason"], "empty_response")
+
+    def test_emit_codex_meta_preserves_valid_json_with_key_fields_and_quoted_secrets(self):
+        cases = [
+            {"status": "failed", "exit_code": 1, "raw_error": {"key": 123}},
+            {
+                "status": "failed",
+                "exit_code": 1,
+                "raw_error": {
+                    "error": {
+                        "message": 'Missing key="foo" in config with token="bar"',
+                        "key": ["a", "b"],
+                    }
+                },
+            },
+        ]
+        for meta_obj in cases:
+            buf = io.StringIO()
+            codex_run._emit_codex_meta(buf, meta_obj, secrets=("secretEnvVal123",))
+            parsed = self._extract_meta(buf.getvalue())
+            self.assertIsNotNone(parsed, f"CODEX_RUN_META was invalid JSON: {buf.getvalue()!r}")
+        buf2 = io.StringIO()
+        codex_run._emit_codex_meta(buf2, cases[1], secrets=())
+        parsed2 = self._extract_meta(buf2.getvalue())
+        self.assertEqual(parsed2["raw_error"]["error"]["key"], ["a", "b"])
+        self.assertNotIn("foo", parsed2["raw_error"]["error"]["message"])
+        self.assertNotIn("bar", parsed2["raw_error"]["error"]["message"])
+
+    def test_non_retryable_runtime_error_avoids_bare_digit_false_positives(self):
+        self.assertFalse(codex_run._is_non_retryable_runtime_error({}, "connection reset after 400ms on port 40301"))
+        self.assertTrue(codex_run._is_non_retryable_runtime_error({}, "HTTP 401 Unauthorized"))
+        self.assertTrue(codex_run._is_non_retryable_runtime_error({}, "upstream returned status_code=403"))
+        self.assertTrue(codex_run._is_non_retryable_runtime_error({}, "400 Bad Request"))
+
+    def test_cross_tool_shared_openai_main_breaker_short_circuits_codex_run(self):
+        shared_dir = str(self.root / "shared_safety")
+        codex_run.policy_guard.record_policy_event(
+            channel="openai-main",
+            tool="ai-call",
+            policy_code="cyber_policy",
+            error_summary="tripped by ai-call openai backend",
+            env={"HARNESS_SAFETY_STATE_DIR": shared_dir, "HARNESS_SAFETY_NO_NOTIFY": "1"},
+            notify=False,
+        )
+        logs_before = len(self.read_logs())
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "blocked"],
+            env=self.base_env(HARNESS_SAFETY_STATE_DIR=shared_dir),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 86, proc.stderr)
+        self.assertEqual(len(self.read_logs()), logs_before)
+        meta = self._extract_meta(proc.stderr)
+        self.assertEqual(meta["exit_reason"], "circuit_open")
+        self.assertEqual(meta["policy_code"], "circuit_open")
+        self.assertEqual(meta["channel"], "openai-main")
+
+    def test_astra_r1_regressions_steer_policy_profile_validation_sigterm_and_raw_error_bounds(self):
+        # 1. P1-3: Policy error on pending turn/steer RPC must NOT requeue/replay; must exit 86 and taint .sid
+        tid_file = self.root / "steer_pol.sid"
+        iso_sd = str(self.root / "safety_steer_pol")
+        env_sp = self.base_env(FAKE_CODEX_MODE="steer_policy_error", HARNESS_SAFETY_STATE_DIR=iso_sd)
+        bg = subprocess.Popen(
+            [
+                sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low",
+                "-C", str(self.workspace), "--session-id-file", str(tid_file), "start turn",
+            ],
+            env=env_sp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not codex_run.active_meta_path(ROOT_TID, env_sp).is_file():
+                if bg.poll() is not None:
+                    break
+                time.sleep(0.03)
+            self.assertIsNone(bg.poll())
+            st_proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--steer", str(tid_file), "follow up steer"],
+                env=env_sp, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(st_proc.returncode, 1)
+            out_bg, err_bg = bg.communicate(timeout=10.0)
+            self.assertEqual(bg.returncode, 86, err_bg)
+            m_bg = self._extract_meta(err_bg)
+            self.assertTrue(m_bg["policy_blocked"])
+            self.assertEqual(m_bg["policy_code"], "cyber_policy")
+            self.assertEqual(m_bg["auto_continues"], 0)
+            self.assertTrue(codex_run.load_thread_meta(ROOT_TID, env_sp).get("tainted_by_policy"))
+        finally:
+            if bg.poll() is None:
+                bg.kill()
+                bg.wait(timeout=5.0)
+
+        # 2. P1-10: Invalid --profile with consecutive dots must exit 1 with CODEX_RUN_META (no uncaught ValueError)
+        p_bad_prof = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--profile", "a..b", "-C", str(self.workspace), "hi"],
+            env=self.base_env(HARNESS_SAFETY_STATE_DIR=str(self.root / "safety_bad_prof")),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_bad_prof.returncode, 1)
+        self.assertNotIn("Traceback", p_bad_prof.stderr)
+        m_bad_prof = self._extract_meta(p_bad_prof.stderr)
+        self.assertIsNotNone(m_bad_prof)
+        self.assertEqual(m_bad_prof["exit_reason"], "runtime_error")
+
+        # 3. P1-10 + P2-5: SIGTERM mid-turn preserves known thread_id, error_frames, and escapes U+2028/U+2029/U+0085
+        # Uses deterministic ServerRequest barrier (id=998) instead of fixed sleep to confirm error_frame consumption.
+        ready_file = self.root / "error_frame_consumed.flag"
+        env_sig = self.base_env(
+            FAKE_CODEX_MODE="hold_with_error_frame",
+            FAKE_ERROR_CONSUMED_FILE=str(ready_file),
+            HARNESS_SAFETY_STATE_DIR=str(self.root / "safety_sig"),
+        )
+        bg_sig = subprocess.Popen(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "hold"],
+            env=env_sig, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not ready_file.is_file():
+                if bg_sig.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(ready_file.is_file(), "runner did not consume error frame before SIGTERM")
+            bg_sig.send_signal(signal.SIGTERM)
+            _, err_sig = bg_sig.communicate(timeout=10.0)
+            self.assertEqual(bg_sig.returncode, 143, err_sig)
+            meta_lines = [ln for ln in err_sig.splitlines() if ln.startswith("CODEX_RUN_META=")]
+            self.assertEqual(len(meta_lines), 1)
+            m_sig = json.loads(meta_lines[0][len("CODEX_RUN_META="):])
+            self.assertEqual(m_sig["thread_id"], ROOT_TID)
+            self.assertEqual(m_sig["raw_error"]["error"]["code"], "transient_net")
+            self.assertIn("\u2028", m_sig["raw_error"]["error"]["message"])
+        finally:
+            if bg_sig.poll() is None:
+                bg_sig.kill()
+                bg_sig.wait(timeout=5.0)
+
+        # 4. P1-2: Emitted raw_error stays strictly <= 2048 bytes with no secondary expansion on repeated assignments
+        rep_payload = {"source": "error", "message": " ".join(f"api_key=v{i}" for i in range(180))}
+        san_r, trunc_r = codex_run.policy_guard.sanitize_raw_error(rep_payload)
+        buf = io.StringIO()
+        codex_run._emit_codex_meta(
+            buf,
+            {"status": "failed", "exit_code": 1, "raw_error": san_r, "raw_error_truncated": trunc_r},
+            raw_error_sanitized=True,
+        )
+        parsed_r = self._extract_meta(buf.getvalue())
+        raw_bytes = len(codex_run.policy_guard.dumps_single_line_json(parsed_r["raw_error"]).encode("utf-8"))
+        self.assertLessEqual(raw_bytes, 2048)
+
+        # 5. P1-6: _taint_thread_meta write failure prints explicit warning to stderr
+        warn_buf = io.StringIO()
+        with mock.patch.object(codex_run, "save_thread_meta", side_effect=OSError("disk full")):
+            ok = codex_run._taint_thread_meta(ROOT_TID, "cyber_policy", stderr=warn_buf)
+        self.assertFalse(ok)
+        self.assertIn("WARNING: failed to persist policy taint", warn_buf.getvalue())
+
+        # 6. P1-1 (R2): Unified sanitize & structured RPC error omit prompt and redact refreshToken/mixed quotes
+        p_leak = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "-m", "gamma", "-e", "low", "-C", str(self.workspace), "check leak"],
+            env=self.base_env(
+                FAKE_CODEX_MODE="structured_rpc_error_leak",
+                HARNESS_SAFETY_STATE_DIR=str(self.root / "safety_leak"),
+            ),
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(p_leak.returncode, 1)
+        for leaked in ("secret_codex_prompt_body", "offline_codex_ref_77", "mix'pw_88"):
+            self.assertNotIn(leaked, p_leak.stderr)
+        self.assertIn("[REDACTED]", p_leak.stderr)
+
+        # 7. P1-6 (R2): stdout BrokenPipeError / OSError emits EXACTLY ONE failure CODEX_RUN_META (never two conflicting METAs)
+        out_bp = self.root / "codex_delivered.out"
+        err_bp = io.StringIO()
+
+        class _BrokenStdout:
+            def write(self, _s):
+                raise BrokenPipeError(32, "Broken pipe")
+
+            def flush(self):
+                pass
+
+        env_bp = self.base_env(
+            FAKE_REPLY_TEXT="CODEX_DELIVERED_OK",
+            HARNESS_SAFETY_STATE_DIR=str(self.root / "safety_bp"),
+        )
+        with mock.patch.dict(os.environ, env_bp, clear=True), mock.patch.object(sys, "stdout", _BrokenStdout()), mock.patch.object(sys, "stderr", err_bp):
+            rc_bp = codex_run.main(["-m", "gamma", "-e", "low", "-C", str(self.workspace), "-o", str(out_bp), "deliver"])
+        self.assertEqual(rc_bp, 1, err_bp.getvalue())
+        self.assertEqual(out_bp.read_text(encoding="utf-8"), "CODEX_DELIVERED_OK\n")
+        bp_meta_lines = [ln for ln in err_bp.getvalue().splitlines() if ln.startswith("CODEX_RUN_META=")]
+        self.assertEqual(len(bp_meta_lines), 1, err_bp.getvalue())
+        m_bp = json.loads(bp_meta_lines[0][len("CODEX_RUN_META="):])
+        self.assertEqual(m_bp["status"], "failed")
+        self.assertEqual(m_bp["exit_code"], 1)
+        self.assertEqual(m_bp["exit_reason"], "stdout_write_error")
+        self.assertEqual(m_bp["thread_id"], ROOT_TID)
+        self.assertIs(m_bp.get("output_written"), True)
+
+        # 8. P1-4 + P1-5 (R3): Plain '#' / '&' redaction & persistent buffered stdout OSError(28) real subprocess exits 1 (not 120)
+        s_plain = codex_run.sanitize("token=abc#123&xyz password=pre#ONLY_SENTINEL https://e.test/?api_key=val1&keep=ok")
+        for leaked in ("123", "xyz", "ONLY_SENTINEL", "val1"):
+            self.assertNotIn(leaked, s_plain)
+        self.assertIn("&keep=ok", s_plain)
+
+        out_enospc = self.root / "codex_enospc.out"
+        enospc_driver = (
+            "import errno, io, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import codex_run\n"
+            "class _FailRaw(io.RawIOBase):\n"
+            "    def writable(self): return True\n"
+            "    def write(self, b): raise OSError(errno.ENOSPC, 'No space left on device')\n"
+            "sys.stdout = io.TextIOWrapper(io.BufferedWriter(_FailRaw(), buffer_size=8192), encoding='utf-8')\n"
+            "sys.exit(codex_run.main(['-m', 'gamma', '-e', 'low', '-C', sys.argv[2], '-o', sys.argv[3], 'deliver enospc']))\n"
+        )
+        p_enospc = subprocess.run(
+            [sys.executable, "-c", enospc_driver, str(SCRIPT_PATH.parent), str(self.workspace), str(out_enospc)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=self.base_env(
+                FAKE_REPLY_TEXT="CODEX_ENOSPC_OK",
+                HARNESS_SAFETY_STATE_DIR=str(self.root / "safety_enospc"),
+            ),
+            timeout=15,
+        )
+        self.assertEqual(p_enospc.returncode, 1, p_enospc.stderr)
+        self.assertNotEqual(p_enospc.returncode, 120)
+        self.assertEqual(out_enospc.read_text(encoding="utf-8"), "CODEX_ENOSPC_OK\n")
+        enospc_metas = [ln for ln in p_enospc.stderr.splitlines() if ln.startswith("CODEX_RUN_META=")]
+        self.assertEqual(len(enospc_metas), 1, p_enospc.stderr)
+        m_en = json.loads(enospc_metas[0][len("CODEX_RUN_META="):])
+        self.assertEqual(m_en["status"], "failed")
+        self.assertEqual(m_en["exit_code"], 1)
+        self.assertEqual(m_en["exit_reason"], "stdout_write_error")
+        self.assertEqual(m_en["thread_id"], ROOT_TID)
+        self.assertIs(m_en.get("output_written"), True)
+
     def test_python38_ast_and_stdlib_compatibility(self):
-        source = SCRIPT_PATH.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(SCRIPT_PATH), feature_version=(3, 8))
-        forbidden_attrs = {"removeprefix", "removesuffix", "is_relative_to"}
-        found_forbidden = []
-        top_level_tomllib = False
-        for node in tree.body:
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "tomllib":
-                        top_level_tomllib = True
-            elif isinstance(node, ast.ImportFrom) and node.module == "tomllib":
-                top_level_tomllib = True
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute):
-                if node.attr in forbidden_attrs:
-                    found_forbidden.append((node.lineno, node.attr))
-                elif node.attr == "readlink":
-                    # os.readlink is 3.8+; Path.readlink is 3.9+
-                    if not (isinstance(node.value, ast.Name) and node.value.id == "os"):
+        for py_path in (SCRIPT_PATH, SCRIPT_PATH.parent / "_vendor" / "policy_guard.py"):
+            source = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(source, filename=str(py_path), feature_version=(3, 8))
+            forbidden_attrs = {"removeprefix", "removesuffix", "is_relative_to"}
+            found_forbidden = []
+            top_level_tomllib = False
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "tomllib":
+                            top_level_tomllib = True
+                elif isinstance(node, ast.ImportFrom) and node.module == "tomllib":
+                    top_level_tomllib = True
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute):
+                    if node.attr in forbidden_attrs:
                         found_forbidden.append((node.lineno, node.attr))
-        self.assertFalse(top_level_tomllib, "tomllib must only be imported lazily with Python 3.8 fallback")
-        self.assertEqual(found_forbidden, [], "Found Python 3.9+ attribute calls: %r" % (found_forbidden,))
+                    elif node.attr == "readlink":
+                        # os.readlink is 3.8+; Path.readlink is 3.9+
+                        if not (isinstance(node.value, ast.Name) and node.value.id == "os"):
+                            found_forbidden.append((node.lineno, node.attr))
+            self.assertFalse(top_level_tomllib, "%s: tomllib must only be imported lazily with Python 3.8 fallback" % py_path)
+            self.assertEqual(found_forbidden, [], "%s: Found Python 3.9+ attribute calls: %r" % (py_path, found_forbidden))
 
 
 if __name__ == "__main__":

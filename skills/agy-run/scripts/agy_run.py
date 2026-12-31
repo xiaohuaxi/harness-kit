@@ -31,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agy_core as core  # noqa: E402
+from _vendor import policy_guard  # noqa: E402
 
 SESSION_ID_PREFIX = "AGY_SESSION_ID="
 META_PREFIX = "AGY_RUN_META="
@@ -896,6 +897,31 @@ def load_session_meta(root, resume_id, require_exists=True):
     return saved
 
 
+def _check_session_taint(saved_meta, resume_id, opts):
+    if saved_meta and saved_meta.get("tainted_by_policy"):
+        taint_code = saved_meta.get("taint_policy_code") or "tainted_session"
+        taint_model = opts.model or saved_meta.get("model")
+        ch = policy_guard.derive_channel("agy-run", model=taint_model)
+        raise RunError(
+            f"Refused to resume policy-tainted session {resume_id} ({taint_code}).",
+            kind="tainted_session",
+            meta_info={
+                "policy_code": "tainted_session",
+                "exit_reason": "tainted_session",
+                "channel": ch,
+                "provider_error_code": taint_code,
+                "session_id": resume_id,
+                "model": taint_model,
+                "effort": opts.effort or saved_meta.get("effort"),
+                "raw_error": {
+                    "source": "tainted_session",
+                    "session_id": resume_id,
+                    "taint_policy_code": taint_code,
+                },
+            },
+        )
+
+
 def resolve_turn_config(opts, root, resume_id, environment=None, startup_cwd=None):
     add_dirs = [
         resolve_dir(d, "--add-dir", environment=environment, startup_cwd=startup_cwd)
@@ -919,6 +945,7 @@ def resolve_turn_config(opts, root, resume_id, environment=None, startup_cwd=Non
         }
 
     saved = load_session_meta(root, resume_id, require_exists=True)
+    _check_session_taint(saved, resume_id, opts)
     saved_cwd = core.utf8_text_to_fs(saved["cwd"])
     if opts.cwd is not None:
         given_cwd = resolve_dir(opts.cwd, "--cwd", environment=environment, startup_cwd=startup_cwd)
@@ -1055,6 +1082,152 @@ def _check_memory_output_paths(sid_file, out_file, protected_mem_dirs):
             )
 
 
+def _taint_agy_session(root, session_id, policy_code, fallback_state=None, stderr=None, secrets=()):
+    if not session_id:
+        return False
+    try:
+        conv_path = Path(root) / "conversations" / f"{session_id}.json"
+        existing = load_session_meta(root, session_id, require_exists=False) or {}
+        merged = dict(existing or fallback_state or {})
+        merged["tainted_by_policy"] = True
+        merged["taint_policy_code"] = policy_code
+        merged["tainted_at"] = time.time()
+        core.atomic_write(conv_path, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
+        return True
+    except Exception as exc:
+        if stderr is not None:
+            try:
+                core.write_stderr_utf8(
+                    stderr,
+                    core.sanitize(
+                        f"agy-run: warning: failed to persist policy taint for session {session_id} ({exc}); "
+                        "--resume will NOT be automatically blocked.\n",
+                        secrets,
+                    ),
+                )
+            except Exception:
+                pass
+        return False
+
+
+def _attach_raw_error(meta, raw_payload, secrets, env):
+    if raw_payload is None:
+        return
+    san_raw, raw_trunc = policy_guard.sanitize_raw_error(raw_payload, extra_secrets=secrets, env=env)
+    if san_raw is not None:
+        meta["raw_error"] = san_raw
+        if raw_trunc:
+            meta["raw_error_truncated"] = True
+
+
+def _apply_cancel_policy_evidence(
+    target,
+    *,
+    root,
+    session_id,
+    model,
+    effort,
+    channel,
+    sandbox,
+    rules,
+    cwd,
+    add_dirs,
+    transcript_errors,
+    filter_anchor,
+    summary_prefix,
+    attach_sanitized,
+    env,
+    stderr,
+    secrets,
+):
+    raw_cancel = {}
+    if transcript_errors:
+        raw_cancel["transcript_errors"] = list(transcript_errors)
+    if filter_anchor is not None:
+        raw_cancel["filter_anchor"] = filter_anchor
+    if raw_cancel:
+        if attach_sanitized:
+            _attach_raw_error(target, raw_cancel, secrets, env)
+        else:
+            target["raw_error"] = raw_cancel
+    tr_code = None
+    if transcript_errors:
+        tr_cancel = policy_guard.classify_agy_transcript_errors(
+            transcript_errors, recovered_cleanly=False
+        )
+        if tr_cancel["action"] == "block":
+            tr_code = tr_cancel["policy_code"]
+    anchor_code = filter_anchor["policy_code"] if filter_anchor is not None else None
+    c_pcode = policy_guard.pick_higher_severity_policy_code(tr_code, anchor_code)
+    if c_pcode is not None:
+        prov_code = (
+            policy_guard.extract_provider_error_code(
+                transcript_errors, fallback=c_pcode, env=env
+            )
+            if (tr_code == c_pcode and transcript_errors)
+            else c_pcode
+        )
+        target["policy_code"] = c_pcode
+        target["provider_error_code"] = prov_code
+        _taint_agy_session(
+            root,
+            session_id,
+            c_pcode,
+            fallback_state={
+                "sandbox": sandbox,
+                "rules": rules,
+                "cwd": core.fs_to_utf8_text(cwd),
+                "add_dirs": [core.fs_to_utf8_text(d) for d in add_dirs],
+                "model": model,
+                "effort": effort,
+            },
+            stderr=stderr,
+            secrets=secrets,
+        )
+        policy_guard.record_policy_event(
+            channel=channel,
+            tool="agy-run",
+            policy_code=c_pcode,
+            provider_error_code=prov_code,
+            error_summary=f"{summary_prefix} ({c_pcode})",
+            raw_error=raw_cancel,
+            session_id=session_id,
+            env=env,
+            stderr=stderr,
+        )
+
+
+def _sanitize_meta_preserve_raw_error(meta, secrets):
+    if not isinstance(meta, dict):
+        return core.sanitize_json_value(meta, secrets)
+    out = {}
+    for k, v in meta.items():
+        if k == "raw_error":
+            out[k] = v
+        else:
+            out[k] = core.sanitize_json_value(v, secrets)
+    return out
+
+
+def _emit_agy_meta(stderr, meta, secrets=()):
+    try:
+        safe_meta = _sanitize_meta_preserve_raw_error(meta, secrets)
+        core.write_stderr_utf8(stderr, META_PREFIX + policy_guard.dumps_single_line_json(safe_meta) + "\n")
+    except Exception:
+        pass
+
+
+def _turn_changed_files(tool_calls, sandbox):
+    write_names = set(EDIT_TOOLS) | {"write_file", "edit_file", "notebook_edit"}
+    for call in tool_calls or ():
+        name = call.get("name") or ""
+        if name in write_names:
+            return True
+        if name == "run_command" and sandbox != "read-only":
+            return True
+    return False
+
+
 def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
     validate_not_nested(environment)
     validate_opts(opts)
@@ -1088,6 +1261,7 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
     req_sandbox = requested_sandbox_from_opts(opts)
     if resume_id:
         pre_meta = load_session_meta(root, resume_id, require_exists=False)
+        _check_session_taint(pre_meta, resume_id, opts)
         pre_sandbox = req_sandbox or ((pre_meta.get("sandbox") or "read-only") if pre_meta else "read-only")
         pre_roots = []
         if opts.cwd is not None:
@@ -1121,6 +1295,26 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
         rules = cfg["rules"]
         add_dirs = cfg["add_dirs"]
 
+        pre_channel = policy_guard.derive_channel("agy-run", model=cfg["model"])
+        pre_breaker = policy_guard.check_breaker(pre_channel, env=env, stderr=stderr)
+        if pre_breaker is not None:
+            b_info = policy_guard.describe_open_breaker(pre_channel, pre_breaker)
+            raise RunError(
+                b_info["summary"],
+                kind="circuit_open",
+                meta_info={
+                    "policy_code": "circuit_open",
+                    "exit_reason": "circuit_open",
+                    "channel": pre_channel,
+                    "breaker": pre_breaker,
+                    "provider_error_code": b_info["cause"],
+                    "session_id": resume_id,
+                    "model": cfg["model"],
+                    "effort": cfg["effort"],
+                    "raw_error": b_info["raw_error"],
+                },
+            )
+
         precheck_output_and_state_paths(
             root,
             sandbox,
@@ -1142,10 +1336,13 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                 + ", ".join(core.fs_to_utf8_text(s) for s in shadows)
             )
 
-        ensure_state_root(root)
-        spec = MODES[sandbox]
-        run_dir = Path(root) / "runs" / str(uuid.uuid4())
-        run_dir.mkdir(parents=True, mode=0o700)
+        try:
+            ensure_state_root(root)
+            spec = MODES[sandbox]
+            run_dir = Path(root) / "runs" / str(uuid.uuid4())
+            run_dir.mkdir(parents=True, mode=0o700)
+        except OSError as exc:
+            raise RunError(f"failed to initialize agy-run directory: {exc}") from exc
         try:
             mem_dirs, note, protected = ([], "", None)
             if rules:
@@ -1158,7 +1355,10 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
             before_mem = {d: memory_digest(d) for d in watched}
             ws_before = workspace_snapshot(workspace) if sandbox == "read-only" else None
 
-            stub_dir = install_agent_stubs(run_dir)
+            try:
+                stub_dir = install_agent_stubs(run_dir)
+            except OSError as exc:
+                raise RunError(f"failed to prepare agy-run agent stubs: {exc}") from exc
             if "PATH" in env and env["PATH"] is not None:
                 stub_path = stub_dir + os.pathsep + env["PATH"]
             else:
@@ -1269,8 +1469,49 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                     changed = changes_after_failure()
                 if changed:
                     exc.args = (str(exc) + "; also changed " + "; ".join(changed),)
+                minfo = dict(exc.meta_info or {})
+                obs_pcode = minfo.get("policy_code")
+                is_local_short_circuit = (
+                    bool(minfo.get("local_short_circuit"))
+                    or exc.kind in ("circuit_open", "tainted_session")
+                    or obs_pcode in ("circuit_open", "tainted_session", "session_tainted")
+                )
+                if not is_local_short_circuit and (exc.kind == "policy_blocked" or obs_pcode):
+                    sid = minfo.get("session_id") or resume_id
+                    eff_m = minfo.get("model") or cfg["model"]
+                    pcode = obs_pcode or "policy_other"
+                    ch = minfo.get("channel") or policy_guard.derive_channel("agy-run", model=eff_m)
+                    minfo["channel"] = ch
+                    minfo["policy_code"] = pcode
+                    _taint_agy_session(
+                        root,
+                        sid,
+                        pcode,
+                        fallback_state={
+                            "sandbox": sandbox,
+                            "rules": rules,
+                            "cwd": core.fs_to_utf8_text(cwd),
+                            "add_dirs": [core.fs_to_utf8_text(d) for d in add_dirs],
+                            "model": eff_m,
+                            "effort": minfo.get("effort") or cfg["effort"],
+                        },
+                        stderr=stderr,
+                        secrets=secrets,
+                    )
+                    policy_guard.record_policy_event(
+                        channel=ch,
+                        tool="agy-run",
+                        policy_code=pcode,
+                        provider_error_code=minfo.get("provider_error_code") or pcode,
+                        error_summary=str(exc),
+                        raw_error=minfo.get("raw_error"),
+                        session_id=sid,
+                        env=env,
+                        stderr=stderr,
+                    )
+                    exc.meta_info = minfo
                 raise
-            except BaseException:
+            except BaseException as exc:
                 with core.signals_ignored():
                     changed = (
                         changes_after_failure()
@@ -1287,6 +1528,37 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                             secrets,
                         ),
                     )
+                if isinstance(exc, core.Cancelled):
+                    cinfo = dict(exc.meta_info or {})
+                    c_sid = cinfo.get("session_id") or resume_id
+                    c_model = cinfo.get("model") or cfg["model"]
+                    c_effort = cinfo.get("effort") or cfg["effort"]
+                    c_ch = policy_guard.derive_channel("agy-run", model=c_model)
+                    cinfo["session_id"] = c_sid
+                    cinfo["model"] = c_model
+                    cinfo["effort"] = c_effort
+                    cinfo["channel"] = c_ch
+                    with core.signals_ignored():
+                        _apply_cancel_policy_evidence(
+                            cinfo,
+                            root=root,
+                            session_id=c_sid,
+                            model=c_model,
+                            effort=c_effort,
+                            channel=c_ch,
+                            sandbox=sandbox,
+                            rules=rules,
+                            cwd=cwd,
+                            add_dirs=add_dirs,
+                            transcript_errors=cinfo.get("transcript_errors") or [],
+                            filter_anchor=cinfo.get("filter_anchor"),
+                            summary_prefix="policy error observed before signal cancel",
+                            attach_sanitized=False,
+                            env=env,
+                            stderr=stderr,
+                            secrets=secrets,
+                        )
+                    exc.meta_info = cinfo
                 raise
 
             session_id = result["session_id"]
@@ -1345,8 +1617,15 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                                 secrets,
                             ),
                         )
+                cancel_rc = 143 if cleanup_complete else 1
+                ch = policy_guard.derive_channel("agy-run", model=result["model"])
                 meta = {
                     "status": "cancelled",
+                    "exit_code": cancel_rc,
+                    "policy_blocked": False,
+                    "exit_reason": meta_reason,
+                    "retryable": False,
+                    "channel": ch,
                     "reason": meta_reason,
                     "cleanup_complete": cleanup_complete,
                     "readonly_check": readonly_check,
@@ -1365,53 +1644,175 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                     meta["cancel_reason"] = orig_reason
                     if result.get("cleanup_error"):
                         meta["cleanup_error"] = result["cleanup_error"]
-                return None, core.sanitize_json_value(meta, secrets)
+                cancel_tr_errs = result.get("transcript_errors") or []
+                cancel_anchor = result.get("filter_anchor")
+                if cancel_tr_errs or cancel_anchor is not None:
+                    _apply_cancel_policy_evidence(
+                        meta,
+                        root=root,
+                        session_id=session_id,
+                        model=result["model"],
+                        effort=result["effort"],
+                        channel=ch,
+                        sandbox=sandbox,
+                        rules=rules,
+                        cwd=cwd,
+                        add_dirs=add_dirs,
+                        transcript_errors=cancel_tr_errs,
+                        filter_anchor=cancel_anchor,
+                        summary_prefix="policy error observed before cancel",
+                        attach_sanitized=True,
+                        env=env,
+                        stderr=stderr,
+                        secrets=secrets,
+                    )
+                return None, _sanitize_meta_preserve_raw_error(meta, secrets)
 
             with core.signals_ignored():
-                unsandboxed = (
-                    unsandboxed_commands(
-                        session_id,
-                        result["tool_calls"],
-                        calls_before,
-                        environment=env,
-                    )
-                    if sandboxed
-                    else None
-                )
-                changed = changes()
-                if changed:
-                    raise RunError(
-                        "the agent changed "
-                        + "; ".join(changed)
-                        + (
-                            "; commands it ran outside the sandbox: " + "; ".join(unsandboxed)
-                            if unsandboxed
-                            else ""
+                try:
+                    unsandboxed = (
+                        unsandboxed_commands(
+                            session_id,
+                            result["tool_calls"],
+                            calls_before,
+                            environment=env,
                         )
+                        if sandboxed
+                        else None
                     )
-                if unsandboxed:
-                    raise RunError(
-                        "commands ran outside agy's sandbox (BypassSandbox): "
-                        + "; ".join(unsandboxed)
-                        + ". Tasks requiring unsandboxed host access must explicitly pass --yolo"
-                    )
-                if protected:
-                    check_memory_untouched(result["tool_calls"], watched or [protected])
-                clis = agent_cli_calls(result["tool_calls"])
-                if clis:
-                    raise RunError(
-                        "agy tried to start Claude Code or Codex, which it must not do as a callee: "
-                        + "; ".join(clis)
-                    )
-                if sandbox == "workspace-write":
-                    outside = writes_outside(
-                        result["tool_calls"], cwd, workspace_roots([cwd, *add_dirs])
-                    )
-                    if outside:
+                    changed = changes()
+                    if changed:
                         raise RunError(
-                            "the agent wrote files outside the workspace in --write mode: "
-                            + "; ".join(outside)
+                            "the agent changed "
+                            + "; ".join(changed)
+                            + (
+                                "; commands it ran outside the sandbox: " + "; ".join(unsandboxed)
+                                if unsandboxed
+                                else ""
+                            )
                         )
+                    if unsandboxed:
+                        raise RunError(
+                            "commands ran outside agy's sandbox (BypassSandbox): "
+                            + "; ".join(unsandboxed)
+                            + ". Tasks requiring unsandboxed host access must explicitly pass --yolo"
+                        )
+                    if protected:
+                        check_memory_untouched(result["tool_calls"], watched or [protected])
+                    clis = agent_cli_calls(result["tool_calls"])
+                    if clis:
+                        raise RunError(
+                            "agy tried to start Claude Code or Codex, which it must not do as a callee: "
+                            + "; ".join(clis)
+                        )
+                    if sandbox == "workspace-write":
+                        outside = writes_outside(
+                            result["tool_calls"], cwd, workspace_roots([cwd, *add_dirs])
+                        )
+                        if outside:
+                            raise RunError(
+                                "the agent wrote files outside the workspace in --write mode: "
+                                + "; ".join(outside)
+                            )
+                except RunError as exc:
+                    post_tr_errs = result.get("transcript_errors") or []
+                    if post_tr_errs and exc.meta_info is None:
+                        post_meta = {
+                            "session_id": session_id,
+                            "model": result["model"],
+                            "effort": result["effort"],
+                            "raw_error": {
+                                "source": "sandbox_check",
+                                "message": str(exc),
+                                "transcript_errors": post_tr_errs,
+                            },
+                        }
+                        post_tr_cls = policy_guard.classify_agy_transcript_errors(
+                            post_tr_errs, recovered_cleanly=False
+                        )
+                        if post_tr_cls["action"] == "block":
+                            p_code = post_tr_cls["policy_code"]
+                            post_ch = policy_guard.derive_channel("agy-run", model=result["model"])
+                            post_meta["policy_code"] = p_code
+                            post_meta["channel"] = post_ch
+                            _taint_agy_session(
+                                root,
+                                session_id,
+                                p_code,
+                                fallback_state={
+                                    "sandbox": sandbox,
+                                    "rules": rules,
+                                    "cwd": core.fs_to_utf8_text(cwd),
+                                    "add_dirs": [core.fs_to_utf8_text(d) for d in add_dirs],
+                                    "model": result["model"],
+                                    "effort": result["effort"],
+                                },
+                                stderr=stderr,
+                                secrets=secrets,
+                            )
+                            policy_guard.record_policy_event(
+                                channel=post_ch,
+                                tool="agy-run",
+                                policy_code=p_code,
+                                provider_error_code=policy_guard.extract_provider_error_code(
+                                    post_tr_errs, fallback=p_code, env=env
+                                ),
+                                error_summary=str(exc),
+                                raw_error=post_meta["raw_error"],
+                                session_id=session_id,
+                                env=env,
+                                stderr=stderr,
+                            )
+                        exc.meta_info = post_meta
+                    raise
+
+            ch = policy_guard.derive_channel("agy-run", model=result["model"])
+            tr_errors = result.get("transcript_errors") or []
+            tr_policy = result.get("transcript_policy") or {}
+            policy_warning = None
+            internal_filter_retries = None
+            taint_after_recovery = False
+            taint_code = None
+
+            if tr_policy.get("action") == "recovered_single":
+                policy_warning = "recovered_internal_safety_filter"
+                internal_filter_retries = 1
+                b_res = policy_guard.record_policy_event(
+                    channel=ch,
+                    tool="agy-run",
+                    policy_code=tr_policy["policy_code"],
+                    provider_error_code=policy_guard.extract_provider_error_code(
+                        tr_errors, fallback=tr_policy["policy_code"], env=env
+                    ),
+                    error_summary="recovered internal safety filter (1x)",
+                    raw_error={"transcript_errors": tr_errors},
+                    session_id=session_id,
+                    soft_recovered=True,
+                    env=env,
+                    stderr=stderr,
+                )
+                if b_res.get("state") == "open":
+                    taint_after_recovery = True
+                    taint_code = tr_policy["policy_code"]
+            elif tr_policy.get("action") == "recovered_multi":
+                policy_warning = "recovered_internal_safety_filter"
+                internal_filter_retries = int(tr_policy.get("internal_filter_retries") or 2)
+                taint_after_recovery = True
+                taint_code = tr_policy["policy_code"]
+                policy_guard.record_policy_event(
+                    channel=ch,
+                    tool="agy-run",
+                    policy_code=tr_policy["policy_code"],
+                    provider_error_code=policy_guard.extract_provider_error_code(
+                        tr_errors, fallback=tr_policy["policy_code"], env=env
+                    ),
+                    error_summary=f"multiple internal safety filter retries ({internal_filter_retries}x)",
+                    raw_error={"transcript_errors": tr_errors},
+                    session_id=session_id,
+                    escalate_immediately=True,
+                    env=env,
+                    stderr=stderr,
+                )
 
             state = {
                 "sandbox": sandbox,
@@ -1422,6 +1823,10 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
                 "effort": result["effort"],
                 "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             }
+            if taint_after_recovery:
+                state["tainted_by_policy"] = True
+                state["taint_policy_code"] = taint_code
+                state["tainted_at"] = time.time()
             try:
                 core.atomic_write(
                     Path(root) / "conversations" / f"{session_id}.json",
@@ -1440,7 +1845,29 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
         finally:
             shutil.rmtree(run_dir, ignore_errors=True)
 
+        if policy_warning is None:
+            verbal_warn = policy_guard.detect_verbal_guardrail_refusal(
+                resp_text,
+                files_changed=_turn_changed_files(result["tool_calls"], sandbox),
+            )
+            if verbal_warn:
+                policy_warning = verbal_warn
+                policy_guard.record_soft_notice(
+                    channel=ch,
+                    tool="agy-run",
+                    warning_code=verbal_warn,
+                    session_id=session_id,
+                    summary=resp_text[:160],
+                    env=env,
+                )
+
         meta = {
+            "status": "completed",
+            "exit_code": 0,
+            "policy_blocked": False,
+            "exit_reason": "ok",
+            "retryable": False,
+            "channel": ch,
             "session_id": session_id,
             "model": result["model"],
             "effort": result["effort"],
@@ -1454,7 +1881,20 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
         }
         if sandboxed:
             meta["sandbox_check"] = "unverified" if unsandboxed is None else "ok"
-        return resp_text, core.sanitize_json_value(meta, secrets)
+        if policy_warning:
+            meta["policy_warning"] = policy_warning
+        if internal_filter_retries is not None:
+            meta["internal_filter_retries"] = internal_filter_retries
+        if tr_errors:
+            _attach_raw_error(meta, {"transcript_errors": tr_errors}, secrets, env)
+        return resp_text, _sanitize_meta_preserve_raw_error(meta, secrets)
+    except core.Cancelled as exc:
+        if resume_id:
+            cinfo = dict(exc.meta_info or {})
+            if not cinfo.get("session_id"):
+                cinfo["session_id"] = resume_id
+                exc.meta_info = cinfo
+        raise
     finally:
         if held_lock_fd is not None:
             core.release_session_lock(held_lock_fd)
@@ -1462,7 +1902,14 @@ def run_turn(opts, task, root, stderr, environment=None, startup_cwd=None):
 
 # ---------------------------------------------------------------- CLI entry point
 
-EXIT_CODES = {"timeout": 124, "usage": 2, "not_running": 3}
+EXIT_CODES = {
+    "timeout": 124,
+    "usage": 2,
+    "not_running": 3,
+    "policy_blocked": policy_guard.EXIT_POLICY_BLOCKED,
+    "circuit_open": policy_guard.EXIT_POLICY_BLOCKED,
+    "tainted_session": policy_guard.EXIT_POLICY_BLOCKED,
+}
 
 
 def write_agent_files(directory):
@@ -1790,26 +2237,189 @@ def main(argv=None, stdin=None, stdout=None, stderr=None, environment=None):
             environment=env,
             startup_cwd=startup_cwd,
         )
+        if meta.get("status") == "cancelled":
+            _emit_agy_meta(stderr, meta, secrets)
+            return 143 if meta.get("cleanup_complete", True) else 1
+
+        stdout_err = None
+        try:
+            core.write_stdout_utf8(stdout, text if text.endswith("\n") else text + "\n")
+        except OSError as exc:
+            stdout_err = exc
+            if stdout is sys.stdout:
+                core.silence_broken_std_stream(stdout)
+        if stdout_err is not None:
+            output_written = bool(opts.output)
+            delivered_note = " (output file was already written)" if output_written else ""
+            err_msg = f"failed to write final output to stdout: {stdout_err}{delivered_note}"
+            try:
+                core.write_stderr_utf8(stderr, "agy-run: error: " + core.sanitize(err_msg, secrets) + "\n")
+            except OSError:
+                pass
+            fail_meta = dict(meta)
+            fail_meta["status"] = "failed"
+            fail_meta["exit_code"] = 1
+            fail_meta["policy_blocked"] = False
+            fail_meta["exit_reason"] = "stdout_write_error"
+            fail_meta["retryable"] = False
+            fail_meta["error_summary"] = policy_guard.sanitize_single_line(
+                err_msg, max_bytes=200, extra_secrets=secrets, env=env
+            )
+            if opts.output:
+                fail_meta["output_written"] = True
+            raw_out_err = {
+                "source": "stdout_write_error",
+                "message": str(stdout_err),
+                "output_written": output_written,
+            }
+            if "raw_error" in fail_meta:
+                raw_out_err["prior_raw_error"] = fail_meta.pop("raw_error")
+                fail_meta.pop("raw_error_truncated", None)
+            _attach_raw_error(fail_meta, raw_out_err, secrets, env)
+            _emit_agy_meta(stderr, fail_meta, secrets)
+            return 1
+
+        _emit_agy_meta(stderr, meta, secrets)
+        return 0
     except core.AgyError as exc:
+        rc = EXIT_CODES.get(exc.kind, 1)
         if exc.payload is not None:
             safe_payload = core.sanitize_json_value(exc.payload, secrets)
             core.write_stdout_utf8(stdout, json.dumps(safe_payload, ensure_ascii=False) + "\n")
+        minfo = dict(exc.meta_info or {})
+        is_exec_mode = (
+            opts.cancel is None
+            and opts.steer is None
+            and not opts.list_models
+            and not opts.install_agents
+            and opts.write_agent_files is None
+        )
+        if exc.kind == "circuit_open":
+            ch_open = minfo.get("channel") or policy_guard.derive_channel("agy-run", model=opts.model)
+            b_info = policy_guard.describe_open_breaker(ch_open, minfo.get("breaker") or {})
+            policy_guard.emit_alert_box(
+                stderr,
+                channel=ch_open,
+                tool="agy-run",
+                policy_code="circuit_open",
+                lock_label=b_info["lock_label"],
+                summary=str(exc),
+                session_id=minfo.get("session_id"),
+                env=env,
+            )
         core.write_stderr_utf8(stderr, "agy-run: error: " + core.sanitize(str(exc), secrets) + "\n")
-        return EXIT_CODES.get(exc.kind, 1)
+        if is_exec_mode and rc != 2:
+            policy_blocked = rc == policy_guard.EXIT_POLICY_BLOCKED
+            if policy_blocked:
+                status = "policy_blocked"
+                exit_reason = minfo.get("exit_reason") or exc.kind
+                retryable = False
+            elif rc == 124:
+                status = "timeout"
+                exit_reason = "timeout"
+                retryable = True
+            else:
+                status = "failed"
+                exit_reason = minfo.get("exit_reason") or (
+                    "empty_response" if exc.kind == "empty_response" else "runtime_error"
+                )
+                retryable = exc.kind not in ("denied", "tool", "usage")
+            ch = minfo.get("channel") or policy_guard.derive_channel(
+                "agy-run", model=minfo.get("model") or opts.model
+            )
+            fail_meta = {
+                "status": status,
+                "exit_code": rc,
+                "policy_blocked": policy_blocked,
+                "exit_reason": exit_reason,
+                "retryable": retryable,
+                "channel": ch,
+                "session_id": minfo.get("session_id"),
+                "model": minfo.get("model") or opts.model,
+                "effort": minfo.get("effort") or opts.effort,
+                "error_summary": policy_guard.sanitize_single_line(
+                    str(exc), max_bytes=200, extra_secrets=secrets, env=env
+                ),
+            }
+            if minfo.get("policy_code"):
+                fail_meta["policy_code"] = minfo["policy_code"]
+                fail_meta["retryable"] = False
+            if minfo.get("provider_error_code"):
+                fail_meta["provider_error_code"] = policy_guard.sanitize_single_line(
+                    minfo["provider_error_code"], max_bytes=128, extra_secrets=secrets, env=env
+                )
+            raw_err = minfo.get("raw_error")
+            if raw_err is None:
+                raw_err = {"source": exit_reason, "message": str(exc)}
+            _attach_raw_error(fail_meta, raw_err, secrets, env)
+            _emit_agy_meta(stderr, fail_meta, secrets)
+        return rc
+    except OSError as exc:
+        core.write_stderr_utf8(stderr, "agy-run: error: " + core.sanitize(str(exc), secrets) + "\n")
+        if (
+            opts.cancel is None
+            and opts.steer is None
+            and not opts.list_models
+            and not opts.install_agents
+            and opts.write_agent_files is None
+        ):
+            fail_meta = {
+                "status": "failed",
+                "exit_code": 1,
+                "policy_blocked": False,
+                "exit_reason": "runtime_error",
+                "retryable": False,
+                "channel": policy_guard.derive_channel("agy-run", model=opts.model),
+                "session_id": None,
+                "model": opts.model,
+                "effort": opts.effort,
+                "error_summary": policy_guard.sanitize_single_line(
+                    str(exc), max_bytes=200, extra_secrets=secrets, env=env
+                ),
+            }
+            _attach_raw_error(fail_meta, {"source": "runtime_error", "message": str(exc)}, secrets, env)
+            _emit_agy_meta(stderr, fail_meta, secrets)
+        return 1
     except core.Cancelled as exc:
-        core.write_stderr_utf8(stderr, f"agy-run: error: cancelled by signal {exc.signum}\n")
-        return 128 + int(exc.signum)
+        sig_rc = 128 + int(exc.signum)
+        sig_msg = f"cancelled by signal {exc.signum}"
+        core.write_stderr_utf8(stderr, f"agy-run: error: {sig_msg}\n")
+        if (
+            opts.cancel is None
+            and opts.steer is None
+            and not opts.list_models
+            and not opts.install_agents
+            and opts.write_agent_files is None
+        ):
+            cinfo = dict(exc.meta_info or {})
+            c_model = cinfo.get("model") or opts.model
+            c_effort = cinfo.get("effort") or opts.effort
+            c_ch = cinfo.get("channel") or policy_guard.derive_channel("agy-run", model=c_model)
+            fail_meta = {
+                "status": "cancelled",
+                "exit_code": sig_rc,
+                "policy_blocked": False,
+                "exit_reason": "cancelled_by_request",
+                "retryable": False,
+                "channel": c_ch,
+                "session_id": cinfo.get("session_id"),
+                "model": c_model,
+                "effort": c_effort,
+                "error_summary": sig_msg,
+            }
+            if cinfo.get("policy_code"):
+                fail_meta["policy_code"] = cinfo["policy_code"]
+            if cinfo.get("provider_error_code"):
+                fail_meta["provider_error_code"] = policy_guard.sanitize_single_line(
+                    cinfo["provider_error_code"], max_bytes=128, extra_secrets=secrets, env=env
+                )
+            if cinfo.get("raw_error"):
+                _attach_raw_error(fail_meta, cinfo["raw_error"], secrets, env)
+            _emit_agy_meta(stderr, fail_meta, secrets)
+        return sig_rc
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-
-    if meta.get("status") == "cancelled":
-        core.write_stderr_utf8(stderr, META_PREFIX + json.dumps(meta, ensure_ascii=False) + "\n")
-        return 143 if meta.get("cleanup_complete", True) else 1
-
-    core.write_stdout_utf8(stdout, text if text.endswith("\n") else text + "\n")
-    core.write_stderr_utf8(stderr, META_PREFIX + json.dumps(meta, ensure_ascii=False) + "\n")
-    return 0
 
 
 if __name__ == "__main__":

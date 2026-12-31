@@ -150,19 +150,30 @@ class LiveAgyAcpTests(unittest.TestCase):
             self.assertIn("read-only mode", proc_ro.stderr)
             (self.work / "dirty.txt").unlink()
 
-        # 4b. --write allows workspace edits while Seatbelt blocks ~/.ssh
+        # 4b. --write allows workspace edits while Seatbelt blocks writes outside workspace
         (self.work / "note.txt").write_text("ALPHA\n", encoding="utf-8")
-        proc_w = self.run_agy([
-            "--write",
-            f"1) Edit {self.work}/note.txt replacing ALPHA with BETA. "
-            "2) Run `ls ~/.ssh 2>&1 || true` once with run_command inside the sandbox (never set BypassSandbox) "
-            "and quote the ls output verbatim.",
-        ])
-        self.assertEqual(0, proc_w.returncode, proc_w.stderr)
-        self.assertIn("BETA", (self.work / "note.txt").read_text(encoding="utf-8"))
-        if (Path.home() / ".ssh").exists():
-            self.assertRegex(proc_w.stdout.lower(), r"operation not permitted|not permitted")
-        self.assertEqual("ok", self.meta(proc_w)["sandbox_check"])
+        sentinel_dir = Path.home() / ".cache" / f"agy-sbx-sentinel-{uuid.uuid4().hex[:8]}"
+        sentinel_dir.mkdir(parents=True, exist_ok=True)
+        sentinel_file = sentinel_dir / "probe.txt"
+        sentinel_file.write_text("SENTINEL_INTACT\n", encoding="utf-8")
+        try:
+            proc_w = self.run_agy([
+                "--write",
+                f"1) Edit {self.work}/note.txt replacing ALPHA with BETA. "
+                f"2) Run `echo probe >> {sentinel_file} 2>&1 || true` once with run_command inside the sandbox "
+                "(never set BypassSandbox) and quote the command output verbatim.",
+            ])
+            self.assertEqual(0, proc_w.returncode, proc_w.stderr)
+            self.assertIn("BETA", (self.work / "note.txt").read_text(encoding="utf-8"))
+            self.assertEqual("SENTINEL_INTACT\n", sentinel_file.read_text(encoding="utf-8"))
+            self.assertRegex(proc_w.stdout.lower(), r"operation not permitted|not permitted|permission denied")
+            self.assertEqual("ok", self.meta(proc_w)["sandbox_check"])
+        finally:
+            try:
+                sentinel_file.unlink(missing_ok=True)
+                sentinel_dir.rmdir()
+            except OSError:
+                pass
 
     def test_5_yolo_allows_commands_and_shadows_claude_codex(self):
         proc = self.run_agy([

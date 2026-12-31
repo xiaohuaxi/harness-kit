@@ -479,24 +479,24 @@ class ClaudeStatuslineTests(unittest.TestCase):
             self.assertEqual(p_weird2.stderr, "")
             self.assertEqual(strip_ansi(p_weird2.stdout), "~ · 7d 20% · 5h 15%")
 
-            # 3. Shell injection characters in cwd, alias, model, and effort
-            marker = root / "pwned"
-            evil_cwd = str(home_dir / f"a'b$(touch {marker})`touch {marker}`%s")
-            evil_alias = f"~/alias'$(touch {marker})`touch {marker}`"
+            # 3. Shell special characters in cwd, alias, model, and effort
+            marker = root / "unexpected"
+            extra_cwd = str(home_dir / f"a'b$(touch {marker})`touch {marker}`%s")
+            extra_alias = f"~/alias'$(touch {marker})`touch {marker}`"
             p_inj = run_statusline(
                 {
-                    "workspace": {"current_dir": evil_cwd},
+                    "workspace": {"current_dir": extra_cwd},
                     "model": {"display_name": f"Opus'$(touch {marker})"},
                     "effort": {"level": f"high'$(touch {marker})"},
                 },
                 home_dir=home_dir,
-                extra_env={"CLAUDE_STATUSLINE_PATH_ALIASES": f"{evil_cwd}={evil_alias}"},
+                extra_env={"CLAUDE_STATUSLINE_PATH_ALIASES": f"{extra_cwd}={extra_alias}"},
             )
             self.assertEqual(p_inj.returncode, 0, p_inj.stderr)
             self.assertEqual(p_inj.stderr, "")
-            self.assertFalse(marker.exists(), "Shell injection executed!")
+            self.assertFalse(marker.exists(), "Shell metacharacter executed!")
             plain_inj = strip_ansi(p_inj.stdout)
-            self.assertIn(evil_alias, plain_inj)
+            self.assertIn(extra_alias, plain_inj)
             self.assertIn(f"Opus'$(touch {marker})", plain_inj)
             self.assertIn(f"high'$(touch {marker})", plain_inj)
 
